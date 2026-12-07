@@ -54,6 +54,7 @@ require "{$_tests_dir}/includes/bootstrap.php";
 require_once GP_TESTS_DIR . '/lib/testcase.php';
 require_once GP_TESTS_DIR . '/lib/testcase-route.php';
 require_once GP_TESTS_DIR . '/lib/testcase-request.php';
+require_once GP_TESTS_DIR . '/lib/testcase-rest.php';
 
 /**
  * Installs GlotPress tables.

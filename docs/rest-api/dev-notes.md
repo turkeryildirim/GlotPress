@@ -1,0 +1,127 @@
+# GlotPress REST API — development notes
+
+Design notes for the `glotpress/v1` REST API. End-user documentation is in
+[README.md](README.md).
+
+## Architecture
+
+| File | Responsibility |
+| --- | --- |
+| `glotpress.php` | Defines `GP_REST_NAMESPACE` |
+| `gp-includes/rest/loader.php` | Registers the `rest_api_init` hook; `require_once`s controllers inside the callback |
+| `gp-includes/rest/class-gp-rest-controller.php` | Base controller |
+| `gp-includes/rest/class-gp-rest-*.php` | Per-resource controllers |
+
+Controllers are loaded **inside** the `rest_api_init` callback, never at plugin bootstrap.
+WordPress 4.7 introduced `WP_REST_Controller`; GlotPress supports 4.6, so loading a class
+that extends it at bootstrap time would be a fatal error on 4.6. Loading on `rest_api_init`
+is safe because that hook does not exist before 4.7.
+
+## Error code registry
+
+Codes are stable and part of the public contract. `snake_case`, prefixed `glotpress_`.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `glotpress_project_not_found` | 404 | No project with that ID |
+| `glotpress_translation_set_not_found` | 404 | No translation set with that ID |
+| `glotpress_translation_not_found` | 404 | No translation with that ID |
+| `glotpress_original_not_found` | 404 | No original with that ID |
+| `glotpress_glossary_not_found` | 404 | No glossary with that ID |
+| `glotpress_glossary_entry_not_found` | 404 | No glossary entry with that ID |
+| `glotpress_locale_not_found` | 404 | No locale with that slug |
+| `glotpress_user_not_found` | 404 | No user with that ID |
+| `glotpress_permission_not_found` | 404 | No permission with that ID |
+| `glotpress_forbidden` | 403 | Authenticated, but lacks the GlotPress permission |
+| `glotpress_invalid_pagination` | 400 | `page` and `offset` sent together |
+| `glotpress_invalid_format` | 400 | Unknown export format |
+| `glotpress_invalid_status` | 400 | Unknown translation status or invalid transition |
+| `glotpress_invalid_priority` | 400 | Priority outside `-2..1` |
+| `glotpress_cannot_create_locale_glossary` | 403 | Locale glossary creation not permitted |
+| `glotpress_import_failed` | 422 | Import content could not be parsed |
+| `glotpress_duplicate_glossary` | 409 | A glossary already exists for that set |
+
+WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
+`rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
+
+## Test coverage policy
+
+Every endpoint has tests for its happy path and for every applicable row of the sad-path
+matrix. Each endpoint section below records which test covers which case, so coverage is
+checkable in review rather than asserted.
+
+Sad-path matrix (see the task plan for the full definitions): S1 anonymous → 401,
+S2 authenticated without permission → 403, S3 IDOR → 403, S4 missing required argument,
+S5 wrong type / out of enum, S6 malformed JSON, S7 unknown ID → 404, S8 unknown route,
+S9 page=0, S10 per_page above cap, S11 page+offset, S12 unknown `_fields`, S13 hidden
+original leak, S14 invalid format, S15 unparseable import, S16 wrong format for payload,
+S17 duplicate resource, S18 status=current without approve, S19 invalid status,
+S20 model validation failure, S21 delete with dependents, S22 read-after-write.
+
+## Local test environment
+
+`wp-env` does not work on this host: it runs rootless podman, and the container cannot write to
+`/var/www/html` (`Permission denied` on `wp-cli.yml`). The working setup is a MariaDB container
+plus the standard WordPress test library:
+
+```bash
+docker run -d --name gp-tests-mysql \
+  -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=gp_tests \
+  -p 3307:3306 mariadb:10.11
+
+export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
+bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
+
+vendor/bin/phpunit                       # 764 tests
+vendor/bin/phpunit --group locales       # 501 tests
+```
+
+Two host quirks to be aware of:
+
+- The Fedora `mysql`/`mysqladmin` client is the MariaDB one and requires TLS by default, which
+  the server does not offer. `bin/install-wp-tests.sh` calls `mysqladmin` directly, so a shim
+  that adds `--skip-ssl` is needed in `PATH`.
+- `install-wp-tests.sh` writes `ABSPATH` without a trailing slash when `WP_CORE_DIR` is set
+  without one, which makes the bootstrap fail to include `wp-settings.php`. Use a trailing
+  slash in `WP_CORE_DIR`, or fix `wp-tests-config.php` afterwards.
+
+## Endpoint notes
+
+Endpoints are documented here as they are implemented.
+
+### `GET /formats` (SYS-02)
+
+- **Purpose and consumer:** lets a client discover which `format` values the export endpoints
+  accept, instead of hardcoding GlotPress's format list.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** `page`, `per_page`, `offset` from `GP_REST_Controller::get_collection_params()`.
+- **Response fields:** `key` (string), `name` (string), `extension` (string),
+  `alt_extensions` (string[]). All non-nullable.
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`;
+  `404 rest_no_route` for an unknown child route or an unsupported method.
+- **Differences from legacy:** none. The endpoint is new; the legacy surface only exposed
+  formats through the export route's `format` argument.
+- **Design note:** the item list is assembled from `GP::$formats`, so a plugin that registers a
+  format gets it here automatically.
+
+Test coverage map (`GP_Test_REST_Formats_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_all_registered_formats` | happy path, full list |
+| `test_get_items_returns_documented_fields` | happy path, field types |
+| `test_get_items_maps_format_properties` | happy path, value mapping |
+| `test_get_items_sends_pagination_headers` | happy path, `X-WP-Total` |
+| `test_get_items_respects_per_page` | happy path, `per_page` |
+| `test_get_items_respects_offset` | happy path, `offset` |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_items_rejects_per_page_above_maximum` | S10 |
+| `test_get_items_rejects_page_below_minimum` | S9 |
+| `test_get_items_rejects_non_integer_per_page` | S5 |
+| `test_unknown_route_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_lists_the_route` | discoverability |
+| `test_schema_documents_properties` | schema |
+
+No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
+
