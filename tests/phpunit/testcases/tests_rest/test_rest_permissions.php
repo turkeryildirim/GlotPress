@@ -1,0 +1,591 @@
+<?php
+/**
+ * Tests for the REST API permissions endpoints.
+ *
+ * @package GlotPress
+ * @subpackage Tests
+ * @since 4.2.0
+ */
+
+/**
+ * @covers GP_REST_Permissions_Controller
+ */
+class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
+
+	/**
+	 * Creates a user with the write right on the given projects and makes them the
+	 * current one.
+	 *
+	 * @param int[] $project_ids The projects the user may write to.
+	 * @return int The user ID.
+	 */
+	private function act_as_writer_of( $project_ids ) {
+		$user_id = $this->factory->user->create();
+
+		foreach ( (array) $project_ids as $project_id ) {
+			GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'write',
+					'object_type' => 'project',
+					'object_id'   => $project_id,
+				)
+			);
+		}
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * Creates a GlotPress admin and makes them the current user.
+	 *
+	 * @return int The user ID.
+	 */
+	private function act_as_admin() {
+		$user_id = $this->factory->user->create_admin();
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * An administrator lists every permission.
+	 */
+	public function test_get_items_returns_every_permission_for_an_admin() {
+		$grantee = $this->factory->user->create();
+
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '5',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertNotEmpty( $response->get_data() );
+
+		// Every permission row is listed, including the admin's own.
+		$ids = wp_list_pluck( $response->get_data(), 'id' );
+		$this->assertNotEmpty( $ids );
+	}
+
+	/**
+	 * The filters narrow the collection.
+	 */
+	public function test_get_items_filters_the_collection() {
+		$grantee = $this->factory->user->create();
+
+		$wanted = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '5',
+			)
+		);
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'object_type' => 'project',
+				'object_id'   => '5',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch( 'GET', '/permissions', array( 'action' => 'write' ) )->get_data();
+
+		$this->assertContains( (int) $wanted->id, wp_list_pluck( $data, 'id' ) );
+		foreach ( $data as $permission ) {
+			$this->assertSame( 'write', $permission['action'] );
+		}
+
+		$data = $this->dispatch( 'GET', '/permissions', array( 'user_id' => $grantee ) )->get_data();
+
+		$this->assertNotEmpty( $data );
+		foreach ( $data as $permission ) {
+			$this->assertSame( $grantee, $permission['user_id'] );
+		}
+	}
+
+	/**
+	 * The project filter returns the project's rows and its validator rows.
+	 */
+	public function test_get_items_project_filter_returns_the_projects_rows() {
+		$grantee = $this->factory->user->create();
+
+		$project = $this->factory->project->create();
+		$other   = $this->factory->project->create();
+
+		$wanted = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+		$validator = GP::$validator_permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'project_id'  => $project->id,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+
+		// Rows of another project never leak in.
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $other->id,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch( 'GET', '/permissions', array( 'project_id' => $project->id ) )->get_data();
+
+		$ids = wp_list_pluck( $data, 'id' );
+
+		$this->assertContains( (int) $wanted->id, $ids );
+		$this->assertContains( (int) $validator->id, $ids );
+		$this->assertCount( 2, $ids );
+	}
+
+	/**
+	 * A project writer may list their project's permissions.
+	 */
+	public function test_get_items_project_filter_allows_project_writers() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'project_id' => $project->id ) );
+
+		$this->assertStatus( 200, $response );
+	}
+
+	/**
+	 * Sad path: a writer of one project may not list another project's permissions.
+	 */
+	public function test_get_items_project_filter_forbids_other_writers() {
+		$project = $this->factory->project->create();
+		$other   = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $other->id ) );
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'project_id' => $project->id ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: without a project the list needs the admin right.
+	 */
+	public function test_get_items_requires_admin_without_a_project() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'GET', '/permissions' );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not list.
+	 */
+	public function test_get_items_requires_authentication() {
+		$response = $this->dispatch( 'GET', '/permissions' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_get_items_unknown_project_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'project_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * An administrator grants a project permission.
+	 */
+	public function test_post_item_grants_a_project_permission_as_an_admin() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/permissions/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $grantee, $data['user_id'] );
+		$this->assertSame( 'write', $data['action'] );
+		$this->assertSame( 'project', $data['object_type'] );
+		$this->assertSame( (string) $project->id, $data['object_id'] );
+
+		// The grant works through the permission model.
+		wp_set_current_user( $grantee );
+		$this->assertTrue( GP::$permission->current_user_can( 'write', 'project', (int) $project->id ) );
+	}
+
+	/**
+	 * A project writer grants a validator permission for their project.
+	 */
+	public function test_post_item_grants_a_validator_permission_as_a_project_writer() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'object_type' => 'project|locale|set-slug',
+				'object_id'   => $project->id . '|de|default',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+
+		// The grant works through the permission model.
+		wp_set_current_user( $grantee );
+		$this->assertTrue( GP::$permission->current_user_can( 'approve', 'translation-set', $set->id ) );
+	}
+
+	/**
+	 * Sad path: a project writer may only grant for their own project.
+	 */
+	public function test_post_item_allows_project_writers_for_their_project_only() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+		$other   = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $other->id,
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: granting the global admin right needs an administrator.
+	 */
+	public function test_post_item_grants_admin_only_for_admins() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id' => $grantee,
+				'action'  => 'admin',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+
+		// A global object-less write permission is equally out of bounds.
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+	}
+
+	/**
+	 * Sad path: an identical existing row is refused.
+	 */
+	public function test_post_item_rejects_duplicates() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_permission', $response );
+	}
+
+	/**
+	 * Sad path: an unknown grantee is a 404.
+	 */
+	public function test_post_item_unknown_user_returns_not_found() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => 999999,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_user_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the required arguments must be sent.
+	 */
+	public function test_post_item_rejects_missing_arguments() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/permissions', array( 'user_id' => 1 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * Sad path: only the documented actions are accepted.
+	 */
+	public function test_post_item_rejects_an_unknown_action() {
+		$grantee = $this->factory->user->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id' => $grantee,
+				'action'  => 'banana',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * An administrator deletes a permission.
+	 */
+	public function test_delete_item_removes_the_permission() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$permission = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$permission->get( $permission->id ) );
+	}
+
+	/**
+	 * A project writer deletes a validator permission of their project.
+	 */
+	public function test_delete_item_allows_the_target_projects_writer() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$permission = GP::$validator_permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'project_id'  => $project->id,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+
+		$this->assertStatus( 204, $response );
+	}
+
+	/**
+	 * Sad path: a writer of one project may not delete another project's permission.
+	 */
+	public function test_delete_item_forbids_other_writers() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+		$other   = $this->factory->project->create();
+
+		$permission = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->act_as_writer_of( array( $other->id ) );
+
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: deleting an admin row needs an administrator.
+	 */
+	public function test_delete_item_admin_rows_need_an_admin() {
+		$admin_grantee = $this->factory->user->create();
+		$project       = $this->factory->project->create();
+
+		$permission = GP::$permission->create(
+			array(
+				'user_id' => $admin_grantee,
+				'action'  => 'admin',
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$response = $this->dispatch( 'DELETE', '/permissions/1' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown permission is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/permissions/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_permission_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the collection and the write arguments.
+	 */
+	public function test_options_documents_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/permissions' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertArrayHasKey( 'user_id', $data['schema']['properties'] );
+		$this->assertArrayHasKey( 'object_type', $data['schema']['properties'] );
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'GET', $methods );
+		$this->assertArrayHasKey( 'project_id', $methods['GET']['args'] );
+
+		$this->assertArrayHasKey( 'POST', $methods );
+
+		foreach ( array( 'user_id', 'action', 'object_type', 'object_id' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $methods['POST']['args'] );
+		}
+	}
+}

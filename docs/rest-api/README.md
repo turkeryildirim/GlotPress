@@ -2381,3 +2381,143 @@ removing the extra ones. The REST version takes the target list explicitly — a
 reproduces the old flow by reading the donor's sets
 (`GET /translation-sets?project_id=…`) and posting their locales — and never removes
 anything: removing is `DELETE /translation-sets/{id}`.
+
+### `GET /permissions`
+
+Lists GlotPress permissions — the rows behind who may do what.
+
+**Permission:** the global GlotPress `admin` right, or the `write` right on the project
+named by `project_id`. Listing without a project needs the global right.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `user_id` | integer | — | Only permissions of this user |
+| `action` | string | — | Only permissions with this action: `read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin` |
+| `object_type` | string | — | Only permissions with this object type |
+| `object_id` | string | — | Only permissions with this object ID |
+| `project_id` | integer | — | Only the permissions of this project: its project rows and its validator rows. The request needs the `write` right on it |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/permissions?project_id=1' \
+  -u application-password
+```
+
+```json
+[
+  {
+    "id": 5,
+    "user_id": 2,
+    "action": "approve",
+    "object_type": "project|locale|set-slug",
+    "object_id": "1|de|default"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Permission ID |
+| `user_id` | integer\|null | The user the permission is granted to |
+| `action` | string | The action the user may perform |
+| `object_type` | string\|null | The object type, or null when the permission applies to everything |
+| `object_id` | string\|null | The object ID, or null when the permission applies to everything |
+
+The response carries `self` links and an `up` link to the grantee. A validator's
+`object_type` is `project|locale|set-slug` and its `object_id` is
+`project_id|locale|set_slug`.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right |
+| `404` | `glotpress_project_not_found` | `project_id` names a project that does not exist |
+
+### `POST /permissions`
+
+Grants a permission.
+
+**Permission:** the global GlotPress `admin` right may grant anything; without it, the
+`write` right on the project the permission targets — through a `project` object row, the
+project part of a validator's `object_id`, or the project of a `translation-set` row.
+Granting the global `admin` right, or any object-less permission, always requires an
+administrator.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `user_id` | integer | — | **required**. User the permission is granted to |
+| `action` | string | — | **required**. One of `read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin` |
+| `object_type` | string | — | The object type. Omit for a permission that applies to everything |
+| `object_id` | string | — | The object ID. Omit for a permission that applies to everything |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/permissions' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"user_id":2,"action":"approve","object_type":"project|locale|set-slug","object_id":"1|de|default"}'
+```
+
+The response is `201` with a `Location` header pointing at the permission. An identical
+existing row is refused with `409`.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the permission |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | The action is not one of the choices |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the right for this grant |
+| `404` | `glotpress_user_not_found` | The grantee does not exist |
+| `404` | `glotpress_project_not_found` | A `project` or validator target names a project that does not exist |
+| `404` | `glotpress_translation_set_not_found` | A `translation-set` target names a set that does not exist |
+| `409` | `glotpress_duplicate_permission` | The user already has this permission |
+
+### `DELETE /permissions/{id}`
+
+Revokes a permission. The gate follows the permission's target, like the grant's: the
+global `admin` right may revoke anything; otherwise the `write` right on the project the
+permission targets. Revoking a global or object-less permission always requires an
+administrator.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/permissions/5' \
+  -u application-password
+```
+
+The response is `204` with no body.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the right for this revocation |
+| `404` | `glotpress_permission_not_found` | No permission has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy surface was the project
+permissions page — a project writer appointing and removing validators for one project.
+The REST group keeps that gate and generalizes it: any permission row is addressable, the
+project's other rows are visible through the `project_id` filter, and the global rights
+that only lived in the database or the CLI are manageable with the `admin` right.
