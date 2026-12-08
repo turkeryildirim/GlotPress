@@ -1066,4 +1066,512 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
 		}
 	}
+
+	/**
+	 * Builds PO text for the import tests.
+	 *
+	 * @param array $entries Entries as arrays with `msgid`, `msgstr` and optional
+	 *                        `comments` and `references`.
+	 * @return string The PO text.
+	 */
+	private function po( $entries ) {
+		$content = '';
+
+		foreach ( $entries as $entry ) {
+			if ( ! empty( $entry['comments'] ) ) {
+				$content .= '#. ' . $entry['comments'] . "\n";
+			}
+
+			if ( ! empty( $entry['references'] ) ) {
+				$content .= '#: ' . $entry['references'] . "\n";
+			}
+
+			$content .= 'msgid "' . $entry['msgid'] . '"' . "\n";
+			$content .= 'msgstr "' . ( isset( $entry['msgstr'] ) ? $entry['msgstr'] : '' ) . '"' . "\n\n";
+		}
+
+		return $content;
+	}
+
+	/**
+	 * Creates a project with a de set and one original.
+	 *
+	 * @return array `[ project, set, original ]`.
+	 */
+	private function import_fixture() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		return array( $project, $set, $original );
+	}
+
+	/**
+	 * Creates a validator for a set and makes them the current one.
+	 *
+	 * @param GP_Translation_Set $set The translation set.
+	 * @return int The user ID.
+	 */
+	private function act_as_validator( $set ) {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => $set->project_id,
+				'locale_slug' => $set->locale,
+				'set_slug'    => $set->slug,
+			)
+		);
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * An approver imports translations as waiting.
+	 */
+	public function test_import_items_imports_translations() {
+		list( , $set, $original ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) ),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( (int) $set->id, $data['translation_set_id'] );
+		$this->assertSame( 'po', $data['format'] );
+		$this->assertSame( 'waiting', $data['status'] );
+		$this->assertSame( 1, $data['imported'] );
+
+		$translation = GP::$translation->find_one(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'status'             => 'waiting',
+			)
+		);
+
+		$this->assertNotFalse( $translation );
+		$this->assertSame( 'Hallo Welt', $translation->translation_0 );
+	}
+
+	/**
+	 * An approver may import as current.
+	 */
+	public function test_import_items_imports_as_current_for_approvers() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) ),
+				'status'  => 'current',
+			)
+		)->get_data();
+
+		$this->assertSame( 'current', $data['status'] );
+		$this->assertSame( 1, $data['imported'] );
+
+		$this->assertSame(
+			1,
+			count( GP::$translation->find_many( array( 'translation_set_id' => $set->id, 'status' => 'current' ) ) )
+		);
+	}
+
+	/**
+	 * A waiting-only importer may import as waiting, but not as current.
+	 */
+	public function test_import_items_allows_waiting_importers_for_waiting_only() {
+		list( , $set, ) = $this->import_fixture();
+
+		$user_id = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'import-waiting',
+				'object_type' => 'translation-set',
+				'object_id'   => $set->id,
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) ),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 1, $response->get_data()['imported'] );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) ),
+				'status'  => 'current',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * The file import runs the same parser as the JSON import.
+	 */
+	public function test_import_items_from_file_uses_the_same_parser() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$content = $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) );
+		$file    = tempnam( get_temp_dir(), 'gp-test-import' );
+		file_put_contents( $file, $content );
+
+		// The REST server reads the upload into the request's file parameters, which
+		// rest_do_request() does not populate from $_FILES.
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/translation-sets/' . $set->id . '/import-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'import.po',
+					'type'     => 'text/x-po',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => strlen( $content ),
+				),
+			)
+		);
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'po', $response->get_data()['format'] );
+		$this->assertSame( 1, $response->get_data()['imported'] );
+	}
+
+	/**
+	 * A file whose strings match nothing reports zero.
+	 */
+	public function test_import_items_reports_zero_when_nothing_matches() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Not in the project', 'msgstr' => 'Nicht dabei' ) ) ),
+			)
+		)->get_data();
+
+		$this->assertSame( 0, $data['imported'] );
+	}
+
+	/**
+	 * Sad path: unparseable content is a 422.
+	 */
+	public function test_import_items_rejects_unparseable_content() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => "this is not a PO file {\x01\x02",
+			)
+		);
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_import_failed', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not import.
+	 */
+	public function test_import_items_requires_authentication() {
+		list( , $set, ) = $this->import_fixture();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: importing needs one of the import rights.
+	 */
+	public function test_import_items_forbids_users_without_the_right() {
+		list( , $set, ) = $this->import_fixture();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_import_items_unknown_set_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/999999/import',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the JSON endpoint rejects an unknown format.
+	 */
+	public function test_import_items_rejects_an_unknown_format() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'banana',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: only waiting and current are importable statuses.
+	 */
+	public function test_import_items_rejects_an_unknown_status() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+				'status'  => 'fuzzy',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the file endpoint requires an uploaded file.
+	 */
+	public function test_import_items_from_file_requires_a_file() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/translation-sets/' . $set->id . '/import-file' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * The export returns the entries with their translations.
+	 */
+	public function test_export_items_returns_the_entries() {
+		list( , $set, $original ) = $this->import_fixture();
+
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo Welt',
+				'status'             => 'current',
+			)
+		);
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export' )->get_data();
+
+		$this->assertCount( 1, $data );
+		$this->assertSame( 'Hello world', $data[0]['singular'] );
+		$this->assertNull( $data[0]['plural'] );
+		$this->assertNull( $data[0]['context'] );
+		$this->assertSame( array( 'Hallo Welt', null ), $data[0]['translations'] );
+	}
+
+	/**
+	 * The default export follows the export route: current strings and untranslated
+	 * originals; the status filter narrows it.
+	 */
+	public function test_export_items_status_filter() {
+		list( , $set, $original ) = $this->import_fixture();
+
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo Welt',
+				'status'             => 'current',
+			)
+		);
+
+		$other = $this->factory->original->create(
+			array(
+				'project_id' => $set->project_id,
+				'singular'   => 'Goodbye world',
+				'status'     => '+active',
+			)
+		);
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $other->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Auf Wiedersehen',
+				'status'             => 'waiting',
+			)
+		);
+
+		// The default follows the export route: the current string and the untranslated one.
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export' )->get_data();
+
+		$this->assertCount( 2, $data );
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export', array( 'status' => 'current' ) )->get_data();
+
+		$this->assertCount( 1, $data );
+		$this->assertSame( 'Hello world', $data[0]['singular'] );
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export', array( 'status' => 'waiting' ) )->get_data();
+
+		$this->assertCount( 1, $data );
+		$this->assertSame( 'Goodbye world', $data[0]['singular'] );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_export_items_unknown_set_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/translation-sets/999999/export' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * The export download URL points at the legacy export route.
+	 */
+	public function test_export_file_item_returns_the_download_url() {
+		list( $project, $set, ) = $this->import_fixture();
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export-file', array( 'format' => 'po' ) )->get_data();
+
+		$this->assertSame( 'po', $data['format'] );
+		$this->assertSame( $project->path . '-de.po', $data['filename'] );
+		$this->assertMatchesRegularExpression( '#/projects/' . $project->path . '/de/default/-export\\?format=po$#', $data['url'] );
+	}
+
+	/**
+	 * Sad path: an unknown format is rejected.
+	 */
+	public function test_export_file_item_rejects_an_unknown_format() {
+		list( , $set, ) = $this->import_fixture();
+
+		$response = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export-file', array( 'format' => 'banana' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_export_file_item_unknown_set_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/translation-sets/999999/export-file', array( 'format' => 'po' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the import and export arguments.
+	 */
+	public function test_import_export_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/translation-sets/1/import' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertArrayHasKey( 'format', $data['endpoints'][0]['args'] );
+		$this->assertArrayHasKey( 'content', $data['endpoints'][0]['args'] );
+
+		$data = $this->dispatch( 'OPTIONS', '/translation-sets/1/export-file' )->get_data();
+
+		$this->assertSame( 'glotpress_translation_set_export_file', $data['schema']['title'] );
+		$this->assertArrayHasKey( 'format', $data['endpoints'][0]['args'] );
+	}
 }

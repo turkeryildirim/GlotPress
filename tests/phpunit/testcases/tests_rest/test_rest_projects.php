@@ -1126,4 +1126,307 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
 		}
 	}
+
+	/**
+	 * Builds PO text for the originals import tests.
+	 *
+	 * @param array $entries Entries as arrays with `msgid` and optional `comments` and
+	 *                       `references`.
+	 * @return string The PO text.
+	 */
+	private function po( $entries ) {
+		$content = '';
+
+		foreach ( $entries as $entry ) {
+			if ( ! empty( $entry['comments'] ) ) {
+				$content .= '#. ' . $entry['comments'] . "\n";
+			}
+
+			if ( ! empty( $entry['references'] ) ) {
+				$content .= '#: ' . $entry['references'] . "\n";
+			}
+
+			$content .= 'msgid "' . $entry['msgid'] . '"' . "\n";
+			$content .= "msgstr \"\"\n\n";
+		}
+
+		return $content;
+	}
+
+	/**
+	 * A writer imports new originals into a project.
+	 */
+	public function test_import_originals_adds_new_strings() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => $this->po(
+					array(
+						array( 'msgid' => 'Hello world' ),
+						array( 'msgid' => 'Goodbye world' ),
+					)
+				),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( (int) $project->id, $data['project_id'] );
+		$this->assertSame( 'po', $data['format'] );
+		$this->assertSame( 2, $data['added'] );
+		$this->assertSame( 0, $data['updated'] );
+		$this->assertSame( 0, $data['fuzzied'] );
+		$this->assertSame( 0, $data['obsoleted'] );
+		$this->assertSame( 0, $data['errors'] );
+
+		$originals = GP::$original->by_project_id( $project->id );
+
+		$this->assertCount( 2, $originals );
+	}
+
+	/**
+	 * A re-import updates changed strings and obsoletes removed ones.
+	 */
+	public function test_import_originals_updates_and_obsoletes() {
+		$project = $this->factory->project->create();
+		$this->act_as_writer_of( array( $project->id ) );
+
+		// First import: two strings, one with references.
+		$this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => $this->po(
+					array(
+						array( 'msgid' => 'Hello world' ),
+						array( 'msgid' => 'Goodbye world' ),
+					)
+				),
+			)
+		);
+
+		// Second import: the same two strings, but the first gained references — the
+		// importer updates it and leaves the second alone.
+		$data = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => $this->po(
+					array(
+						array( 'msgid' => 'Hello world', 'references' => 'src/hello.php:12' ),
+						array( 'msgid' => 'Goodbye world' ),
+					)
+				),
+			)
+		)->get_data();
+
+		$this->assertSame( 0, $data['added'] );
+		$this->assertSame( 1, $data['updated'] );
+		$this->assertSame( 0, $data['obsoleted'] );
+
+		$hello = GP::$original->find_one(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+			)
+		);
+
+		$this->assertSame( 'src/hello.php:12', $hello->references );
+
+		// Third import: only the first string — the second becomes obsolete.
+		$data = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => $this->po( array( array( 'msgid' => 'Hello world', 'references' => 'src/hello.php:12' ) ) ),
+			)
+		)->get_data();
+
+		$this->assertSame( 1, $data['obsoleted'] );
+
+		$goodbye = GP::$original->find_one(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Goodbye world',
+			)
+		);
+
+		$this->assertSame( '-obsolete', $goodbye->status );
+	}
+
+	/**
+	 * The file import runs the same parser as the JSON import.
+	 */
+	public function test_import_originals_from_file_uses_the_same_parser() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$content = $this->po( array( array( 'msgid' => 'Hello world' ) ) );
+		$file    = tempnam( get_temp_dir(), 'gp-test-originals' );
+		file_put_contents( $file, $content );
+
+		// The REST server reads the upload into the request's file parameters, which
+		// rest_do_request() does not populate from $_FILES.
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/projects/' . $project->id . '/import-originals-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'originals.po',
+					'type'     => 'text/x-po',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => strlen( $content ),
+				),
+			)
+		);
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'po', $response->get_data()['format'] );
+		$this->assertSame( 1, $response->get_data()['added'] );
+	}
+
+	/**
+	 * Sad path: unparseable content is a 422.
+	 */
+	public function test_import_originals_rejects_unparseable_content() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => "this is not a PO file {\x01\x02",
+			)
+		);
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_import_failed', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not import.
+	 */
+	public function test_import_originals_requires_authentication() {
+		$project = $this->factory->project->create();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: importing needs the write right.
+	 */
+	public function test_import_originals_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_import_originals_unknown_project_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/999999/import-originals',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the JSON endpoint rejects an unknown format.
+	 */
+	public function test_import_originals_rejects_an_unknown_format() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => 'banana',
+				'content' => 'msgid ""',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the file endpoint requires an uploaded file.
+	 */
+	public function test_import_originals_from_file_requires_a_file() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $project->id . '/import-originals-file' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * OPTIONS documents the import arguments.
+	 */
+	public function test_import_originals_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/projects/1/import-originals' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertSame( 'glotpress_project_originals_import_report', $data['schema']['title'] );
+
+		foreach ( array( 'id', 'format', 'content' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
 }

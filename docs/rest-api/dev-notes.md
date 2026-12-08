@@ -89,7 +89,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1226 tests
+vendor/bin/phpunit                       # 1255 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1504,3 +1504,76 @@ Test coverage map (`GP_Test_REST_Permissions_Controller`):
 | `test_delete_item_requires_authentication` | S1 |
 | `test_delete_item_unknown_id_returns_not_found` | S7 |
 | `test_options_documents_the_arguments` | discoverability |
+
+### `POST /translation-sets/{id}/import`, `POST /translation-sets/{id}/import-file`, `GET /translation-sets/{id}/export`, `GET /translation-sets/{id}/export-file`, `POST /projects/{id}/import-originals`, `POST /projects/{id}/import-originals-file` (TS-08, TS-08F, TS-09, TS-09F, PRJ-08, PRJ-08F)
+
+- **Purpose and consumer:** moving strings and translations in and out — seeding a project
+  from a source file, syncing translations from a CAT tool, feeding a translation memory.
+- **Permission:** the translations import keeps the legacy import form's rights —
+  `approve/set` imports as `current`, `import-waiting/set` (or approve) as `waiting`, and
+  the `status=current` attempt of a waiting-only importer is a 403, not a silent downgrade.
+  The originals import needs `write/project`. Exports are public, like the legacy download.
+- **Arguments:** the JSON endpoints take `format` (required, from `GP::$formats` minus the
+  export-only `php`) and `content`; the file endpoints take an optional `format` and
+  resolve it from the uploaded file's name through `gp_get_import_file_format()` when
+  absent, like the legacy form. The export takes `status` (default
+  `current_or_untranslated`, the export route's own default), the download a required
+  `format` from the full `GP::$formats` list.
+- **Response fields:** the translations import reports
+  `{ translation_set_id, format, status, imported }`; the originals import reports
+  `{ project_id, format, added, updated, fuzzied, obsoleted, errors }` — the legacy
+  notice's counts, structured; `export` returns `{ context, singular, plural,
+  translations[] }` per entry; `export-file` returns `{ url, format, filename }`.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `400 glotpress_invalid_format`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{project,translation_set}_not_found`; `422 glotpress_import_failed`; `500
+  glotpress_{project,translation_set}_storage_failed` (temp file could not be written).
+- **Design note — parsers reused, never reimplemented:** per the plan's import rules, the
+  JSON endpoints write `content` to a temp file and hand it to the format's own reader —
+  `read_translations_from_file()` / `read_originals_from_file()` — and the importers are
+  `GP_Translation_Set::import()` and `GP_Original::import_for_project()` themselves, so
+  fuzzy-matching, obsoleting, error counting and plural handling cannot drift from the
+  UI's imports. The file endpoints pass the uploaded file directly.
+- **Design note — the download URL:** per the plan's export rules, `export-file` returns
+  the legacy route's URL with the `format` query argument, and the filename is composed
+  exactly as the legacy export composes it, `gp_export_locale` and
+  `gp_export_translations_filename` filters included, so plugins that rename exports keep
+  working.
+- **Design note — the JSON export:** `export` maps `GP_Translation::for_export()`'s
+  entries, the same selection the download renders, so the JSON rendition and the file
+  cannot disagree about what a set contains.
+
+Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, import and export tests;
+`GP_Test_REST_Projects_Controller`, originals import tests):
+
+| Test | Case |
+| --- | --- |
+| `test_import_items_imports_translations` | happy path, waiting, persisted |
+| `test_import_items_imports_as_current_for_approvers` | happy path, current gate |
+| `test_import_items_allows_waiting_importers_for_waiting_only` | S2, import-waiting right |
+| `test_import_items_from_file_uses_the_same_parser` | happy path, multipart |
+| `test_import_items_reports_zero_when_nothing_matches` | no matches is not an error |
+| `test_import_items_rejects_unparseable_content` | S9, 422 |
+| `test_import_items_requires_authentication` | S1 |
+| `test_import_items_forbids_users_without_the_right` | S2 |
+| `test_import_items_unknown_set_returns_not_found` | S7 |
+| `test_import_items_rejects_an_unknown_format` | S5, enum |
+| `test_import_items_rejects_an_unknown_status` | S5, enum |
+| `test_import_items_from_file_requires_a_file` | S5 |
+| `test_export_items_returns_the_entries` | happy path, plural forms |
+| `test_export_items_status_filter` | `status`, the export route's default |
+| `test_export_items_unknown_set_returns_not_found` | S7 |
+| `test_export_file_item_returns_the_download_url` | happy path, filename and URL |
+| `test_export_file_item_rejects_an_unknown_format` | S5 |
+| `test_export_file_item_unknown_set_returns_not_found` | S7 |
+| `test_import_export_options_document_the_arguments` | discoverability |
+| `test_import_originals_adds_new_strings` | happy path, report |
+| `test_import_originals_updates_and_obsoletes` | update and obsolete transitions |
+| `test_import_originals_from_file_uses_the_same_parser` | happy path, multipart |
+| `test_import_originals_rejects_unparseable_content` | S9, 422 |
+| `test_import_originals_requires_authentication` | S1 |
+| `test_import_originals_forbids_users_without_the_right` | S2 |
+| `test_import_originals_unknown_project_returns_not_found` | S7 |
+| `test_import_originals_rejects_an_unknown_format` | S5, enum |
+| `test_import_originals_from_file_requires_a_file` | S5 |
+| `test_import_originals_options_document_the_arguments` | discoverability |
