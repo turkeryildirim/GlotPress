@@ -119,6 +119,37 @@ else
 fi
 
 echo
+echo "GET /locales"
+request GET "${BASE}/locales?per_page=100"
+assert_status 200 "locales are listed anonymously"
+assert_body 'type == "array" and length == 100' "returns a full page of locales"
+LOCALE_TOTAL="$(grep -i '^X-WP-Total:' "${HEADER_FILE}" | tail -1 | cut -d' ' -f2- | tr -d '\r')"
+if [[ "${LOCALE_TOTAL}" -gt 100 ]]; then
+	pass "X-WP-Total reports more than 100 locales (${LOCALE_TOTAL})"
+else
+	fail "X-WP-Total should be greater than 100, got '${LOCALE_TOTAL}'"
+fi
+assert_body 'all(.[]; has("slug") and has("english_name") and has("native_name") and has("nplurals"))' "every item has the documented fields"
+assert_body '[.[].english_name] == ([.[].english_name] | sort)' "items are sorted by English name"
+
+request GET "${BASE}/locales?in_use=true"
+assert_status 200 "in_use is accepted"
+assert_body '[.[].slug] == ["de"]' "in_use only returns locales with a translation set"
+
+request GET "${BASE}/locales/de"
+assert_status 200 "a single locale is returned"
+assert_body '.slug == "de" and .english_name == "German" and .native_name == "Deutsch"' "the German locale has the expected names"
+assert_body '.nplurals == 2 and .text_direction == "ltr"' "the German locale has the expected plural and direction"
+
+request GET "${BASE}/locales/zzz"
+assert_status 404 "an unknown locale is a 404"
+assert_error_code 'glotpress_locale_not_found' "error code is glotpress_locale_not_found"
+
+request GET "${BASE}/locales?in_use=maybe"
+assert_status 400 "an invalid in_use value is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
