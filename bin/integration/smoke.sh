@@ -511,6 +511,61 @@ assert_status 400 "a non-scalar value is rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
+echo "GET /users/me"
+request GET "${BASE}/users/me" admin
+assert_status 200 "the current user is returned"
+assert_body '.id == 1 and .user_login == "admin"' "the admin authenticates as themselves"
+assert_body '(has("user_email") or has("roles")) | not' "email and roles are never exposed"
+
+request GET "${BASE}/users/me"
+assert_status 401 "an anonymous caller is not logged in"
+assert_error_code 'rest_not_logged_in' "error code is rest_not_logged_in"
+
+request POST "${BASE}/users/me" admin
+assert_status 404 "only GET is supported"
+assert_error_code 'rest_no_route' "error code is rest_no_route"
+
+echo
+echo "GET/PATCH /settings"
+request GET "${BASE}/settings" admin
+assert_status 200 "the settings are returned"
+assert_body '.per_page == 15 and .default_sort.by == "priority" and .default_sort.how == "desc" and (.timezone | type) == "string"' "the defaults match the settings page"
+
+request GET "${BASE}/settings"
+assert_status 401 "GET requires authentication"
+assert_error_code 'rest_not_logged_in' "error code is rest_not_logged_in"
+
+request PATCH "${BASE}/settings" admin '{"per_page":30,"default_sort":{"by":"translation","how":"asc"},"timezone":"Europe/Berlin"}'
+assert_status 200 "the settings are updated"
+assert_body '.per_page == 30 and .default_sort.by == "translation" and .default_sort.how == "asc" and .timezone == "Europe/Berlin"' "the new settings are echoed"
+
+request GET "${BASE}/settings" admin
+assert_body '.per_page == 30 and .timezone == "Europe/Berlin"' "the update persisted"
+
+request PATCH "${BASE}/settings" admin '{"timezone":""}'
+assert_body '.timezone != "Europe/Berlin"' "an empty timezone follows the site again"
+
+request PATCH "${BASE}/settings" admin '{"default_sort":{"by":"banana"}}'
+assert_status 400 "an unknown sort field is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PATCH "${BASE}/settings" admin '{"timezone":"Mars/Phobos"}'
+assert_status 400 "an unknown timezone is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PATCH "${BASE}/settings" '' '{"per_page":10}'
+assert_status 401 "PATCH requires authentication"
+assert_error_code 'rest_not_logged_in' "error code is rest_not_logged_in"
+
+request POST "${BASE}/settings" admin
+assert_status 404 "only GET and PATCH are supported"
+assert_error_code 'rest_no_route' "error code is rest_no_route"
+
+# Restore the defaults so repeated runs of this script see the same starting state.
+request PATCH "${BASE}/settings" admin '{"per_page":15,"default_sort":{"by":"priority","how":"desc"},"timezone":""}'
+assert_status 200 "the defaults are restored"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
