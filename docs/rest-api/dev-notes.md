@@ -78,7 +78,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1063 tests
+vendor/bin/phpunit                       # 1070 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1005,3 +1005,33 @@ Test coverage map (`GP_Test_REST_Translations_Controller`, batch and warning tes
 | `test_batch_rejects_an_unknown_action` | S5, enum without `set-priority` |
 | `test_batch_requires_ids` | S4, required and non-empty |
 | `test_batch_options_document_the_arguments` | discoverability |
+
+### `DELETE /translations/{id}` (TR-04)
+
+- **Purpose and consumer:** row cleanup for validators — removing spam or corrupt suggestions
+  entirely, which the UI never could.
+- **Permission:** `approve/translation`, the strictest single-translation gate the legacy
+  has, mapped to the validator right by the advanced-permissions chain. The own-waiting
+  exception of the status endpoints deliberately does not apply: withdrawing your own
+  suggestion is `PATCH` with `rejected`, which keeps the row, while deleting destroys
+  history — a right worth keeping separate.
+- **Arguments:** the translation ID in the path.
+- **Response fields:** none; `204`.
+- **Status codes:** `204`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_translation_not_found`; `500 glotpress_translation_storage_failed`.
+- **Design note — cache and hook:** the deletion runs `GP_Translation::delete()`, whose
+  `after_delete()` fires the legacy `gp_translation_deleted` action, and then cleans the
+  translation set's cached counts with `gp_clean_translation_set_cache()`, which a status
+  change does through `set_status()` but a raw delete would skip.
+
+Test coverage map (`GP_Test_REST_Translations_Controller`, delete tests):
+
+| Test | Case |
+| --- | --- |
+| `test_delete_item_deletes_a_translation` | happy path, `204`, gone, counts refreshed |
+| `test_delete_item_fires_the_hook` | `gp_translation_deleted` compatibility |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_forbids_users_without_the_right` | S2 |
+| `test_delete_item_forbids_the_author_of_a_waiting_suggestion` | S2, withdraw vs delete |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_delete_item_hidden_translation_returns_not_found_for_strangers` | S13 |

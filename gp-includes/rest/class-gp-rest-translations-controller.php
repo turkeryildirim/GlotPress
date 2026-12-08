@@ -107,6 +107,18 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'permission_callback' => array( $this, 'check_update_permission' ),
 					'args'                => $this->get_update_params(),
 				),
+				array(
+					'methods'             => 'DELETE',
+					'callback'            => array( $this, 'delete_item' ),
+					'permission_callback' => array( $this, 'check_delete_permission' ),
+					'args'                => array(
+						'id' => array(
+							'description' => __( 'Unique identifier for the translation.', 'glotpress' ),
+							'type'        => 'integer',
+							'required'    => true,
+						),
+					),
+				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
@@ -775,6 +787,75 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		$row = $this->get_translation_row( $translation->id );
 
 		return rest_ensure_response( $this->prepare_row_for_response( $row, $request ) );
+	}
+
+	/**
+	 * Checks whether the current user may delete a translation.
+	 *
+	 * Deleting is new REST behaviour — nothing in the legacy UI deletes a translation — so the
+	 * gate is the strictest one the legacy has for a single translation: the approve right,
+	 * which validator permissions grant. Withdrawing your own suggestion is a status change
+	 * (`PATCH` with `rejected`), which keeps the row and its history.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_delete_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
+
+		if ( ! $row || ! $this->can_view( $row ) ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		if ( ! GP::$permission->current_user_can( 'approve', 'translation', (int) $row->id, array( 'translation' => $row ) ) ) {
+			return $this->forbidden_error();
+		}
+
+		return true;
+	}
+
+	/**
+	 * Deletes a translation.
+	 *
+	 * Nothing in the legacy UI deletes a translation; this endpoint gives validators the
+	 * cleanup the UI never had. The row is removed entirely — unlike a status change, which
+	 * keeps the history — and the translation set's cached counts are cleaned.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function delete_item( $request ) {
+		$translation = GP::$translation->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $translation ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		if ( ! $translation->delete() ) {
+			return $this->storage_failed_error();
+		}
+
+		gp_clean_translation_set_cache( (int) $translation->translation_set_id );
+
+		return new WP_REST_Response( null, 204 );
 	}
 
 	/**

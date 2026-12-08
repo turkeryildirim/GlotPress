@@ -1489,6 +1489,164 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * A validator deletes a translation.
+	 */
+	public function test_delete_item_deletes_a_translation() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$translation->get( $translation->id ) );
+
+		// The cached counts of the set are refreshed.
+		$this->assertSame( 0, GP::$translation_set->get( $set->id )->waiting_count() );
+	}
+
+	/**
+	 * The legacy deletion hook fires.
+	 */
+	public function test_delete_item_fires_the_hook() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$deleted = null;
+		add_action(
+			'gp_translation_deleted',
+			function ( $gp_translation ) use ( &$deleted ) {
+				$deleted = $gp_translation;
+			}
+		);
+
+		$this->act_as_validator( $set );
+
+		$this->dispatch( 'DELETE', '/translations/' . $translation->id );
+
+		$this->assertNotNull( $deleted );
+		$this->assertSame( (int) $translation->id, (int) $deleted->id );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$response = $this->dispatch( 'DELETE', '/translations/1' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: deleting needs the approve right, unlike withdrawing.
+	 */
+	public function test_delete_item_forbids_users_without_the_right() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: even the author needs the approve right to delete their suggestion.
+	 */
+	public function test_delete_item_forbids_the_author_of_a_waiting_suggestion() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$author = $this->factory->user->create();
+		$translation = $this->translation_of(
+			$set,
+			$original,
+			array(
+				'status'  => 'waiting',
+				'user_id' => $author,
+			)
+		);
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown translation is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'DELETE', '/translations/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+	}
+
+	/**
+	 * Sad path: translations of hidden originals are not disclosed.
+	 */
+	public function test_delete_item_hidden_translation_returns_not_found_for_strangers() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+	}
+
+	/**
 	 * OPTIONS documents the submit and status arguments.
 	 */
 	public function test_write_options_document_the_arguments() {

@@ -1571,3 +1571,34 @@ The response is the updated translation, with the same shape as
 **Differences from the legacy `/api/` surface:** the editor discards a warning on one
 plural form at a time; the REST version removes the key from every form, which is what a
 caller seeing the same warning on several forms wants.
+
+### `DELETE /translations/{id}`
+
+Deletes a translation. This is new REST behaviour: nothing in the legacy UI deletes a
+translation — the row is removed entirely, unlike a status change, which keeps the history.
+
+**Permission:** the `approve` right, which validator permissions grant. Withdrawing your own
+suggestion is `PATCH /translations/{id}` with `status=rejected`, which keeps the row.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/translations/4' \
+  -u application-password
+```
+
+The response is `204` with no body. The set's cached counts are refreshed, and the legacy
+`gp_translation_deleted` action fires.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden from the caller |
+| `500` | `glotpress_translation_storage_failed` | The translation could not be deleted |
+
+**Differences from the legacy `/api/` surface:** none — this endpoint is new. Deleting is the
+cleanup the UI never offered; everything else keeps rows and changes statuses.
