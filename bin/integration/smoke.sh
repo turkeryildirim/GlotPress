@@ -27,12 +27,13 @@ PASSED=0
 FAILED=0
 FAILURES=()
 
-# request METHOD PATH [USER]
+# request METHOD PATH [USER] [JSON_BODY]
 # Populates STATUS, BODY_FILE and HEADER_FILE for the current request.
 request() {
 	local method="$1"
 	local path="$2"
 	local user="${3:-}"
+	local data="${4:-}"
 
 	BODY_FILE="${TMP_DIR}/body.json"
 	HEADER_FILE="${TMP_DIR}/headers.txt"
@@ -41,6 +42,10 @@ request() {
 
 	if [[ -n "${user}" && -s "${STATE_DIR}/${user}.password" ]]; then
 		args+=(-u "${user}:$(cat "${STATE_DIR}/${user}.password")")
+	fi
+
+	if [[ -n "${data}" ]]; then
+		args+=(-H 'Content-Type: application/json' -d "${data}")
 	fi
 
 	STATUS="$(curl "${args[@]}" "${path}")" || STATUS="000"
@@ -451,6 +456,61 @@ assert_status 404 "an unknown locale is a 404"
 assert_error_code 'glotpress_locale_not_found' "error code is glotpress_locale_not_found"
 
 echo
+echo "GET /meta"
+request GET "${BASE}/meta?object_type=project&object_id=1"
+assert_status 200 "the meta map is returned anonymously"
+assert_body 'type == "object"' "the map is a JSON object"
+
+request GET "${BASE}/meta?object_type=translation&object_id=1"
+assert_status 200 "a translation's meta is served"
+
+request GET "${BASE}/meta?object_type=project&object_id=999999"
+assert_status 404 "an unknown object is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request GET "${BASE}/meta?object_type=banana&object_id=1"
+assert_status 400 "an unknown object type is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
+echo "PUT /meta"
+request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-01-31"}'
+assert_status 200 "an admin stores a value"
+assert_body '.key == "deadline" and .value == "2026-01-31"' "the sanitized key and the value are echoed"
+
+request GET "${BASE}/meta?object_type=project&object_id=1"
+assert_body '.deadline == "2026-01-31"' "the stored value is readable"
+
+request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-02-28"}'
+assert_body '.value == "2026-02-28"' "storing again replaces the value"
+
+request PUT "${BASE}/meta" '' '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
+assert_status 401 "an anonymous write is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PUT "${BASE}/meta" stranger '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
+assert_status 403 "a user without the right is forbidden"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request PUT "${BASE}/meta" translator '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
+assert_status 403 "a validator may not write project meta"
+
+request PUT "${BASE}/meta" translator '{"object_type":"glossary","object_id":1,"key":"note","value":"ok"}'
+assert_status 200 "a validator may write glossary meta"
+
+request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":999999,"key":"note","value":"no"}'
+assert_status 404 "an unknown object is a 404 for writers too"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"!!!","value":"no"}'
+assert_status 400 "a key without usable characters is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"note","value":[1,2]}'
+assert_status 400 "a non-scalar value is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
@@ -481,6 +541,10 @@ assert_body '.schema.properties | has("key") and has("name")' "OPTIONS includes 
 
 echo
 echo "Authenticated access"
+request GET "${SITE_URL}/wp-json/wp/v2/users/me" admin
+assert_status 200 "the Application Password authenticates"
+assert_body '.id == 1 and .slug == "admin"' "the authenticated user is the admin"
+
 request GET "${BASE}/formats" admin
 assert_status 200 "an Application Password request succeeds"
 assert_body '[.[].key] | index("po") != null' "authenticated response has the same shape"

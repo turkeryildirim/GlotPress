@@ -64,23 +64,39 @@ wp rewrite flush --hard >/dev/null
 echo "Activating GlotPress..."
 wp plugin activate glotpress
 
+# Application Passwords need wp_is_application_passwords_supported(), which on a plain-HTTP
+# site requires WP_ENVIRONMENT_TYPE 'local'. The WordPress image writes WORDPRESS_CONFIG_EXTRA
+# only when it first generates wp-config.php, so make sure an existing config gets the define.
+if ! wp config has WP_ENVIRONMENT_TYPE 2>/dev/null; then
+	echo "Setting WP_ENVIRONMENT_TYPE=local..."
+	wp config set WP_ENVIRONMENT_TYPE local
+fi
+
 echo "Seeding data..."
 wp eval-file "${PLUGIN_PATH}/bin/integration/seed.php"
 
 mkdir -p "${STATE_DIR}"
 chmod 700 "${STATE_DIR}"
 
-# Application Passwords are generated once and reused; creating them again each run would
-# leave a trail of unused passwords in the database.
+# Application Passwords are regenerated when the database no longer has the matching row,
+# for example after `setup.sh --reset` dropped the volume: the stored plaintext and the row's
+# hash are only useful as a pair.
 create_password() {
 	local login="$1"
 	local file="${STATE_DIR}/${login}.password"
+	local uuids uuid password
 
-	if [[ -s "${file}" ]]; then
+	uuids="$(wp user application-password list "${login}" --fields=uuid,name --format=csv 2>/dev/null | awk -F, '$2 == "integration-smoke" { print $1 }')"
+
+	if [[ -s "${file}" && -n "${uuids}" ]]; then
 		return
 	fi
 
-	local password
+	# A leftover row cannot be paired with a stored plaintext anymore, so remove it.
+	for uuid in ${uuids}; do
+		wp user application-password delete "${login}" "${uuid}" >/dev/null 2>&1 || true
+	done
+
 	password="$(wp user application-password create "${login}" integration-smoke --porcelain)"
 
 	if [[ -z "${password}" ]]; then
