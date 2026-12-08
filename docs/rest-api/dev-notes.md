@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 901 tests
+vendor/bin/phpunit                       # 922 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -483,6 +483,65 @@ Test coverage map (`GP_Test_REST_Glossaries_Controller`):
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_item_returns_the_glossary` | happy path, single item |
 | `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7 |
+| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
+### `GET /glossary-entries`, `GET /glossary-entries/{id}` (GLE-01, GLE-02)
+
+- **Purpose and consumer:** lets tooling read glossary entries and, crucially, the merged view
+  the translation editor uses, without the legacy project/locale/set path.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** `glossary_id` **or** (`translation_set_id` + `extended=true`), plus `term`
+  and the standard pagination set. `term` is an exact, case-insensitive match, matching
+  `GP_Glossary_Entry::by_glossary_id_and_term()`; it is not a substring search.
+- **Response fields:** `id`, `glossary_id` (ints), `term`, `part_of_speech`, `translation`,
+  `comment` (strings) and `date_modified` (string or null).
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`; `404
+  glotpress_glossary_not_found`; `404 glotpress_translation_set_not_found`; `404
+  glotpress_glossary_entry_not_found`; `404 rest_no_route`.
+- **Design note — two listing modes:** the endpoint accepts either a `glossary_id` or the
+  editor's merged view. Mixing them is rejected instead of silently ignored, because an
+  extended listing can span two glossaries and a `glossary_id` would then be wrong about the
+  result. Both halves of the pair are validated explicitly (`rest_invalid_param`), since
+  neither can be marked `required`.
+- **Design note — extended:** reproduces the legacy `extended=1` flow: project glossary
+  (via `by_set_or_parent_project()`), then `by_locale_and_set_slug()`, merged with
+  `GP_Glossary::merge_entries()` so a locale entry that duplicates a project entry is dropped.
+  The locale glossary is skipped when it is the same row as the project glossary, which
+  happens for a locale set.
+- **Design note — ordering and paging:** the merged list has no single SQL query, so it is
+  sorted and paginated in PHP by `usort()` + `array_slice()`. The comparator is
+  case-insensitive on term, then part of speech, then ID — the same shape as the single
+  glossary's `ORDER BY term, part_of_speech, id` — so both modes page consistently.
+- **Design note — editor fields:** `last_edited_by`, `user_login` and `user_display_name` are
+  excluded from the payload. The legacy API attached them only for the HTML view; exposing
+  them here would disclose user activity for no functional gain.
+
+Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_entries` | happy path, glossary scoping |
+| `test_get_items_requires_glossary_id` | S4, missing scope |
+| `test_get_items_unknown_glossary_returns_not_found` | S7, glossary |
+| `test_get_items_filters_by_term_case_insensitively` | `term` exact match |
+| `test_get_items_returns_every_part_of_speech_for_a_term` | `term` with several parts of speech |
+| `test_get_items_are_ordered` | ordering contract |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_items_rejects_translation_set_id_without_extended` | S5, inconsistent scope |
+| `test_get_items_rejects_extended_without_translation_set_id` | S5, inconsistent scope |
+| `test_get_items_extended_unknown_set_returns_not_found` | S7, set |
+| `test_get_items_extended_uses_the_parent_project_glossary` | `extended=true`, parent project |
+| `test_get_items_extended_merges_the_locale_glossary` | `extended=true`, merge and dedupe |
+| `test_get_item_returns_the_entry` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types, editor fields absent |
 | `test_get_item_links` | happy path, `_links` |
 | `test_get_item_unknown_id_returns_not_found` | S7 |
 | `test_get_item_zero_id_returns_not_found` | S7 |

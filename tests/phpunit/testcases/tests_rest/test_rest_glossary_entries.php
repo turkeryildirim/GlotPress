@@ -1,0 +1,444 @@
+<?php
+/**
+ * Tests for the REST API glossary entry endpoints.
+ *
+ * @package GlotPress
+ * @subpackage Tests
+ * @since 4.2.0
+ */
+
+/**
+ * @covers GP_REST_Glossary_Entries_Controller
+ */
+class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
+
+	/**
+	 * Returns the IDs in a collection response, in order.
+	 *
+	 * @param WP_REST_Response $response The response.
+	 * @return int[] IDs.
+	 */
+	private function ids( $response ) {
+		return wp_list_pluck( $response->get_data(), 'id' );
+	}
+
+	/**
+	 * Creates a project translation set with a glossary.
+	 *
+	 * @param string $locale Locale slug.
+	 * @return array `[ project, set, glossary ]`.
+	 */
+	private function project_glossary( $locale = 'de' ) {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => $locale,
+			)
+		);
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		return array( $project, $set, $glossary );
+	}
+
+	/**
+	 * Creates a glossary entry.
+	 *
+	 * @param GP_Glossary $glossary The glossary.
+	 * @param array       $args     Extra arguments.
+	 * @return GP_Glossary_Entry The entry.
+	 */
+	private function make_entry( $glossary, $args = array() ) {
+		return GP::$glossary_entry->create_and_select(
+			$args + array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'term',
+				'part_of_speech' => 'noun',
+				'translation'    => 'Term',
+				'comment'        => '',
+				'last_edited_by' => 1,
+			)
+		);
+	}
+
+	/**
+	 * The collection lists the entries of a glossary.
+	 */
+	public function test_get_items_returns_entries() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$one = $this->make_entry( $glossary, array( 'term' => 'alpha' ) );
+		$two = $this->make_entry( $glossary, array( 'term' => 'beta' ) );
+
+		// Another glossary's entries never leak in.
+		list( , , $other ) = $this->project_glossary( 'fr' );
+		$this->make_entry( $other, array( 'term' => 'gamma' ) );
+
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => $glossary->id ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $one->id, $two->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * Sad path: neither glossary_id nor an extended lookup is invalid.
+	 */
+	public function test_get_items_requires_glossary_id() {
+		$response = $this->dispatch( 'GET', '/glossary-entries' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_get_items_unknown_glossary_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * term is an exact, case-insensitive match.
+	 */
+	public function test_get_items_filters_by_term_case_insensitively() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$wanted = $this->make_entry( $glossary, array( 'term' => 'Hello' ) );
+		$this->make_entry( $glossary, array( 'term' => 'Hello world' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'hello',
+			)
+		);
+
+		$this->assertSame( array( $wanted->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * A term with several parts of speech returns every entry.
+	 */
+	public function test_get_items_returns_every_part_of_speech_for_a_term() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$noun = $this->make_entry( $glossary, array( 'term' => 'run', 'part_of_speech' => 'noun' ) );
+		$verb = $this->make_entry( $glossary, array( 'term' => 'run', 'part_of_speech' => 'verb' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'run',
+			)
+		);
+
+		$this->assertSame( array( $noun->id, $verb->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * Entries are ordered by term, then part of speech, then ID.
+	 */
+	public function test_get_items_are_ordered() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$alpha = $this->make_entry( $glossary, array( 'term' => 'alpha' ) );
+		$beta  = $this->make_entry( $glossary, array( 'term' => 'beta' ) );
+
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => $glossary->id ) );
+
+		$this->assertSame( array( $alpha->id, $beta->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * Pagination headers reflect the total.
+	 */
+	public function test_get_items_sends_pagination_headers() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->make_entry( $glossary, array( 'term' => 'term' . $i ) );
+		}
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'per_page'    => 2,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 3, (int) $headers['X-WP-Total'] );
+		$this->assertSame( 2, (int) $headers['X-WP-TotalPages'] );
+		$this->assertCount( 2, $response->get_data() );
+	}
+
+	/**
+	 * Sad path: page and offset together are rejected.
+	 */
+	public function test_get_items_rejects_page_and_offset_together() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'page'        => 1,
+				'offset'      => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'glotpress_invalid_pagination', $response );
+	}
+
+	/**
+	 * Sad path: translation_set_id without extended is ambiguous.
+	 */
+	public function test_get_items_rejects_translation_set_id_without_extended() {
+		list( , $set ) = $this->project_glossary();
+
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'translation_set_id' => $set->id ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: extended without translation_set_id is ambiguous.
+	 */
+	public function test_get_items_rejects_extended_without_translation_set_id() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'extended'    => true,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: extended with an unknown set is a 404.
+	 */
+	public function test_get_items_extended_unknown_set_returns_not_found() {
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'translation_set_id' => 999999,
+				'extended'           => true,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * extended=true falls back to the parent project's glossary.
+	 */
+	public function test_get_items_extended_uses_the_parent_project_glossary() {
+		$parent = $this->factory->project->create();
+		$child  = $this->factory->project->create( array( 'parent_project_id' => $parent->id ) );
+
+		$parent_set = $this->factory->translation_set->create(
+			array(
+				'project_id' => $parent->id,
+				'locale'     => 'de',
+			)
+		);
+		$child_set  = $this->factory->translation_set->create(
+			array(
+				'project_id' => $child->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $parent_set->id ) );
+		$entry    = $this->make_entry( $glossary );
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'translation_set_id' => $child_set->id,
+				'extended'           => true,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $entry->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * extended=true merges the locale glossary without hiding project entries.
+	 */
+	public function test_get_items_extended_merges_the_locale_glossary() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$project_entry = $this->make_entry( $glossary, array( 'term' => 'project' ) );
+
+		$locale_set = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'     => $set->locale,
+				'slug'       => $set->slug,
+			)
+		);
+		$locale_glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $locale_set->id ) );
+
+		$locale_entry = $this->make_entry( $locale_glossary, array( 'term' => 'locale' ) );
+
+		// A duplicate of a project entry is not repeated.
+		$this->make_entry( $locale_glossary, array( 'term' => 'project' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'translation_set_id' => $set->id,
+				'extended'           => true,
+			)
+		);
+
+		$this->assertSame( array( $locale_entry->id, $project_entry->id ), $this->ids( $response ) );
+	}
+
+	/**
+	 * A single entry is returned by ID.
+	 */
+	public function test_get_item_returns_the_entry() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry(
+			$glossary,
+			array(
+				'term'           => 'glossary',
+				'part_of_speech' => 'noun',
+				'translation'    => 'Glossar',
+				'comment'        => 'A note',
+			)
+		);
+
+		$response = $this->dispatch( 'GET', '/glossary-entries/' . $entry->id );
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $entry->id, $data['id'] );
+		$this->assertSame( $glossary->id, $data['glossary_id'] );
+		$this->assertSame( 'glossary', $data['term'] );
+		$this->assertSame( 'noun', $data['part_of_speech'] );
+		$this->assertSame( 'Glossar', $data['translation'] );
+		$this->assertSame( 'A note', $data['comment'] );
+	}
+
+	/**
+	 * The item carries the documented fields and hides the editor fields.
+	 */
+	public function test_get_item_returns_documented_fields() {
+		list( , , $glossary ) = $this->project_glossary();
+		$entry                 = $this->make_entry( $glossary );
+
+		$data = $this->dispatch( 'GET', '/glossary-entries/' . $entry->id )->get_data();
+
+		foreach ( array( 'term', 'part_of_speech', 'translation', 'comment' ) as $field ) {
+			$this->assertArrayHasKey( $field, $data );
+			$this->assertIsString( $data[ $field ] );
+		}
+
+		$this->assertIsInt( $data['id'] );
+		$this->assertIsInt( $data['glossary_id'] );
+		$this->assertArrayHasKey( 'date_modified', $data );
+
+		foreach ( array( 'last_edited_by', 'user_login', 'user_display_name' ) as $field ) {
+			$this->assertArrayNotHasKey( $field, $data );
+		}
+	}
+
+	/**
+	 * The item links to itself, the collection and its glossary.
+	 */
+	public function test_get_item_links() {
+		list( , , $glossary ) = $this->project_glossary();
+		$entry                 = $this->make_entry( $glossary );
+
+		$links = $this->dispatch( 'GET', '/glossary-entries/' . $entry->id )->get_links();
+
+		$this->assertArrayHasKey( 'self', $links );
+		$this->assertStringEndsWith( '/glotpress/v1/glossary-entries/' . $entry->id, $links['self'][0]['href'] );
+		$this->assertArrayHasKey( 'collection', $links );
+		$this->assertArrayHasKey( 'up', $links );
+		$this->assertStringEndsWith( '/glossaries/' . $glossary->id, $links['up'][0]['href'] );
+	}
+
+	/**
+	 * Sad path: an unknown ID is a 404 with a stable code.
+	 */
+	public function test_get_item_unknown_id_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/glossary-entries/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_not_found', $response );
+	}
+
+	/**
+	 * Sad path: ID 0 is not a glossary entry.
+	 */
+	public function test_get_item_zero_id_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/glossary-entries/0' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_not_found', $response );
+	}
+
+	/**
+	 * Sad path: a non-numeric ID does not match the route.
+	 */
+	public function test_get_item_non_numeric_id_returns_rest_no_route() {
+		$response = $this->dispatch( 'GET', '/glossary-entries/abc' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+	}
+
+	/**
+	 * Sad path: an unsupported method is a route error.
+	 */
+	public function test_unsupported_method_returns_rest_no_route() {
+		$response = $this->dispatch( 'POST', '/glossary-entries' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+	}
+
+	/**
+	 * OPTIONS documents the collection and the item schema.
+	 */
+	public function test_options_documents_the_schema() {
+		$data = $this->dispatch( 'OPTIONS', '/glossary-entries' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertArrayHasKey( 'schema', $data );
+		$this->assertArrayHasKey( 'term', $data['schema']['properties'] );
+		$this->assertArrayHasKey( 'part_of_speech', $data['schema']['properties'] );
+		$this->assertArrayHasKey( 'glossary_id', $data['endpoints'][0]['args'] );
+		$this->assertArrayHasKey( 'extended', $data['endpoints'][0]['args'] );
+	}
+}

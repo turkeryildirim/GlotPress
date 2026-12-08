@@ -823,3 +823,98 @@ The response carries `self`, `collection` and `up` (the translation set) links.
 **Differences from the legacy `/api/` surface:** the legacy surface had no glossary routes; a
 glossary was reachable only through the HTML pages under the project/locale/set path. Those
 paths disappear here because only numeric IDs are addressable.
+
+### `GET /glossary-entries`
+
+Lists glossary entries.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `glossary_id` | integer | — | Glossary to list. Required unless `translation_set_id` and `extended` are used |
+| `translation_set_id` | integer | — | Set whose merged glossary is listed. Only valid with `extended=true` |
+| `extended` | boolean | `false` | Merge the project glossary with the locale glossary, as the translation editor does |
+| `term` | string | — | Only entries whose term matches exactly, case-insensitively |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+
+Entries are ordered by `term`, then `part_of_speech`, then ID.
+
+> **Two ways to list.** Either name a single glossary with `glossary_id`, or ask for the
+> glossary the editor shows with `translation_set_id` + `extended=true`. The two are
+> mutually exclusive: an extended listing can span two glossaries, so a single `glossary_id`
+> would contradict the result. Sending one without the other is a `400`.
+
+> **`extended=true`** uses the project's glossary, falling back to the closest parent
+> project's, then merges the locale glossary. A locale entry that duplicates a project entry
+> (same term and part of speech) is not repeated.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/glossary-entries?glossary_id=1'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "glossary_id": 1,
+    "term": "glossary",
+    "part_of_speech": "noun",
+    "translation": "Glossar",
+    "comment": "",
+    "date_modified": "2026-12-08 09:20:11"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Entry ID |
+| `glossary_id` | integer | Glossary the entry belongs to |
+| `term` | string | Term |
+| `part_of_speech` | string | `noun`, `verb`, `adjective`, … |
+| `translation` | string | Translation of the term |
+| `comment` | string | Comment about the term |
+| `date_modified` | string\|null | Date the entry was last modified |
+
+The editor-only fields `last_edited_by`, `user_login` and `user_display_name` are not
+returned: they add nothing to a read-only glossary and would disclose who edited what.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument is invalid, or the `glossary_id` / `translation_set_id` + `extended` combination is inconsistent |
+| `404` | `glotpress_glossary_not_found` | `glossary_id` names a glossary that does not exist |
+| `404` | `glotpress_translation_set_not_found` | `translation_set_id` names a set that does not exist |
+
+### `GET /glossary-entries/{id}`
+
+Returns a single glossary entry.
+
+**Permission:** none. The endpoint is public.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_glossary_entry_not_found` | No entry has that ID |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+The response carries `self`, `collection` and `up` (the glossary) links.
+
+**Differences from the legacy `/api/` surface:** the legacy API exposed glossary entries only
+through `/{project}/{locale}/{set}/glossary?extended=1`. That is now
+`translation_set_id` + `extended=true`; the project/locale/set path disappears because only
+numeric IDs are addressable.
