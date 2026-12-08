@@ -31,6 +31,7 @@ function gp_rest_get_controllers() {
 		'GP_REST_Translations_Controller',
 		'GP_REST_Glossaries_Controller',
 		'GP_REST_Glossary_Entries_Controller',
+		'GP_REST_Users_Controller',
 	);
 }
 
@@ -52,6 +53,7 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-translations-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossaries-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossary-entries-controller.php';
+	require_once __DIR__ . '/class-gp-rest-users-controller.php';
 
 	foreach ( gp_rest_get_controllers() as $controller_class ) {
 		$controller = new $controller_class();
