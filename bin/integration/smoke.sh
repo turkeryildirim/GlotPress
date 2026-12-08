@@ -692,6 +692,27 @@ assert_status 400 "the translations argument points at the submit endpoint"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
+echo "DELETE /translations/{id}"
+request DELETE "${BASE}/translations/${STRANGER_TRANSLATION_ID}" translator
+assert_status 204 "a validator deletes a translation"
+
+request GET "${BASE}/translations/${STRANGER_TRANSLATION_ID}"
+assert_status 404 "the deleted translation is gone"
+assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
+
+request DELETE "${BASE}/translations/1" stranger
+assert_status 403 "deleting needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/translations/1" ''
+assert_status 401 "an anonymous delete is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request DELETE "${BASE}/translations/999999" translator
+assert_status 404 "an unknown translation is a 404"
+assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
+
+echo
 echo "DELETE /translations/{id}/warnings/{key}"
 request DELETE "${BASE}/translations/${WARNED_TRANSLATION_ID}/warnings/placeholders" translator
 assert_status 200 "a warning is discarded"
