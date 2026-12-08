@@ -223,6 +223,45 @@ assert_status 404 "an unknown set is a 404"
 assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
 
 echo
+echo "GET /originals"
+request GET "${BASE}/originals?project_id=1"
+assert_status 200 "originals are listed anonymously"
+assert_body 'type == "array" and length == 3' "returns the seeded originals"
+assert_body '[.[].id] == [1, 2, 3]' "items are ordered by id"
+assert_body 'all(.[]; has("singular") and has("status") and has("priority") and has("references"))' "every item has the documented fields"
+assert_body 'all(.[]; .status == "active")' "statuses are returned without the storage sign"
+assert_body '.[] | select(.id == 1) | .singular == "Hello world" and .priority == 1' "the first original is high priority"
+
+request GET "${BASE}/originals"
+assert_status 400 "project_id is required"
+assert_error_code 'rest_missing_callback_param' "error code is rest_missing_callback_param"
+
+request GET "${BASE}/originals?project_id=999999"
+assert_status 404 "an unknown project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request GET "${BASE}/originals?project_id=1&status=active"
+assert_body 'length == 3' "status=active keeps every seeded original"
+
+request GET "${BASE}/originals?project_id=1&status=obsolete"
+assert_body 'length == 0' "status=obsolete matches nothing"
+
+request GET "${BASE}/originals?project_id=1&priority=1"
+assert_status 200 "the priority filter is accepted"
+assert_body '[.[].id] == [1]' "priority=1 narrows to the high priority original"
+
+request GET "${BASE}/originals?project_id=1&term=world"
+assert_body '[.[].id] == [1, 2]' "term matches the singular strings"
+
+request GET "${BASE}/originals/2"
+assert_status 200 "a single original is returned"
+assert_body '.id == 2 and .singular == "Goodbye world" and .project_id == 1' "the original has the seeded values"
+
+request GET "${BASE}/originals/999999"
+assert_status 404 "an unknown original is a 404"
+assert_error_code 'glotpress_original_not_found' "error code is glotpress_original_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
