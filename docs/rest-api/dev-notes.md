@@ -72,7 +72,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 764 tests
+vendor/bin/phpunit                       # 780 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -124,4 +124,55 @@ Test coverage map (`GP_Test_REST_Formats_Controller`):
 | `test_schema_documents_properties` | schema |
 
 No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
+
+### `GET /locales`, `GET /locales/{slug}` (LOC-01, LOC-02)
+
+- **Purpose and consumer:** lets a client enumerate selectable locales and look up a single one
+  by slug, instead of shipping a copy of GlotPress's locale table.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** `page`, `per_page`, `offset` from `GP_REST_Controller::get_collection_params()`,
+  plus `in_use` (boolean, default `false`). `in_use` maps to
+  `GP_Translation_Set::existing_locales()`, the same query the legacy locales page uses.
+- **Response fields:** 16 fields mirroring `GP_Locale`; see the end-user documentation for the
+  table. String fields are cast, `nplurals` is cast to `int`, and every optional code is emitted
+  as `null` rather than omitted, so the shape is stable across locales.
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`;
+  `404 glotpress_locale_not_found`; `404 rest_no_route`.
+- **Differences from legacy:** the legacy `/glotpress/locales/` page lists only locales that
+  already have a translation set. This endpoint lists all of them by default and offers
+  `in_use=true` for the legacy behaviour.
+- **Design note — ordering:** locales live in a static registry keyed by slug, so there is no
+  database order to inherit. `GP_Route_Locale::sort_locales()` sorts by `english_name`, so the
+  controller does the same via `GP_REST_Locales_Controller::compare_locales()` and adds the slug
+  as a tie breaker. Without the tie breaker two locales sharing an English name could swap order
+  between requests, which would make pagination skip or repeat items.
+- **Design note — test isolation:** `GP_UnitTestCase::clean_up_global_scope()` empties
+  `GP_Locales::$locales` before every test, and `GP_Locales::instance()` will not rebuild an
+  existing `$GLOBALS['gp_locales']`. `GP_UnitTestCase_REST::setUp()` therefore unsets the global
+  and rebuilds the registry; without it every locale lookup silently returns nothing and the
+  tests pass against an empty registry.
+
+Test coverage map (`GP_Test_REST_Locales_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_all_locales` | happy path, full collection |
+| `test_get_items_defaults_to_ten_per_page` | happy path, default pagination |
+| `test_get_items_are_sorted_by_english_name` | happy path, ordering contract |
+| `test_get_items_paginate` | happy path, `page` |
+| `test_get_items_in_use_only_returns_locales_with_sets` | happy path, `in_use=true` |
+| `test_get_items_in_use_defaults_to_false` | happy path, `in_use` default |
+| `test_get_items_rejects_invalid_in_use` | S5 |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_items_rejects_per_page_above_maximum` | S10 |
+| `test_get_item_returns_the_locale` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_links_to_self` | happy path, `_links.self` |
+| `test_get_item_unknown_slug_returns_not_found` | S7 |
+| `test_get_item_unknown_sub_route_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
 
