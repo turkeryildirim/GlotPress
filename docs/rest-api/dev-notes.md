@@ -45,6 +45,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_invalid_translation` | 422 | The translation failed GlotPress's blocking checks |
 | `glotpress_duplicate_translation` | 409 | An identical translation already exists, or the content was declined |
 | `glotpress_translation_storage_failed` | 500 | The translation could not be stored |
+| `glotpress_warning_not_found` | 404 | The translation has no warning with that key |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -77,7 +78,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1037 tests
+vendor/bin/phpunit                       # 1063 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -929,3 +930,78 @@ Test coverage map (`GP_Test_REST_Translations_Controller`, write tests):
 | `test_patch_item_rejects_the_translations_argument` | S5, pointer to POST |
 | `test_patch_item_rejects_approving_a_translation_with_errors` | S9, 422 on approve |
 | `test_write_options_document_the_arguments` | discoverability, both endpoints' args |
+
+### `POST /translations/batch`, `DELETE /translations/{id}/warnings/{key}` (TR-05, TR-06)
+
+- **Purpose and consumer:** the reviewer's toolbar — approve a page of suggestions in one
+  call, and clear a warning flag — without scraping the editor.
+- **Permission:** the batch needs `approve` on the set, the legacy bulk route's gate, which
+  validator permissions satisfy. Discarding a warning keeps the legacy
+  `can_approve_translation_or_forbidden` gate: the author of a waiting suggestion may manage
+  its warnings, anyone else needs `approve/translation`.
+- **Arguments:** the batch takes `translation_set_id`, `action`
+  (`approve`, `reject`, `changesrequested`, `fuzzy`, `copy-original`) and `ids[]` —
+  translation IDs or the editor's row IDs (`original_id-translation_id`, with an empty
+  translation part for untranslated originals, which is how `copy-original` addresses
+  them), per the plan's "accept both, document one". `set-priority` is deliberately absent:
+  priorities belong to originals, and the originals write endpoints own them. The warning
+  route takes the warning key in the path.
+- **Response fields:** the batch returns `{ action, translation_set_id, results[] }`, one
+  entry per input ID (`input` echo, `id`, `row_id` where known, `result`, `status` where
+  applicable, `translation_id` for copies). The warning route returns the updated
+  translation row.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{set,translation}_not_found`; `404 glotpress_warning_not_found`; `500
+  glotpress_translation_storage_failed`.
+- **Design note — per-ID results:** the legacy route silently drops row IDs outside the set
+  and reports only aggregate counts ("5 approved, 2 refused"). A REST client cannot map an
+  aggregate back to its IDs, so the endpoint reports every ID with its own outcome; the
+  results vocabulary covers everything the legacy counted plus what it dropped silently
+  (`out_of_scope`, `not_found`, `invalid`).
+- **Design note — key-only warnings:** agreed with the product owner: warnings are stored
+  per plural form, but a caller seeing the same key on several forms wants them all gone, so
+  the route addresses the key and discards it everywhere. The legacy hook
+  `gp_warning_discarded` still fires with the same payload, so listeners keep working.
+- **Design note — copy-original:** the flow is `_bulk_copy_original()`'s: first form gets the
+  singular, the others the plural; originals with any current, waiting, fuzzy or
+  changes-requested translation are skipped; the copy is created as `waiting` and then
+  `set_status('current')` — a copy that cannot be approved stays a suggestion. The
+  status actions all go through `GP_Translation::set_status()`, so superseding, demotions and
+  cache cleaning are the editor's code paths, and an approval whose row has blocking errors
+  is `refused` with the row left alone.
+- **Design note — hidden originals:** the batch applies the same non-disclosure rule as the
+  item routes: a translation of a hidden original is `out_of_scope` for callers who cannot
+  write to the project, rather than a 404 per ID, because the ID was already named by the
+  caller — the result only says the batch did not touch it.
+
+Test coverage map (`GP_Test_REST_Translations_Controller`, batch and warning tests):
+
+| Test | Case |
+| --- | --- |
+| `test_delete_warning_discards_the_warning` | happy path, persisted |
+| `test_delete_warning_discards_only_the_key` | other keys survive |
+| `test_delete_warning_discards_the_key_from_every_form` | all-forms contract |
+| `test_delete_warning_fires_the_hook` | `gp_warning_discarded` compatibility |
+| `test_delete_warning_allows_the_author_of_a_waiting_suggestion` | S2, own-waiting exception |
+| `test_delete_warning_requires_authentication` | S1 |
+| `test_delete_warning_forbids_users_without_the_right` | S2 |
+| `test_delete_warning_unknown_key_returns_not_found` | S7, warning |
+| `test_delete_warning_unknown_translation_returns_not_found` | S7, translation |
+| `test_delete_warning_unsupported_method_returns_rest_no_route` | S8, DELETE-only |
+| `test_batch_approves_translations` | happy path, result shape |
+| `test_batch_accepts_row_ids` | row ID inputs |
+| `test_batch_rejects_and_requests_changes` | `reject`, `changesrequested` |
+| `test_batch_reports_out_of_scope_ids` | set scoping, untouched |
+| `test_batch_reports_hidden_translations_as_out_of_scope` | S13 in batch form |
+| `test_batch_reports_unknown_and_invalid_ids` | `not_found`, `invalid` |
+| `test_batch_reports_refused_approvals` | S9 in batch form, others still run |
+| `test_batch_copy_original_copies_untranslated_originals` | happy path, copy |
+| `test_batch_copy_original_skips_translated_originals` | `skipped` |
+| `test_batch_copy_original_reports_failed_copies` | `failed`, blocking errors |
+| `test_batch_requires_authentication` | S1 |
+| `test_batch_forbids_users_without_the_right` | S2 |
+| `test_batch_unknown_set_returns_not_found` | S7 |
+| `test_batch_rejects_an_unknown_action` | S5, enum without `set-priority` |
+| `test_batch_requires_ids` | S4, required and non-empty |
+| `test_batch_options_document_the_arguments` | discoverability |

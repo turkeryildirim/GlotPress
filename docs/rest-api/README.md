@@ -1464,3 +1464,110 @@ glotpress_invalid_translation` instead of becoming current.
 **Differences from the legacy `/api/` surface:** the legacy flow posted a status change to the
 editor's HTML route. The REST version keeps the exact transition rules but addresses the
 translation by its global ID.
+
+### `POST /translations/batch`
+
+Applies one bulk action to a translation set's translations, one result per ID. This is the
+bulk of the editor's approve/reject toolbar.
+
+**Permission:** `approve` on the translation set.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `translation_set_id` | integer | — | **required**. The set the batch operates on. IDs outside it are reported and never touched |
+| `action` | string | — | **required**. `approve`, `reject`, `changesrequested`, `fuzzy` or `copy-original` |
+| `ids` | (integer\|string)[] | — | **required**. Translation IDs, or the editor's row IDs `original_id-translation_id` |
+
+`copy-original` addresses untranslated originals through the row ID form `original_id-`,
+with an empty translation part. `set-priority` is not a batch action here: priorities belong
+to originals, not translations.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/translations/batch' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"translation_set_id":1,"action":"approve","ids":[5,6,"2-7"]}'
+```
+
+```json
+{
+  "action": "approve",
+  "translation_set_id": 1,
+  "results": [
+    { "input": "5", "id": 5, "row_id": "2-5", "result": "ok", "status": "current" },
+    { "input": "6", "id": 6, "result": "refused" },
+    { "input": "2-7", "id": 7, "row_id": "2-7", "result": "out_of_scope" }
+  ]
+}
+```
+
+**Result codes**
+
+| Result | When |
+| --- | --- |
+| `ok` | The action was applied; `status` carries the new status |
+| `refused` | The approval was blocked by the translation's blocking errors |
+| `error` | The transition failed without reported errors |
+| `copied` | `copy-original` created a translation; `translation_id` and `status` carry it |
+| `skipped` | `copy-original` found the original already translated |
+| `failed` | `copy-original` could not create a valid translation |
+| `out_of_scope` | The ID is not in the requested set, or its original is hidden from the caller |
+| `not_found` | The ID names nothing |
+| `invalid` | The ID is neither a number nor a row ID |
+
+The legacy bulk route silently drops IDs outside the set; the REST version reports every ID
+with its own result instead. Approvals blocked by translation errors leave the row `waiting`
+(`refused`), and approving supersedes the original's other current, waiting, fuzzy and
+changes-requested rows to `old`, exactly as approving in the editor does.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; per-ID results in the body |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | An argument is invalid, `ids` is empty, or the action is unknown |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy bulk route was the editor's form
+post with row IDs from checkboxes, reporting only aggregated counts. The REST version keeps
+the same actions and transitions, accepts both ID forms, and reports each ID's outcome.
+
+### `DELETE /translations/{id}/warnings/{key}`
+
+Discards the warnings with one key from a translation, from every plural form it appears on.
+
+**Permission:** the author of a `waiting` translation may discard its warnings; anyone else
+needs the `approve` right, which validator permissions grant.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/translations/4/warnings/placeholders' \
+  -u application-password
+```
+
+The response is the updated translation, with the same shape as
+`GET /translations/{id}`; a translation left without warnings reports `null`. The legacy
+`gp_warning_discarded` action fires, so plugins listening to it keep working.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right |
+| `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden from the caller |
+| `404` | `glotpress_warning_not_found` | The translation has no warning with that key |
+| `500` | `glotpress_translation_storage_failed` | The translation could not be saved |
+
+**Differences from the legacy `/api/` surface:** the editor discards a warning on one
+plural form at a time; the REST version removes the key from every form, which is what a
+caller seeing the same warning on several forms wants.
