@@ -464,4 +464,359 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'references', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'project_id', $data['endpoints'][0]['args'] );
 	}
+
+	/**
+	 * Creates a user with the write right on the given projects and makes them the
+	 * current one.
+	 *
+	 * @param int[] $project_ids The projects the user may write to.
+	 * @return int The user ID.
+	 */
+	private function act_as_writer_of( $project_ids ) {
+		$user_id = $this->factory->user->create();
+
+		foreach ( (array) $project_ids as $project_id ) {
+			GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'write',
+					'object_type' => 'project',
+					'object_id'   => $project_id,
+				)
+			);
+		}
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * Creates a GlotPress admin and makes them the current user.
+	 *
+	 * @return int The user ID.
+	 */
+	private function act_as_admin() {
+		$user_id = $this->factory->user->create_admin();
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A writer changes an original's priority.
+	 */
+	public function test_patch_item_changes_the_priority() {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 1 ) )->get_data();
+
+		$this->assertSame( 1, $data['priority'] );
+		$this->assertSame( 1, (int) GP::$original->get( $original->id )->priority );
+	}
+
+	/**
+	 * Writers may change the priority of a hidden original.
+	 */
+	public function test_patch_item_allows_writers_to_change_hidden_originals() {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 0 ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 0, (int) GP::$original->get( $original->id )->priority );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not edit.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$original = $this->factory->original->create( array( 'status' => '+active' ) );
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 1 ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: editing needs the write right on the original's project.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 1 ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: hidden originals are not disclosed to non-writers.
+	 */
+	public function test_patch_item_hidden_original_returns_not_found_for_strangers() {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 0 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_original_not_found', $response );
+	}
+
+	/**
+	 * Sad path: only the model's priorities are accepted.
+	 */
+	public function test_patch_item_rejects_an_unknown_priority() {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 5 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the priority argument is required.
+	 */
+	public function test_patch_item_rejects_missing_priority() {
+		$original = $this->factory->original->create( array( 'status' => '+active' ) );
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * Sad path: an unknown original is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/originals/999999', array( 'priority' => 1 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_original_not_found', $response );
+	}
+
+	/**
+	 * The batch applies one priority to every original of the project.
+	 */
+	public function test_batch_sets_the_priority() {
+		$project = $this->factory->project->create();
+
+		$ids = array();
+		for ( $i = 0; $i < 3; $i++ ) {
+			$ids[] = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) )->id;
+		}
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => $ids,
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( (int) $project->id, $data['project_id'] );
+		$this->assertSame( 1, $data['priority'] );
+
+		foreach ( $data['results'] as $index => $result ) {
+			$this->assertSame( 'ok', $result['result'] );
+			$this->assertSame( 1, $result['priority'] );
+			$this->assertSame( 1, (int) GP::$original->get( $ids[ $index ] )->priority );
+		}
+	}
+
+	/**
+	 * Originals of other projects and unknown IDs are reported per ID.
+	 */
+	public function test_batch_reports_out_of_scope_and_unknown_ids() {
+		$project     = $this->factory->project->create();
+		$other        = $this->factory->project->create();
+		$other_original = $this->factory->original->create( array( 'project_id' => $other->id, 'status' => '+active' ) );
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => array( $other_original->id, 999999 ),
+				'priority'   => 1,
+			)
+		)->get_data();
+
+		$this->assertSame( 'out_of_scope', $data['results'][0]['result'] );
+		$this->assertSame( 0, (int) GP::$original->get( $other_original->id )->priority );
+
+		$this->assertSame( 'not_found', $data['results'][1]['result'] );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not batch.
+	 */
+	public function test_batch_requires_authentication() {
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => 1,
+				'ids'        => array( 1 ),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: the batch needs the write right on the project.
+	 */
+	public function test_batch_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => array( 1 ),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_batch_unknown_project_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => 999999,
+				'ids'        => array( 1 ),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: only the model's priorities are accepted.
+	 */
+	public function test_batch_rejects_an_unknown_priority() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => array( 1 ),
+				'priority'   => 5,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: ids are required and may not be empty.
+	 */
+	public function test_batch_requires_ids() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => array(),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * OPTIONS documents the batch arguments.
+	 */
+	public function test_batch_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/originals/batch' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'project_id', 'ids', 'priority' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
 }

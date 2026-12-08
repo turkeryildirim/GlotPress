@@ -54,6 +54,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_invalid_project` | 422 | The project failed the model's validation |
 | `glotpress_duplicate_translation_set` | 409 | The project and locale already have a set with this slug |
 | `glotpress_translation_set_storage_failed` | 500 | The translation set could not be stored or deleted |
+| `glotpress_original_storage_failed` | 500 | The original could not be stored |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -86,7 +87,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1176 tests
+vendor/bin/phpunit                       # 1192 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1350,3 +1351,49 @@ Test coverage map (`GP_Test_REST_Glossaries_Controller`, write tests):
 | `test_delete_item_forbids_users_without_the_right` | S2, approve does not include delete |
 | `test_delete_item_unknown_id_returns_not_found` | S7 |
 | `test_write_options_document_the_arguments` | discoverability |
+
+### `PATCH /originals/{id}`, `POST /originals/batch` (ORG-03, ORG-04)
+
+- **Purpose and consumer:** steering reviewers' attention — raising the strings that
+  matter, hiding the ones that should not be translated.
+- **Permission:** the `write` right on the original's project for both endpoints, the
+  legacy bulk gate. The item route applies the hidden rule like the reads: a hidden
+  original is a `404` to callers without that right, and a writer changing a hidden
+  original's priority is the inverse case.
+- **Arguments:** `priority`, validated against `GP_Original::$priorities` — the enum is
+  built from the model's list so the values and the editor's dropdown cannot drift. The
+  batch takes `project_id`, `ids[]` (plain original IDs) and the same `priority`.
+- **Response fields:** the item shape for PATCH; the batch returns
+  `{ project_id, priority, results[] }` with `ok`, `out_of_scope`, `not_found` and `error`
+  per ID.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{project,original}_not_found`; `500 glotpress_original_storage_failed`.
+- **Design note — priority only:** the original's text and status come from imports, and
+  the plan's argument list gives PATCH the priority alone. A caller needing new strings
+  re-imports (`POST /projects/{id}/import-originals`), which is also how the strings
+  became `obsolete`.
+- **Design note — the batch is `_bulk_set_priority()`:** per-ID updates, one failure never
+  stopping the rest, and IDs outside the project reported rather than silently dropped,
+  like the translation batch.
+
+Test coverage map (`GP_Test_REST_Originals_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_patch_item_changes_the_priority` | happy path, persisted |
+| `test_patch_item_allows_writers_to_change_hidden_originals` | S13 inverse |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_hidden_original_returns_not_found_for_strangers` | S13 |
+| `test_patch_item_rejects_an_unknown_priority` | S5 |
+| `test_patch_item_rejects_missing_priority` | S4 |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_batch_sets_the_priority` | happy path, per-ID results |
+| `test_batch_reports_out_of_scope_and_unknown_ids` | scoping |
+| `test_batch_requires_authentication` | S1 |
+| `test_batch_forbids_users_without_the_right` | S2 |
+| `test_batch_unknown_project_returns_not_found` | S7 |
+| `test_batch_rejects_an_unknown_priority` | S5 |
+| `test_batch_requires_ids` | S4 |
+| `test_batch_options_document_the_arguments` | discoverability |
