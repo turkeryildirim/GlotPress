@@ -262,6 +262,56 @@ assert_status 404 "an unknown original is a 404"
 assert_error_code 'glotpress_original_not_found' "error code is glotpress_original_not_found"
 
 echo
+echo "GET /translations"
+request GET "${BASE}/translations?translation_set_id=1"
+assert_status 200 "translations are listed anonymously"
+assert_body 'type == "array" and length == 3' "returns the seeded translations"
+assert_body '[.[].id] == [1, 2, 3]' "items are ordered by id"
+assert_body '[.[].status] == ["current", "waiting", "fuzzy"]' "statuses match the seed"
+assert_body 'all(.[]; has("translations") and has("singular") and has("row_id") and has("flags"))' "every item has the documented fields"
+assert_body '.[] | select(.id == 1) | .plural == null and .context == null and .original_status == "active"' "the joined original is returned"
+assert_body '.[] | select(.id == 1) | .row_id == "1-1"' "row_id is original_id-translation_id"
+assert_body '.[] | select(.id == 1) | .flags == ["gp-priority: high"]' "the high priority original adds a flag"
+
+request GET "${BASE}/translations"
+assert_status 400 "translation_set_id is required"
+assert_error_code 'rest_missing_callback_param' "error code is rest_missing_callback_param"
+
+request GET "${BASE}/translations?translation_set_id=999999"
+assert_status 404 "an unknown set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request GET "${BASE}/translations?translation_set_id=1&status=current"
+assert_body '[.[].id] == [1]' "status=current narrows to the current translation"
+
+request GET "${BASE}/translations?translation_set_id=1&status=rejected"
+assert_body 'length == 0' "status=rejected matches nothing"
+
+request GET "${BASE}/translations?translation_set_id=1&status=gone"
+assert_status 400 "an unknown status is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/translations?translation_set_id=1&term=welt"
+assert_status 200 "the term filter is accepted"
+assert_body '[.[].id] == [1, 2]' "term matches the translated strings"
+
+request GET "${BASE}/translations?translation_set_id=1&term=welt&term_scope=originals"
+assert_body 'length == 0' "term_scope=originals does not search translations"
+
+request GET "${BASE}/translations?translation_set_id=1&priority=1"
+assert_body '[.[].id] == [1]' "priority filters on the original"
+
+request GET "${BASE}/translations/2"
+assert_status 200 "a single translation is returned"
+assert_body '.id == 2 and .original_id == 2 and .translation_set_id == 1 and .status == "waiting"' "the translation has the seeded values"
+assert_body '.translations[0] == "Auf Wiedersehen Welt"' "the translation form is returned"
+assert_body '.singular == "Goodbye world"' "the original is joined"
+
+request GET "${BASE}/translations/999999"
+assert_status 404 "an unknown translation is a 404"
+assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
