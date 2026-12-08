@@ -352,6 +352,46 @@ assert_status 404 "an unknown glossary is a 404"
 assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
 
 echo
+echo "GET /glossary-entries"
+request GET "${BASE}/glossary-entries?glossary_id=1"
+assert_status 200 "glossary entries are listed anonymously"
+assert_body 'length == 1 and .[0].glossary_id == 1' "returns the seeded entry"
+assert_body '.[0].term == "world" and .[0].part_of_speech == "noun" and .[0].translation == "Welt"' "the entry has the seeded values"
+assert_body '.[0] | has("comment") and has("date_modified")' "every item has the documented fields"
+assert_body '.[0] | (has("last_edited_by") or has("user_login") or has("user_display_name")) | not' "editor-only fields are not exposed"
+
+request GET "${BASE}/glossary-entries?glossary_id=1&term=WORLD"
+assert_status 200 "the term filter is accepted"
+assert_body 'length == 1' "term matches case-insensitively"
+
+request GET "${BASE}/glossary-entries?glossary_id=1&term=missing"
+assert_body 'length == 0' "a term that does not exist returns nothing"
+
+request GET "${BASE}/glossary-entries"
+assert_status 400 "a scope is required"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/glossary-entries?glossary_id=999999"
+assert_status 404 "an unknown glossary is a 404"
+assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
+
+request GET "${BASE}/glossary-entries?translation_set_id=1"
+assert_status 400 "translation_set_id without extended is ambiguous"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/glossary-entries?translation_set_id=1&extended=true"
+assert_status 200 "the extended listing is accepted"
+assert_body 'length == 1 and .[0].term == "world"' "extended returns the effective glossary"
+
+request GET "${BASE}/glossary-entries/1"
+assert_status 200 "a single entry is returned"
+assert_body '.id == 1 and .glossary_id == 1 and .term == "world"' "the entry has the seeded values"
+
+request GET "${BASE}/glossary-entries/999999"
+assert_status 404 "an unknown entry is a 404"
+assert_error_code 'glotpress_glossary_entry_not_found' "error code is glotpress_glossary_entry_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
