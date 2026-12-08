@@ -189,6 +189,40 @@ assert_status 400 "an unknown locale is rejected"
 assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
 
 echo
+echo "GET /translation-sets"
+request GET "${BASE}/translation-sets"
+assert_status 200 "translation sets are listed anonymously"
+assert_body 'type == "array" and length == 1' "returns the seeded set"
+assert_body 'all(.[]; has("id") and has("project_id") and has("locale") and has("percent_translated") and has("last_modified"))' "every item has the documented fields"
+assert_body '.[0].locale == "de" and .[0].wp_locale == "de_DE"' "the set carries the locale and WP locale"
+
+request GET "${BASE}/translation-sets?project_id=1"
+assert_status 200 "the project_id filter is accepted"
+assert_body 'length == 1 and .[0].project_id == 1' "project_id filters by project"
+
+request GET "${BASE}/translation-sets?project_id=2"
+assert_body 'length == 0' "a project without sets returns an empty collection"
+
+request GET "${BASE}/translation-sets?locale=de&slug=default"
+assert_status 200 "the locale and slug filters are accepted"
+assert_body 'length == 1' "locale and slug narrow to one set"
+
+request GET "${BASE}/translation-sets?locale=zzz"
+assert_status 400 "an unknown locale is rejected"
+assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
+
+request GET "${BASE}/translation-sets/1"
+assert_status 200 "a single set is returned"
+assert_body '.id == 1 and .project_id == 1 and .locale == "de"' "the set has the seeded values"
+assert_body '.current_count == 1 and .waiting_count == 1 and .fuzzy_count == 1 and .all_count == 3' "the counts match the seeded translations"
+assert_body '.untranslated_count == 0 and .percent_translated == 33' "every original is translated, a third of it currently"
+assert_body '.last_modified != null and (.last_modified | type) == "string"' "the set reports when it was last modified"
+
+request GET "${BASE}/translation-sets/999999"
+assert_status 404 "an unknown set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"

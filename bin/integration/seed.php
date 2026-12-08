@@ -125,7 +125,7 @@ foreach ( array( 'Hello world', 'Goodbye world', 'Settings' ) as $index => $stri
 		array(
 			'project_id' => $project->id,
 			'singular'   => $string,
-			'status'     => 'active',
+			'status'     => '+active',
 			'priority'   => 0 === $index ? 1 : 0,
 		)
 	);
