@@ -177,13 +177,16 @@ GP::$glossary_entry->create(
 	)
 );
 
-// Permission fixtures: a translator who may approve on this set, and a stranger who may not.
-GP::$permission->create(
+// Permission fixtures: a translator appointed as validator on this set, as the validators
+// page does (GP_Validator_Permission writes the project|locale|set-slug row format), and a
+// stranger who may not.
+GP::$validator_permission->create(
 	array(
 		'user_id'     => $translator_id,
 		'action'      => 'approve',
-		'object_type' => 'translation-set',
-		'object_id'   => $set->id,
+		'project_id'  => $project->id,
+		'locale_slug' => $set->locale,
+		'set_slug'    => $set->slug,
 	)
 );
 
