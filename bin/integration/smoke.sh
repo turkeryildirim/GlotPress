@@ -1056,6 +1056,37 @@ assert_status 401 "an anonymous batch is rejected"
 assert_error_code 'rest_forbidden' "error code is rest_forbidden"
 
 echo
+echo "POST /translation-sets/batch"
+request POST "${BASE}/translation-sets/batch" admin '{"project_id":2,"locales":["de","fr","zzz"]}'
+assert_status 200 "the batch runs"
+assert_body '.project_id == 2 and .dry_run == false and (.results | length) == 3' "one result per locale"
+assert_body '.results[0].result == "created" and .results[0].slug == "default" and .results[0].name == "German" and .results[0].set.project_id == 2' "German is created"
+assert_body '.results[1].result == "created" and .results[1].name == "French (France)"' "French is created"
+assert_body '.results[2].result == "invalid_locale"' "the unknown locale is reported"
+
+request POST "${BASE}/translation-sets/batch" admin '{"project_id":2,"locales":["de"]}'
+assert_body '.results[0].result == "exists" and .results[0].set_id > 0' "an existing set is skipped"
+
+request POST "${BASE}/translation-sets/batch" admin '{"project_id":2,"locales":["es"],"dry_run":true}'
+assert_body '.dry_run == true and .results[0].result == "would_create"' "a dry run previews"
+assert_body '(.results[0] | has("set")) | not' "a dry run returns no set object"
+
+request GET "${BASE}/translation-sets?project_id=2"
+assert_body '[.[] | select(.locale == "es")] | length == 0' "the dry run created nothing"
+
+request POST "${BASE}/translation-sets/batch" admin '{"project_id":2,"locales":["de"],"sets":[{"locale":"es"}]}'
+assert_status 400 "the two list forms cannot be combined"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translation-sets/batch" translator '{"project_id":2,"locales":["es"]}'
+assert_status 403 "the batch needs the write right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/translation-sets/batch" '' '{"project_id":2,"locales":["es"]}'
+assert_status 401 "an anonymous batch is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
