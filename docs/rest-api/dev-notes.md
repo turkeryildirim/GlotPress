@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 945 tests
+vendor/bin/phpunit                       # 957 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -618,3 +618,65 @@ Test coverage map (`GP_Test_REST_Users_Controller`):
 | `test_options_documents_the_schema` | discoverability, schema, `months` arg |
 
 No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
+### `GET /locales/{slug}/projects` (LOC-03)
+
+- **Purpose and consumer:** the locale overview as data — which projects are translated in a
+  locale and how far along each one is, without scraping the locale HTML page.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** `set` (translation set slug, default `default`) plus the standard pagination
+  set.
+- **Response fields:** one row per active project that has a set in the locale with the
+  requested slug: `project` (the same eight fields as `GET /projects/{id}`), `set` (`id`,
+  `name`, `slug`, `locale`) and the four counts.
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`;
+  `404 glotpress_locale_not_found`; `404 glotpress_translation_set_not_found`.
+- **Design note — flat rows, no rollups:** the legacy locale page groups sub projects under
+  parents and adds a child's counts to the parent's totals when the child has no row of its
+  own, and drops active children of inactive parents as orphans. Those semantics live in the
+  template layer and are hard to express or paginate. The endpoint returns one row per
+  project with the set's own counts, ordered by `path` (which sorts parents before their
+  children), and lets the client build whatever tree it needs from `parent_project_id` and
+  `path`. Agreed with the product owner during implementation.
+- **Design note — counts:** `waiting_count()`, `current_count()`, `fuzzy_count()` and
+  `all_count()` are the `GP_Translation_Set` methods the editor and the project page use, so
+  the numbers cannot drift from the UI. They honour the hidden-original rule (anonymous
+  callers get the public counts) and are cached per set by
+  `update_status_breakdown()`, so a page costs one breakdown per set, not per count.
+- **Design note — active projects only:** the JOIN filters `p.active = 1`, like the legacy
+  page. An inactive project is invisible here even if it has sets.
+- **Design note — 404 on a missing set:** when the locale has no set with the requested slug
+  the endpoint answers `404 glotpress_translation_set_not_found`. The legacy page had an
+  asymmetry (an empty page for `default`, a 404 for a named slug); the REST version is
+  uniform: the set named in the request does not exist in that locale.
+- **Design note — two queries, not N+1:** the sets page is one JOIN query; the projects of
+  the page are fetched with one `IN (...)` query, mirroring the pattern in
+  `GP_Translation::for_translation()`, rather than one `GP_Project::get()` per row.
+
+Test coverage map (`GP_Test_REST_Locales_Controller`, locale projects tests):
+
+| Test | Case |
+| --- | --- |
+| `test_get_locale_projects_lists_projects` | happy path, locale scoping, row shape |
+| `test_get_locale_projects_reports_counts` | happy path, per-status counts, `all_count` |
+| `test_get_locale_projects_excludes_hidden_originals_from_counts` | S13, counts |
+| `test_get_locale_projects_orders_by_project_path` | ordering contract |
+| `test_get_locale_projects_omits_inactive_projects` | active filter |
+| `test_get_locale_projects_filters_by_set_slug` | `set` filter |
+| `test_get_locale_projects_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_locale_projects_links` | happy path, `_links` |
+| `test_get_locale_projects_unknown_locale_returns_not_found` | S7, locale |
+| `test_get_locale_projects_unknown_set_slug_returns_not_found` | S7, set |
+| `test_get_locale_projects_rejects_page_and_offset_together` | S11 |
+| `test_get_locale_projects_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
+
+### Verified plan decisions (read phase close-out)
+
+- **SYS-01 dropped:** `/wp-json/glotpress/v1` auto-indexes (verified against the integration
+  environment — it returns the namespace, every route with its arguments, and `_links`), so a
+  separate namespace index endpoint would only duplicate the core index. The endpoint is not
+  implemented and the route table stays one shorter than the original 59.
+- **Locale ordering** (`GET /locales`): sorts by `english_name`, slug as tiebreaker — the
+  legacy page's order, made total so pagination is stable.

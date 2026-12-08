@@ -239,4 +239,270 @@ class GP_Test_REST_Locales_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'slug', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'nplurals', $data['schema']['properties'] );
 	}
+
+	/**
+	 * Creates an active project with a translation set.
+	 *
+	 * @param string $locale       Locale slug.
+	 * @param string $set_slug     Set slug.
+	 * @param array  $project_args Extra project arguments.
+	 * @return array `[ project, set ]`.
+	 */
+	private function locale_project( $locale = 'de', $set_slug = 'default', $project_args = array() ) {
+		$project = $this->factory->project->create(
+			$project_args + array(
+				'name'   => 'Project',
+				'slug'   => 'project',
+				'active' => 1,
+			)
+		);
+
+		$set = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => $locale,
+				'slug'       => $set_slug,
+			)
+		);
+
+		return array( $project, $set );
+	}
+
+	/**
+	 * The locale projects endpoint lists one row per project with a matching set.
+	 */
+	public function test_get_locale_projects_lists_projects() {
+		list( $project, $set ) = $this->locale_project( 'de' );
+
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) )->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo',
+				'status'             => 'current',
+			)
+		);
+
+		// A set of another locale, which must not appear.
+		$this->locale_project( 'fr' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 1, $response->get_data() );
+
+		$row = $response->get_data()[0];
+
+		$this->assertSame( $project->id, $row['project']['id'] );
+		$this->assertSame( 'Project', $row['project']['name'] );
+		$this->assertSame( 'project', $row['project']['path'] );
+		$this->assertNull( $row['project']['parent_project_id'] );
+		$this->assertTrue( $row['project']['active'] );
+
+		$this->assertSame( $set->id, $row['set']['id'] );
+		$this->assertSame( 'default', $row['set']['slug'] );
+		$this->assertSame( 'de', $row['set']['locale'] );
+	}
+
+	/**
+	 * Each row reports the counts of its own set.
+	 */
+	public function test_get_locale_projects_reports_counts() {
+		list( $project, $set ) = $this->locale_project( 'de' );
+
+		$originals = array();
+		foreach ( array( 'One', 'Two', 'Three' ) as $singular ) {
+			$originals[] = $this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'singular'   => $singular,
+					'status'     => '+active',
+				)
+			);
+		}
+
+		$statuses = array( 'current', 'waiting', 'fuzzy' );
+		foreach ( $statuses as $index => $status ) {
+			$this->factory->translation->create(
+				array(
+					'original_id'        => $originals[ $index ]->id,
+					'translation_set_id' => $set->id,
+					'translation_0'      => 'Translation ' . $index,
+					'status'             => $status,
+				)
+			);
+		}
+
+		$row = $this->dispatch( 'GET', '/locales/de/projects' )->get_data()[0];
+
+		$this->assertSame( 1, $row['current_count'] );
+		$this->assertSame( 1, $row['waiting_count'] );
+		$this->assertSame( 1, $row['fuzzy_count'] );
+		$this->assertSame( 3, $row['all_count'] );
+	}
+
+	/**
+	 * Hidden originals are not counted for anonymous callers.
+	 */
+	public function test_get_locale_projects_excludes_hidden_originals_from_counts() {
+		list( $project, $set ) = $this->locale_project( 'de' );
+
+		$visible = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Visible',
+				'status'     => '+active',
+			)
+		);
+		$this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hidden',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $visible->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Sichtbar',
+				'status'             => 'current',
+			)
+		);
+
+		$row = $this->dispatch( 'GET', '/locales/de/projects' )->get_data()[0];
+
+		$this->assertSame( 1, $row['all_count'] );
+		$this->assertSame( 1, $row['current_count'] );
+	}
+
+	/**
+	 * Rows are ordered by project path, so a parent precedes its children.
+	 */
+	public function test_get_locale_projects_orders_by_project_path() {
+		list( $parent, ) = $this->locale_project( 'de', 'default', array( 'name' => 'Root', 'slug' => 'root' ) );
+		$this->locale_project( 'de', 'default', array( 'name' => 'Branch', 'slug' => 'branch', 'parent_project_id' => $parent->id ) );
+
+		$rows = $this->dispatch( 'GET', '/locales/de/projects' )->get_data();
+
+		$this->assertSame(
+			array( 'root', 'root/branch' ),
+			wp_list_pluck( wp_list_pluck( $rows, 'project' ), 'path' )
+		);
+	}
+
+	/**
+	 * Inactive projects are not listed.
+	 */
+	public function test_get_locale_projects_omits_inactive_projects() {
+		$this->locale_project( 'de' );
+		$this->locale_project( 'de', 'default', array( 'name' => 'Inactive', 'slug' => 'inactive', 'active' => 0 ) );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects' );
+
+		$this->assertCount( 1, $response->get_data() );
+		$this->assertSame( 'project', $response->get_data()[0]['project']['path'] );
+	}
+
+	/**
+	 * The set filter narrows to the projects that have a set with that slug.
+	 */
+	public function test_get_locale_projects_filters_by_set_slug() {
+		$this->locale_project( 'de', 'default', array( 'name' => 'Default project', 'slug' => 'default-project' ) );
+		list( $formal, ) = $this->locale_project( 'de', 'formal', array( 'name' => 'Formal project', 'slug' => 'formal-project' ) );
+
+		$rows = $this->dispatch( 'GET', '/locales/de/projects', array( 'set' => 'formal' ) )->get_data();
+
+		$this->assertCount( 1, $rows );
+		$this->assertSame( $formal->id, $rows[0]['project']['id'] );
+		$this->assertSame( 'formal', $rows[0]['set']['slug'] );
+	}
+
+	/**
+	 * Pagination headers reflect the filtered total.
+	 */
+	public function test_get_locale_projects_sends_pagination_headers() {
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->locale_project( 'de', 'default', array( 'name' => 'Project ' . $i, 'slug' => 'project-' . $i ) );
+		}
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects', array( 'per_page' => 2 ) );
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 3, (int) $headers['X-WP-Total'] );
+		$this->assertSame( 2, (int) $headers['X-WP-TotalPages'] );
+		$this->assertCount( 2, $response->get_data() );
+	}
+
+	/**
+	 * Rows link to the locale, the project and the translation set.
+	 */
+	public function test_get_locale_projects_links() {
+		list( $project, $set ) = $this->locale_project( 'de' );
+
+		$links = $this->dispatch( 'GET', '/locales/de/projects' )->get_data()[0]['_links'];
+
+		$this->assertStringEndsWith( '/locales/de', $links['up'][0]['href'] );
+		$this->assertStringEndsWith( '/projects/' . $project->id, $links['project'][0]['href'] );
+		$this->assertStringEndsWith( '/translation-sets/' . $set->id, $links['translation-set'][0]['href'] );
+	}
+
+	/**
+	 * Sad path: an unknown locale is a 404.
+	 */
+	public function test_get_locale_projects_unknown_locale_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/locales/zzz/projects' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_locale_not_found', $response );
+	}
+
+	/**
+	 * Sad path: a set slug the locale does not have is a 404.
+	 */
+	public function test_get_locale_projects_unknown_set_slug_returns_not_found() {
+		$this->locale_project( 'de' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects', array( 'set' => 'formal' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: page and offset together are rejected.
+	 */
+	public function test_get_locale_projects_rejects_page_and_offset_together() {
+		$this->locale_project( 'de' );
+
+		$response = $this->dispatch(
+			'GET',
+			'/locales/de/projects',
+			array(
+				'page'   => 1,
+				'offset' => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'glotpress_invalid_pagination', $response );
+	}
+
+	/**
+	 * OPTIONS documents the locale projects schema and its arguments.
+	 */
+	public function test_get_locale_projects_options_documents_the_schema() {
+		$data = $this->dispatch( 'OPTIONS', '/locales/de/projects' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'project', 'set', 'waiting_count', 'current_count', 'fuzzy_count', 'all_count' ) as $property ) {
+			$this->assertArrayHasKey( $property, $data['schema']['properties'] );
+		}
+
+		$this->assertArrayHasKey( 'slug', $data['endpoints'][0]['args'] );
+		$this->assertArrayHasKey( 'set', $data['endpoints'][0]['args'] );
+	}
 }

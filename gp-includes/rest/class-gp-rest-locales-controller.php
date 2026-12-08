@@ -8,7 +8,7 @@
  */
 
 /**
- * Handles the read-only locales and single locale endpoints.
+ * Handles the read-only locales, single locale and locale projects endpoints.
  *
  * Locales are not database rows: they come from the static `GP_Locales` registry. Ordering
  * therefore has to be decided here. The legacy locales page sorts by `english_name`, so the
@@ -64,6 +64,20 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 					),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/(?P<slug>[A-Za-z0-9_-]+)/projects',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'get_locale_projects' ),
+					'permission_callback' => '__return_true',
+					'args'                => $this->get_locale_projects_params(),
+				),
+				'schema' => array( $this, 'get_locale_projects_schema' ),
 			)
 		);
 	}
@@ -150,6 +164,174 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $locale, $request ) );
+	}
+
+	/**
+	 * Retrieves the collection parameters of the locale projects endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array Collection parameters.
+	 */
+	public function get_locale_projects_params() {
+		$params = parent::get_collection_params();
+
+		$params['slug'] = array(
+			'description' => __( 'Slug of the locale.', 'glotpress' ),
+			'type'        => 'string',
+			'required'    => true,
+		);
+
+		$params['set'] = array(
+			'description'       => __( 'Slug of the translation set to report for each project.', 'glotpress' ),
+			'type'              => 'string',
+			'default'           => 'default',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		return $params;
+	}
+
+	/**
+	 * Returns the active projects of a locale, with the counts of one of its translation sets.
+	 *
+	 * One row per active project that has a translation set in the locale with the requested
+	 * slug. Every row carries that set's own counts; a parent project does not absorb the
+	 * counts of its sub projects, so a client can build any grouping it needs.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function get_locale_projects( $request ) {
+		$locale_slug = (string) $request->get_param( 'slug' );
+
+		if ( ! GP_Locales::by_slug( $locale_slug ) ) {
+			return $this->not_found_error(
+				'locale',
+				__( 'The requested locale could not be found.', 'glotpress' )
+			);
+		}
+
+		$pagination = $this->get_pagination( $request );
+		if ( is_wp_error( $pagination ) ) {
+			return $pagination;
+		}
+
+		$set_slug = (string) $request->get_param( 'set' );
+		if ( '' === $set_slug ) {
+			$set_slug = 'default';
+		}
+
+		global $wpdb;
+
+		$from  = "FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id";
+		$where = $wpdb->prepare( ' WHERE ts.locale = %s AND ts.slug = %s AND p.active = 1', $locale_slug, $set_slug );
+
+		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		if ( 0 === $total ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'The requested locale does not have a translation set with this slug.', 'glotpress' )
+			);
+		}
+
+		$sets = GP::$translation_set->many(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"SELECT ts.* {$from} {$where} ORDER BY p.path ASC, ts.id ASC LIMIT %d OFFSET %d",
+				$pagination['per_page'],
+				$pagination['offset']
+			)
+		);
+
+		$projects    = array();
+		$project_ids = array_map( 'intval', array_unique( wp_list_pluck( $sets, 'project_id' ) ) );
+
+		if ( $project_ids ) {
+			$projects = GP::$project->many(
+				$wpdb->prepare(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The list is built from %d placeholders only.
+					'SELECT * FROM ' . $wpdb->gp_projects . ' WHERE id IN (' . implode( ',', array_fill( 0, count( $project_ids ), '%d' ) ) . ')',
+					$project_ids
+				)
+			);
+			$projects = array_column( $projects, null, 'id' );
+		}
+
+		$data = array();
+		foreach ( $sets as $set ) {
+			if ( ! isset( $projects[ (int) $set->project_id ] ) ) {
+				continue;
+			}
+
+			$data[] = $this->prepare_response_for_collection(
+				$this->prepare_locale_project_for_response( $set, $projects[ (int) $set->project_id ], $request )
+			);
+		}
+
+		$response = rest_ensure_response( $data );
+
+		return $this->add_pagination_headers( $response, $total, $pagination, $request );
+	}
+
+	/**
+	 * Prepares a locale project row for the response.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set     The translation set.
+	 * @param GP_Project         $project The project.
+	 * @param WP_REST_Request    $request The request.
+	 * @return WP_REST_Response The response.
+	 */
+	protected function prepare_locale_project_for_response( $set, $project, $request ) {
+		$parent_id = (int) $project->parent_project_id;
+
+		$data = array(
+			'project'       => array(
+				'id'                  => (int) $project->id,
+				'name'                => (string) $project->name,
+				'slug'                => (string) $project->slug,
+				'path'                => (string) $project->path,
+				'description'         => (string) $project->description,
+				'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
+				'source_url_template' => (string) $project->source_url_template,
+				'active'              => (bool) $project->active,
+			),
+			'set'           => array(
+				'id'     => (int) $set->id,
+				'name'   => (string) $set->name,
+				'slug'   => (string) $set->slug,
+				'locale' => (string) $set->locale,
+			),
+			'waiting_count' => (int) $set->waiting_count(),
+			'current_count' => (int) $set->current_count(),
+			'fuzzy_count'   => (int) $set->fuzzy_count(),
+			'all_count'     => (int) $set->all_count(),
+		);
+
+		$response = rest_ensure_response( $data );
+
+		$response->add_link(
+			'up',
+			rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $data['set']['locale'] )
+		);
+
+		$response->add_link(
+			'project',
+			rest_url( trailingslashit( $this->namespace ) . 'projects/' . $data['project']['id'] )
+		);
+
+		$response->add_link(
+			'translation-set',
+			rest_url( trailingslashit( $this->namespace ) . 'translation-sets/' . $data['set']['id'] )
+		);
+
+		return $response;
 	}
 
 	/**
@@ -340,5 +522,120 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		);
 
 		return $this->add_additional_fields_schema( $this->schema );
+	}
+
+	/**
+	 * Retrieves the schema of a locale project row.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_locale_projects_schema() {
+		$project = array(
+			'type'       => 'object',
+			'context'    => array( 'view' ),
+			'readonly'   => true,
+			'properties' => array(
+				'id'                  => array(
+					'description' => __( 'Unique identifier for the project.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'name'                => array(
+					'description' => __( 'Name of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'slug'                => array(
+					'description' => __( 'Slug of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'path'                => array(
+					'description' => __( 'Path of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'description'         => array(
+					'description' => __( 'Description of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'parent_project_id'   => array(
+					'description' => __( 'ID of the parent project, or null for a top-level project.', 'glotpress' ),
+					'type'        => array( 'integer', 'null' ),
+				),
+				'source_url_template' => array(
+					'description' => __( 'URL template of the source code.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'active'              => array(
+					'description' => __( 'Whether the project is active.', 'glotpress' ),
+					'type'        => 'boolean',
+				),
+			),
+		);
+
+		$set = array(
+			'type'       => 'object',
+			'context'    => array( 'view' ),
+			'readonly'   => true,
+			'properties' => array(
+				'id'     => array(
+					'description' => __( 'Unique identifier for the translation set.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'name'   => array(
+					'description' => __( 'Name of the translation set.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'slug'   => array(
+					'description' => __( 'Slug of the translation set.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'locale' => array(
+					'description' => __( 'Slug of the locale of the translation set.', 'glotpress' ),
+					'type'        => 'string',
+				),
+			),
+		);
+
+		$count = array(
+			'context'  => array( 'view' ),
+			'readonly' => true,
+			'type'     => 'integer',
+		);
+
+		$schema = array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_locale_project',
+			'type'       => 'object',
+			'properties' => array(
+				'project'       => array(
+					'description' => __( 'The project.', 'glotpress' ),
+					'type'        => 'object',
+					'context'     => array( 'view' ),
+					'readonly'    => true,
+					'properties'  => $project['properties'],
+				),
+				'set'           => array(
+					'description' => __( 'The translation set the counts belong to.', 'glotpress' ),
+					'type'        => 'object',
+					'context'     => array( 'view' ),
+					'readonly'    => true,
+					'properties'  => $set['properties'],
+				),
+				'waiting_count' => array(
+					'description' => __( 'Number of waiting translations in the set.', 'glotpress' ),
+				) + $count,
+				'current_count' => array(
+					'description' => __( 'Number of current translations in the set.', 'glotpress' ),
+				) + $count,
+				'fuzzy_count'   => array(
+					'description' => __( 'Number of fuzzy translations in the set.', 'glotpress' ),
+				) + $count,
+				'all_count'     => array(
+					'description' => __( 'Number of originals in the project.', 'glotpress' ),
+				) + $count,
+			),
+		);
+
+		return $this->add_additional_fields_schema( $schema );
 	}
 }
