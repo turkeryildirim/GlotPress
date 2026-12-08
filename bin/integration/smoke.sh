@@ -434,6 +434,23 @@ assert_status 404 "stats for an unknown user are a 404"
 assert_error_code 'glotpress_user_not_found' "error code is glotpress_user_not_found"
 
 echo
+echo "GET /locales/{slug}/projects"
+request GET "${BASE}/locales/de/projects"
+assert_status 200 "locale projects are listed anonymously"
+assert_body 'length == 1 and .[0].project.id == 1 and .[0].project.path == "integration" and .[0].project.active == true and .[0].project.parent_project_id == null' "the row carries the project"
+assert_body '.[0].set.id == 1 and .[0].set.slug == "default" and .[0].set.locale == "de"' "the row carries the set"
+assert_body '.[0].current_count == 1 and .[0].waiting_count == 1 and .[0].fuzzy_count == 1 and .[0].all_count == 3' "the counts match the seed"
+assert_body '.[0]._links.up[0].href | endswith("/locales/de")' "rows link to the locale"
+
+request GET "${BASE}/locales/de/projects?set=missing"
+assert_status 404 "an unknown set slug is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request GET "${BASE}/locales/zzz/projects"
+assert_status 404 "an unknown locale is a 404"
+assert_error_code 'glotpress_locale_not_found' "error code is glotpress_locale_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
