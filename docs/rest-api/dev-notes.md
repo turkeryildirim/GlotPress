@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 922 tests
+vendor/bin/phpunit                       # 945 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -548,5 +548,73 @@ Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`):
 | `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
 | `test_unsupported_method_returns_rest_no_route` | S8 |
 | `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
+### `GET /users/{id}`, `GET /users/{id}/stats` (USR-02, USR-03)
+
+- **Purpose and consumer:** gives a client the public profile data and contribution
+  statistics the legacy profile page showed, keyed by numeric user ID.
+- **Permission:** none, public. Both `permission_callback`s are `__return_true`. The legacy
+  profile page was public too.
+- **Arguments:** `/users/{id}/stats` takes `months`, an integer between 1 and 24, default 2 —
+  the legacy page hard-coded the 2-month window; the REST version makes it explicit. The
+  bound is arbitrary but small enough to keep the query cheap.
+- **Response fields:** user = `id`, `user_login`, `display_name`, `user_nicename`,
+  `registered`. Stats = `months`, `locales[]`, `translation_sets[]`, `permissions[]`.
+- **Status codes:** `200`; `400 rest_invalid_param` (months out of range);
+  `404 glotpress_user_not_found`; `404 rest_no_route`.
+- **Design note — privacy:** the email address and the roles are never exposed. The legacy
+  public profile API returned neither, and a public endpoint has no business disclosing them.
+  `user_login` is public by design — the legacy profile URL is built from `user_nicename`,
+  which is derived from it.
+- **Design note — faithfulness to the profile queries:** `known_locales()` reproduces
+  `GP_Route_Profile::locales_known()` (all translations count, rejected included),
+  `recent_translation_sets()` reproduces `get_recent_translation_sets()` (2-month window,
+  `status != 'rejected'`, at most five sets, most recent first) with the window configurable,
+  and `approved_sets()` reproduces `get_permissions()` (approve permissions whose `object_id`
+  resolves to an existing set, validator-format only). One deliberate addition: ties in the
+  locale list are broken by slug so the ordering is deterministic.
+- **Design note — permissions listing:** validator permissions are stored with
+  `object_type = 'project|locale|set-slug'` and `object_id = 'project|locale|set'`, written by
+  the validators page via `GP_Validator_Permission`. Flat `translation-set` rows with a
+  numeric `object_id` — which `GP_Permission::user_can()` also honours — have no project
+  part to parse and are skipped, exactly as the legacy profile did. The permissions group of
+  the REST API (PRM-01) will expose every row.
+- **Design note — IDs over names:** the legacy payload dropped `project_id` and the set ID
+  from recent projects and forced clients to parse the `set_name` composite. The REST version
+  returns `id`, `project_id`, `name`, `slug` and `locale` per set, so a client can follow up
+  with `/translation-sets/{id}` and `/projects/{id}`.
+- **Design note — no user collection:** there is no `GET /users`. The legacy surface had
+  none, a WordPress site already exposes its own user list, and a GlotPress-specific
+  directory would be a user-harvesting surface.
+
+Test coverage map (`GP_Test_REST_Users_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_item_returns_the_user` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types, no email or roles |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7 |
+| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
+| `test_get_stats_defaults_to_two_months` | happy path, `months` default, sections |
+| `test_get_stats_lists_known_locales` | happy path, locale summary |
+| `test_get_stats_known_locales_count_rejected_translations` | legacy-faithful rejected handling |
+| `test_get_stats_locales_with_equal_counts_are_ordered_by_slug` | ordering tiebreak |
+| `test_get_stats_lists_recent_translation_sets` | happy path, set summary, recency order |
+| `test_get_stats_excludes_rejected_translations_from_recent_sets` | rejected excluded |
+| `test_get_stats_respects_the_months_window` | `months` filter, in and out of window |
+| `test_get_stats_limits_recent_sets_to_five` | five-set limit |
+| `test_get_stats_lists_approved_sets` | happy path, permissions summary |
+| `test_get_stats_skips_permissions_without_a_set` | validator-format-only listing |
+| `test_get_stats_links` | happy path, `_links` |
+| `test_get_stats_unknown_user_returns_not_found` | S7 |
+| `test_get_stats_rejects_months_below_one` | S5 |
+| `test_get_stats_rejects_months_above_24` | S5 |
+| `test_get_stats_rejects_non_numeric_months` | S5 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema, `months` arg |
 
 No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
