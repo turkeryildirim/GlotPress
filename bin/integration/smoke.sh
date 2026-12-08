@@ -569,6 +569,46 @@ request PATCH "${BASE}/settings" admin '{"per_page":15,"default_sort":{"by":"pri
 assert_status 200 "the defaults are restored"
 
 echo
+echo "POST /translations/batch"
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"approve","ids":[3]}'
+assert_status 200 "the batch is accepted"
+assert_body '.action == "approve" and .translation_set_id == 1 and .results[0].input == "3" and .results[0].result == "ok" and .results[0].status == "current"' "the fuzzy seed is approved"
+
+request GET "${BASE}/translations/3"
+assert_body '.status == "current"' "the batch approval persisted"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"copy-original","ids":["4-"]}'
+assert_status 200 "copy-original is accepted"
+assert_body '.results[0].result == "copied" and .results[0].status == "current"' "the untranslated original is copied"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"copy-original","ids":["1-"]}'
+assert_body '.results[0].result == "skipped"' "a translated original is skipped"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"approve","ids":[999999,"nonsense"]}'
+assert_status 200 "every ID gets its own result"
+assert_body '.results[0].result == "not_found" and .results[1].result == "invalid"' "unknown and malformed IDs are reported"
+
+request POST "${BASE}/translations/batch" stranger '{"translation_set_id":1,"action":"approve","ids":[1]}'
+assert_status 403 "the batch needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/translations/batch" '' '{"translation_set_id":1,"action":"approve","ids":[1]}'
+assert_status 401 "an anonymous batch is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":999999,"action":"approve","ids":[1]}'
+assert_status 404 "an unknown set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"set-priority","ids":[1]}'
+assert_status 400 "set-priority is not a batch action here"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"approve","ids":[]}'
+assert_status 400 "ids may not be empty"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
 echo "POST /translations"
 request POST "${BASE}/translations" translator '{"original_id":1,"translation_set_id":1,"translations":["Moin Welt"]}'
 assert_status 201 "a logged-in user submits a translation"
@@ -583,6 +623,7 @@ STRANGER_TRANSLATION_ID="$(jq -r '.id' "${BODY_FILE}")"
 request POST "${BASE}/translations" translator '{"original_id":4,"translation_set_id":1,"translations":["Hallo"]}'
 assert_status 201 "a warning does not block the submission"
 assert_body '.warnings[0].placeholders != null' "warnings are recalculated and stored"
+WARNED_TRANSLATION_ID="$(jq -r '.id' "${BODY_FILE}")"
 
 request POST "${BASE}/translations" translator '{"original_id":4,"translation_set_id":1,"translations":["Hallo %1$s und %2$s"]}'
 assert_status 422 "a translation with blocking errors is rejected"
@@ -649,6 +690,28 @@ assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 request PATCH "${BASE}/translations/2" translator '{"status":"rejected","translations":["Neu"]}'
 assert_status 400 "the translations argument points at the submit endpoint"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
+echo "DELETE /translations/{id}/warnings/{key}"
+request DELETE "${BASE}/translations/${WARNED_TRANSLATION_ID}/warnings/placeholders" translator
+assert_status 200 "a warning is discarded"
+assert_body '.warnings == null' "the translation has no warnings left"
+
+request DELETE "${BASE}/translations/${WARNED_TRANSLATION_ID}/warnings/length" translator
+assert_status 404 "a key the translation does not have is a 404"
+assert_error_code 'glotpress_warning_not_found' "error code is glotpress_warning_not_found"
+
+request DELETE "${BASE}/translations/999999/warnings/placeholders" translator
+assert_status 404 "an unknown translation is a 404"
+assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
+
+request DELETE "${BASE}/translations/1/warnings/placeholders" stranger
+assert_status 403 "discarding someone else's warnings needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/translations/1/warnings/placeholders" ''
+assert_status 401 "an anonymous discard is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
 
 echo
 echo "Pagination errors"
