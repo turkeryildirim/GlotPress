@@ -1087,6 +1087,66 @@ assert_status 401 "an anonymous batch is rejected"
 assert_error_code 'rest_forbidden' "error code is rest_forbidden"
 
 echo
+echo "GET/POST/DELETE /permissions"
+request GET "${BASE}/permissions" admin
+assert_status 200 "an administrator lists every permission"
+assert_body '[.[].action] | index("approve") != null' "the validator row is listed"
+
+request GET "${BASE}/permissions?project_id=1" admin
+assert_status 200 "the project filter is accepted"
+assert_body 'all(.[]; (.object_type == "project|locale|set-slug" and (.object_id | startswith("1|"))) or (.object_type == "project" and .object_id == "1"))' "only the project's rows are returned"
+
+request GET "${BASE}/permissions?project_id=1" translator
+assert_status 403 "a project validator may not list permissions"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request GET "${BASE}/permissions" translator
+assert_status 403 "listing without a project needs the admin right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request GET "${BASE}/permissions" ''
+assert_status 401 "anonymous callers may not list"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/permissions" admin '{"user_id":3,"action":"approve","object_type":"project|locale|set-slug","object_id":"2|de|default"}'
+assert_status 201 "an admin grants a validator right"
+assert_body '.user_id == 3 and .action == "approve" and .object_id == "2|de|default"' "the permission is echoed"
+NEW_PERMISSION_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/permissions" admin '{"user_id":3,"action":"approve","object_type":"project|locale|set-slug","object_id":"2|de|default"}'
+assert_status 409 "an identical grant is refused"
+assert_error_code 'glotpress_duplicate_permission' "error code is glotpress_duplicate_permission"
+
+request GET "${BASE}/permissions?user_id=3" admin
+assert_body '[.[].id] | index('"${NEW_PERMISSION_ID}"') != null' "the grantee's row is listed"
+
+request POST "${BASE}/permissions" translator '{"user_id":3,"action":"admin"}'
+assert_status 403 "granting the admin right needs an administrator"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/permissions" '' '{"user_id":3,"action":"read","object_type":"project","object_id":"1"}'
+assert_status 401 "an anonymous grant is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/permissions" admin '{"user_id":999999,"action":"write","object_type":"project","object_id":"1"}'
+assert_status 404 "an unknown grantee is a 404"
+assert_error_code 'glotpress_user_not_found' "error code is glotpress_user_not_found"
+
+request DELETE "${BASE}/permissions/${NEW_PERMISSION_ID}" translator
+assert_status 403 "a project validator may not revoke"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/permissions/${NEW_PERMISSION_ID}" admin
+assert_status 204 "the admin revokes the permission"
+
+request GET "${BASE}/permissions?user_id=3" admin
+assert_body 'length == 0' "the row is gone"
+
+request DELETE "${BASE}/permissions/999999" admin
+assert_status 404 "an unknown permission is a 404"
+assert_error_code 'glotpress_permission_not_found' "error code is glotpress_permission_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
