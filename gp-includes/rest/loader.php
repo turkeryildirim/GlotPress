@@ -34,6 +34,7 @@ function gp_rest_get_controllers() {
 		'GP_REST_Users_Controller',
 		'GP_REST_Meta_Controller',
 		'GP_REST_Settings_Controller',
+		'GP_REST_Permissions_Controller',
 	);
 }
 
@@ -58,6 +59,7 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-users-controller.php';
 	require_once __DIR__ . '/class-gp-rest-meta-controller.php';
 	require_once __DIR__ . '/class-gp-rest-settings-controller.php';
+	require_once __DIR__ . '/class-gp-rest-permissions-controller.php';
 
 	foreach ( gp_rest_get_controllers() as $controller_class ) {
 		$controller = new $controller_class();

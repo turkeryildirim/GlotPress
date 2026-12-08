@@ -55,6 +55,8 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_duplicate_translation_set` | 409 | The project and locale already have a set with this slug |
 | `glotpress_translation_set_storage_failed` | 500 | The translation set could not be stored or deleted |
 | `glotpress_original_storage_failed` | 500 | The original could not be stored |
+| `glotpress_duplicate_permission` | 409 | The user already has this permission |
+| `glotpress_permission_storage_failed` | 500 | The permission could not be stored or deleted |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -87,7 +89,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1203 tests
+vendor/bin/phpunit                       # 1226 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1438,3 +1440,67 @@ Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, batch tests):
 | `test_batch_forbids_users_without_the_right` | S2 |
 | `test_batch_unknown_project_returns_not_found` | S7 |
 | `test_batch_options_document_the_arguments` | discoverability |
+
+### `GET /permissions`, `POST /permissions`, `DELETE /permissions/{id}` (PRM-01, PRM-02, PRM-03)
+
+- **Purpose and consumer:** rights management — appointing validators, granting project
+  writers, and cleaning up what the UI's permissions page did, plus the global rows that
+  previously needed the CLI.
+- **Permission:** the gates follow the target. A GlotPress administrator
+  (`current_user_can( 'admin' )`) manages any permission; a project writer manages the
+  permissions that target their project — `project` rows naming it, validator rows whose
+  `object_id` starts with the project ID, and `translation-set` rows of its sets — exactly
+  what the legacy permissions page could do, just without being on that project's page.
+  The global `admin` right and object-less permissions are administrators-only, per the
+  plan's note that granting `admin` must require an admin.
+- **Arguments:** the list filters by `user_id`, `action`, `object_type`, `object_id` and
+  `project_id` — the project filter matches the project's own rows and its validator rows,
+  which is what the legacy page showed. The grant takes `user_id`, `action` (enum frozen
+  to the actions the codebase checks: `read`, `write`, `approve`, `delete`, `edit`,
+  `import-waiting`, `admin`, verified against every `can()` call), and optional
+  `object_type`/`object_id` — null objects are the wildcard rows, which is how the global
+  `admin` right is stored.
+- **Response fields:** `{ id, user_id, action, object_type, object_id }` with `object_*`
+  nullable; `up` links to the grantee.
+- **Status codes:** `200`; `201`; `204`; `400 rest_missing_callback_param`; `400
+  glotpress_invalid_pagination`; `400 rest_invalid_param`; `401 rest_forbidden`; `403
+  glotpress_forbidden`; `404 glotpress_{user,project,translation_set,permission}_not_found`;
+  `409 glotpress_duplicate_permission`; `500 glotpress_permission_storage_failed`.
+- **Design note — one storage shape:** validator permissions are stored as
+  `object_type = 'project|locale|set-slug'` and `object_id = 'project|locale|set'`; the
+  REST grant takes exactly that composed form rather than a special argument set, so the
+  read and write sides of the contract are one shape and the legacy `GP_Validator_Permission`
+  helpers keep working on the rows.
+- **Design note — duplicates:** the permissions table has no unique key, but a repeated
+  identical grant only produces a dead row; the grant pre-checks and answers `409
+  glotpress_duplicate_permission`.
+- **Design note — no item read:** the plan gives the group a collection read and an item
+  delete only; a single permission is identified by its row in the collection.
+
+Test coverage map (`GP_Test_REST_Permissions_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_every_permission_for_an_admin` | happy path, global list |
+| `test_get_items_filters_the_collection` | `action`, `user_id` filters |
+| `test_get_items_project_filter_returns_the_projects_rows` | project rows + validator rows, no leaks |
+| `test_get_items_project_filter_allows_project_writers` | S2, the legacy page's gate |
+| `test_get_items_project_filter_forbids_other_writers` | S2 |
+| `test_get_items_requires_admin_without_a_project` | S2, global right |
+| `test_get_items_requires_authentication` | S1 |
+| `test_get_items_unknown_project_returns_not_found` | S7 |
+| `test_post_item_grants_a_project_permission_as_an_admin` | happy path, works through the model |
+| `test_post_item_grants_a_validator_permission_as_a_project_writer` | happy path, the legacy page's grant |
+| `test_post_item_allows_project_writers_for_their_project_only` | S2, target scoping |
+| `test_post_item_grants_admin_only_for_admins` | S2, global grant |
+| `test_post_item_rejects_duplicates` | S10, 409 |
+| `test_post_item_unknown_user_returns_not_found` | S7 |
+| `test_post_item_rejects_missing_arguments` | S4 |
+| `test_post_item_rejects_an_unknown_action` | S5, frozen enum |
+| `test_delete_item_removes_the_permission` | happy path |
+| `test_delete_item_allows_the_target_projects_writer` | S2, the legacy page's revoke |
+| `test_delete_item_forbids_other_writers` | S2 |
+| `test_delete_item_admin_rows_need_an_admin` | S2, global revoke |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_options_documents_the_arguments` | discoverability |
