@@ -146,6 +146,67 @@ class GP_Test_REST_Users_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The current user is returned.
+	 */
+	public function test_get_me_returns_the_current_user() {
+		$user_id = $this->factory->user->create( array( 'display_name' => 'Me' ) );
+		wp_set_current_user( $user_id );
+
+		$data = $this->dispatch( 'GET', '/users/me' )->get_data();
+
+		$this->assertSame( $user_id, $data['id'] );
+		$this->assertSame( 'Me', $data['display_name'] );
+		$this->assertArrayNotHasKey( 'user_email', $data );
+	}
+
+	/**
+	 * The me response links to the canonical user item and its stats.
+	 */
+	public function test_get_me_links() {
+		$user_id = $this->factory->user->create();
+		wp_set_current_user( $user_id );
+
+		$links = $this->dispatch( 'GET', '/users/me' )->get_links();
+
+		$this->assertStringEndsWith( '/users/' . $user_id, $links['self'][0]['href'] );
+		$this->assertArrayHasKey( 'stats', $links );
+	}
+
+	/**
+	 * Sad path: an anonymous caller is not logged in.
+	 */
+	public function test_get_me_requires_authentication() {
+		$response = $this->dispatch( 'GET', '/users/me' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_not_logged_in', $response );
+	}
+
+	/**
+	 * Sad path: only GET is supported on the me route.
+	 */
+	public function test_get_me_unsupported_method_returns_rest_no_route() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'POST', '/users/me' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+	}
+
+	/**
+	 * OPTIONS documents the me schema.
+	 */
+	public function test_get_me_options_documents_the_schema() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$data = $this->dispatch( 'OPTIONS', '/users/me' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertArrayHasKey( 'id', $data['schema']['properties'] );
+	}
+
+	/**
 	 * The stats report the default window and the documented sections.
 	 */
 	public function test_get_stats_defaults_to_two_months() {

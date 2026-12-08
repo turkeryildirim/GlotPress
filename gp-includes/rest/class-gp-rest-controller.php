@@ -292,4 +292,28 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 
 		return true;
 	}
+
+	/**
+	 * Checks that the request is authenticated.
+	 *
+	 * GlotPress authorizes against its own permission model, but the "self" resources — the
+	 * current user and their settings — only need to know who is calling, like the legacy
+	 * pages that require a login. The unauthenticated response follows the WordPress core
+	 * convention for such routes.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return true|WP_Error True when authenticated, an error otherwise.
+	 */
+	public function check_authentication() {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_not_logged_in',
+				__( 'You are not currently logged in.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		return true;
+	}
 }

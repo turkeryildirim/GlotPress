@@ -74,7 +74,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 984 tests
+vendor/bin/phpunit                       # 1005 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -766,3 +766,73 @@ Test coverage map (`GP_Test_REST_Meta_Controller`):
 | `test_put_item_rejects_a_key_without_usable_characters` | S5, key restriction |
 | `test_unsupported_method_returns_rest_no_route` | S8, PUT-only |
 | `test_options_documents_the_schema` | discoverability, both endpoints' args |
+
+### `GET /users/me` (USR-01)
+
+- **Purpose and consumer:** turns a credential into a user ID — the first call an
+  Application-Password-driven client makes before hitting `/users/{id}/stats`,
+  `/settings` or a write endpoint.
+- **Permission:** authentication only; the unauthenticated answer is core's
+  `401 rest_not_logged_in` (the code and message WordPress uses for `/wp/v2/users/me`), not
+  the `401 rest_forbidden` of the GlotPress permission split, because there is no GlotPress
+  permission to check — the resource *is* the caller. The shared gate lives in
+  `GP_REST_Controller::check_authentication()` so the settings pair reuses it.
+- **Response fields:** identical to `GET /users/{id}`; `self` points at the canonical
+  `/users/{id}` item so a client caches one shape for both routes.
+- **Status codes:** `200`; `401 rest_not_logged_in`.
+- **Design note — route order:** `/users/me` is registered before `/users/(?P<id>\d+)`.
+  The regexes cannot match each other's paths, so the order is not load-bearing, but it
+  documents intent the way core's users controller does.
+
+### `GET /settings`, `PATCH /settings` (USR-04, USR-05)
+
+- **Purpose and consumer:** the editor's per-user preferences over HTTP, so a client can
+  mirror or pre-configure the translation editor experience.
+- **Permission:** authentication only (`check_authentication()`), like the legacy settings
+  page, which requires a login but no GlotPress right.
+- **Arguments:** the three settings the editor reads — `per_page`, `default_sort` (`by`,
+  `how`) and `timezone` — agreed with the product owner. The settings page also offers a
+  date format and 24-hour time; they stay UI-only for v1 so the contract stays at the three
+  planned keys.
+- **Response fields:** the effective settings, not the raw options: `per_page` falls back to
+  15, `default_sort` to `priority`/`desc`, `timezone` to the site choice — the same values
+  the settings form preselects.
+- **Status codes:** `200`; `400 rest_invalid_param`; `401 rest_not_logged_in`.
+- **Design note — validation:** `default_sort.by` is validated against
+  `gp_get_sort_by_fields()` and `how` against `asc`/`desc`, so a plugin that filters the sort
+  fields automatically extends the enum. `timezone` must survive `gp_sanitize_timezone()`
+  unchanged, or be the empty string that means "follow the site".
+- **Design note — follow-the-site:** like the legacy form, a timezone that is empty or equals
+  `gp_get_site_timezone_choice()` is *deleted* rather than stored, so the user keeps
+  following the site when the site changes; the legacy comment calls this out and the REST
+  pair preserves it. `per_page` is bounded below by 1 — the legacy form stored anything.
+- **Design note — partial PATCH:** only sent keys change, and a sent `default_sort` merges
+  with the stored keys, matching what a form round-trip does for the user.
+- **Design note — PATCH only:** the update route registers `PATCH` alone; `POST /settings`
+  is a `404 rest_no_route`, consistent with the meta endpoint being `PUT`-only.
+
+Test coverage map (`GP_Test_REST_Users_Controller`, me tests; `GP_Test_REST_Settings_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_me_returns_the_current_user` | happy path, no email |
+| `test_get_me_links` | happy path, `_links` |
+| `test_get_me_requires_authentication` | S1, authentication gate |
+| `test_get_me_unsupported_method_returns_rest_no_route` | S8 |
+| `test_get_me_options_documents_the_schema` | discoverability |
+| `test_get_item_returns_the_defaults` | happy path, effective defaults |
+| `test_get_item_returns_the_stored_settings` | happy path, stored values |
+| `test_get_item_links` | happy path, `_links` |
+| `test_patch_item_updates_every_setting` | happy path, storage round trip |
+| `test_patch_item_is_partial` | partial update contract |
+| `test_patch_item_merges_default_sort_keys` | partial `default_sort` |
+| `test_patch_item_empty_timezone_follows_the_site` | follow-the-site semantics |
+| `test_patch_item_site_timezone_is_not_stored` | follow-the-site semantics |
+| `test_patch_item_rejects_unknown_sort_by` | S5 |
+| `test_patch_item_rejects_unknown_sort_how` | S5 |
+| `test_patch_item_rejects_unknown_timezone` | S5 |
+| `test_patch_item_rejects_invalid_per_page` | S5 |
+| `test_get_item_requires_authentication` | S1 |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_unsupported_method_returns_rest_no_route` | S8, PATCH-only |
+| `test_options_documents_the_schema` | discoverability, update args |

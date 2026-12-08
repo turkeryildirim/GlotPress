@@ -49,6 +49,19 @@ class GP_REST_Users_Controller extends GP_REST_Controller {
 	public function register_routes() {
 		register_rest_route(
 			$this->namespace,
+			'/' . $this->rest_base . '/me',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'get_current_item' ),
+					'permission_callback' => array( $this, 'check_authentication' ),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
 				array(
@@ -112,6 +125,18 @@ class GP_REST_Users_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $user, $request ) );
+	}
+
+	/**
+	 * Returns the current user.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response The response.
+	 */
+	public function get_current_item( $request ) {
+		return rest_ensure_response( $this->prepare_item_for_response( wp_get_current_user(), $request ) );
 	}
 
 	/**
