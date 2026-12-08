@@ -970,6 +970,51 @@ assert_status 404 "an unknown set is a 404"
 assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
 
 echo
+echo "POST/PATCH/DELETE /glossaries"
+request POST "${BASE}/translation-sets" admin '{"project_id":1,"locale":"fr"}'
+FRENCH_SET_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/glossaries" admin '{"translation_set_id":'"${FRENCH_SET_ID}"',"description":"French glossary."}'
+assert_status 201 "an admin creates a glossary for a set"
+assert_body '.translation_set_id == '"${FRENCH_SET_ID}"' and .description == "French glossary."' "the glossary belongs to the set"
+NEW_GLOSSARY_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/glossaries" admin '{"translation_set_id":'"${FRENCH_SET_ID}"'}'
+assert_status 409 "a duplicate glossary is refused"
+assert_error_code 'glotpress_duplicate_glossary' "error code is glotpress_duplicate_glossary"
+
+request POST "${BASE}/glossaries" admin '{"translation_set_id":'"${FRENCH_SET_ID}"',"locale":"fr","scope":"locale"}'
+assert_status 400 "the two creation modes cannot be combined"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/glossaries" translator '{"locale":"de","scope":"locale"}'
+assert_status 403 "a project validator may not create the locale glossary"
+assert_error_code 'glotpress_cannot_create_locale_glossary' "error code is glotpress_cannot_create_locale_glossary"
+
+request POST "${BASE}/glossaries" '' '{"translation_set_id":'"${FRENCH_SET_ID}"'}'
+assert_status 401 "an anonymous create is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PATCH "${BASE}/glossaries/${NEW_GLOSSARY_ID}" admin '{"description":"Renamed."}'
+assert_status 200 "the description changes"
+assert_body '.description == "Renamed."' "the description is persisted"
+
+request PATCH "${BASE}/glossaries/1" stranger '{"description":"X"}'
+assert_status 403 "editing needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/glossaries/1" translator
+assert_status 403 "the approve right does not include deleting"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/glossaries/${NEW_GLOSSARY_ID}" admin
+assert_status 204 "the admin deletes the glossary"
+
+request GET "${BASE}/glossaries/${NEW_GLOSSARY_ID}"
+assert_status 404 "the glossary is gone"
+assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
