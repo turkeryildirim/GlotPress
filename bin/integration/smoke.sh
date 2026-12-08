@@ -312,6 +312,46 @@ assert_status 404 "an unknown translation is a 404"
 assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
 
 echo
+echo "GET /glossaries"
+request GET "${BASE}/glossaries"
+assert_status 200 "glossaries are listed anonymously"
+assert_body 'length == 1 and .[0].id == 1 and .[0].translation_set_id == 1' "returns the seeded glossary"
+assert_body '.[0] | has("description")' "every item has the documented fields"
+
+request GET "${BASE}/glossaries?translation_set_id=1"
+assert_body 'length == 1 and .[0].id == 1' "the translation_set_id filter narrows to the seeded glossary"
+
+request GET "${BASE}/glossaries?translation_set_id=999999"
+assert_status 404 "an unknown translation set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request GET "${BASE}/glossaries?scope=project"
+assert_body 'length == 1' "the seeded glossary is a project glossary"
+
+request GET "${BASE}/glossaries?scope=locale"
+assert_body 'length == 0' "no locale glossary is seeded"
+
+request GET "${BASE}/glossaries?scope=global"
+assert_status 400 "an unknown scope is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/glossaries?translation_set_id=1&effective=true"
+assert_status 200 "effective is accepted"
+assert_body 'length == 1 and .[0].id == 1' "effective returns the set glossary"
+
+request GET "${BASE}/glossaries?effective=true"
+assert_status 400 "effective requires translation_set_id"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/glossaries/1"
+assert_status 200 "a single glossary is returned"
+assert_body '.id == 1 and .translation_set_id == 1 and (.description | type) == "string"' "the glossary has the documented fields"
+
+request GET "${BASE}/glossaries/999999"
+assert_status 404 "an unknown glossary is a 404"
+assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
