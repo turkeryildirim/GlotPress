@@ -742,3 +742,84 @@ Returns a single translation with its original's data. Translations of hidden or
 | `404` | `rest_no_route` | The path does not match the route pattern |
 
 The response carries `self`, `collection`, `up` (the translation set) and `original` links.
+
+### `GET /glossaries`
+
+Lists glossaries.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `translation_set_id` | integer | — | Only the glossary of this translation set |
+| `locale` | string | — | Only glossaries in this locale |
+| `scope` | string | — | `project` or `locale` |
+| `effective` | boolean | `false` | The glossary the editor would use for `translation_set_id`. Requires `translation_set_id` |
+
+The collection is ordered by ID.
+
+> **Locale glossaries** belong to a translation set with `project_id = 0`, so `scope` cannot be
+> inferred and is an explicit filter.
+
+> **`effective=true`** returns at most one glossary: the set's own, or the closest parent
+> project's. It is still returned as a one-element list, so the response shape does not change
+> with the filter.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/glossaries?translation_set_id=1'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "translation_set_id": 1,
+    "description": "German glossary"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Glossary ID |
+| `translation_set_id` | integer | Translation set the glossary belongs to |
+| `description` | string | Description |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_locale` | The `locale` filter names a locale that does not exist |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range, or `effective` was sent without `translation_set_id` |
+| `404` | `glotpress_translation_set_not_found` | `translation_set_id` names a set that does not exist |
+
+### `GET /glossaries/{id}`
+
+Returns a single glossary.
+
+**Permission:** none. The endpoint is public.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+The response carries `self`, `collection` and `up` (the translation set) links.
+
+**Differences from the legacy `/api/` surface:** the legacy surface had no glossary routes; a
+glossary was reachable only through the HTML pages under the project/locale/set path. Those
+paths disappear here because only numeric IDs are addressable.

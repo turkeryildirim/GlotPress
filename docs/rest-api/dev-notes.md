@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 879 tests
+vendor/bin/phpunit                       # 901 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -436,3 +436,58 @@ Test coverage map (`GP_Test_REST_Translations_Controller`):
 | `test_get_item_zero_id_returns_not_found` | S7 |
 | `test_unsupported_method_returns_rest_no_route` | S8 |
 | `test_options_documents_the_schema` | discoverability, schema |
+
+### `GET /glossaries`, `GET /glossaries/{id}` (GLS-01, GLS-02)
+
+- **Purpose and consumer:** lets tooling read glossaries without the legacy
+  `/{project}/{locale}/{set}/glossary` HTML path, which the REST API deliberately does not
+  reproduce (only numeric IDs are addressable).
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** the standard pagination set plus `translation_set_id`, `locale`, `scope` and
+  `effective`. `scope` is explicit because a locale glossary lives on a translation set with
+  `project_id = 0`, so it cannot be derived from the set.
+- **Response fields:** `id`, `translation_set_id` (ints) and `description` (string).
+- **Status codes:** `200`; `400 glotpress_invalid_locale`; `400 glotpress_invalid_pagination`;
+  `400 rest_invalid_param`; `404 glotpress_translation_set_not_found`; `404
+  glotpress_glossary_not_found`; `404 rest_no_route`.
+- **Design note — effective:** `effective=true` calls
+  `GP_Glossary::by_set_or_parent_project()`, the exact helper the editor's glossary tab uses,
+  so "the glossary in effect" cannot drift from the UI. It returns a zero-or-one element list
+  rather than a bare object so a client can parse every `/glossaries` response the same way.
+  Requirements are checked explicitly (`translation_set_id` missing → `400 rest_invalid_param`)
+  because the dependency is conditional and the argument cannot be marked `required`.
+- **Design note — one glossary per set:** the database does not enforce uniqueness, but
+  `by_set_id()` uses `LIMIT 1` and the UI refuses to create a second one. The collection does
+  not deduplicate: if a legacy row duplicates a set, both are returned so the data problem is
+  visible rather than silently hidden.
+- **Design note — ordering:** `ORDER BY g.id ASC`. A glossary has no name or natural sort key,
+  so the ID is the only stable order and it keeps pagination deterministic.
+
+Test coverage map (`GP_Test_REST_Glossaries_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_glossaries` | happy path |
+| `test_get_items_filters_by_translation_set_id` | `translation_set_id` filter |
+| `test_get_items_unknown_translation_set_returns_not_found` | S7, set |
+| `test_get_items_filters_by_locale` | `locale` filter |
+| `test_get_items_rejects_unknown_locale` | S5 |
+| `test_get_items_filters_by_locale_scope` | `scope=locale` |
+| `test_get_items_filters_by_project_scope` | `scope=project` |
+| `test_get_items_rejects_invalid_scope` | S5 |
+| `test_get_items_effective_falls_back_to_the_parent_project` | `effective=true`, parent project |
+| `test_get_items_effective_prefers_the_set_glossary` | `effective=true`, own glossary |
+| `test_get_items_effective_is_empty_without_a_glossary` | `effective=true`, none |
+| `test_get_items_effective_requires_translation_set_id` | S4, conditional requirement |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_item_returns_the_glossary` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7 |
+| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
