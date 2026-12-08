@@ -305,3 +305,113 @@ curl https://example.com/wp-json/glotpress/v1/locales/de
 **Differences from the legacy `/api/` surface:** new. The legacy surface returned locale data
 only embedded in translation set responses.
 
+### `GET /projects`
+
+Lists projects.
+
+> **Difference from the legacy `/api/projects`:** this endpoint returns **every** project,
+> including child projects. The legacy endpoint returns only top level projects. Pass
+> `parent_project_id=0` to get the legacy behaviour.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `parent_project_id` | integer | — | Only direct children of this project. `0` selects top level projects |
+| `path` | string | — | Only the project with this exact path |
+| `locale` | string | — | Only projects that have a translation set in this locale |
+| `search` | string | — | Only projects whose name or slug contains this string |
+| `active` | boolean | — | Only active (`true`) or inactive (`false`) projects |
+
+The collection is ordered by `path`, then by ID.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/projects?parent_project_id=0'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "name": "Plugins",
+    "slug": "plugins",
+    "path": "plugins",
+    "description": "All the plugins",
+    "parent_project_id": null,
+    "source_url_template": "",
+    "active": true
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Project ID |
+| `name` | string | Display name |
+| `slug` | string | Slug, unique among siblings |
+| `path` | string | Full path, including parent slugs, e.g. `plugins/akismet` |
+| `description` | string | Description |
+| `parent_project_id` | integer\|null | Parent project, or `null` for a top level project |
+| `source_url_template` | string | Template used to build source URLs |
+| `active` | boolean | Whether the project is active |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_locale` | The `locale` filter names a locale that does not exist |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+
+### `GET /projects/{id}`
+
+Returns a single project.
+
+**Permission:** none. The endpoint is public.
+
+**Example**
+
+```bash
+curl https://example.com/wp-json/glotpress/v1/projects/1
+```
+
+```json
+{
+  "id": 1,
+  "name": "Plugins",
+  "slug": "plugins",
+  "path": "plugins",
+  "description": "All the plugins",
+  "parent_project_id": null,
+  "source_url_template": "",
+  "active": true,
+  "_links": {
+    "self": [ { "href": "https://example.com/wp-json/glotpress/v1/projects/1" } ],
+    "collection": [ { "href": "https://example.com/wp-json/glotpress/v1/projects" } ]
+  }
+}
+```
+
+A child project also carries an `up` link pointing at its parent.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+**Differences from the legacy `/api/` surface:** new — the legacy surface had no single
+project route.
+
