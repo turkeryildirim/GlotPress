@@ -48,6 +48,9 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_warning_not_found` | 404 | The translation has no warning with that key |
 | `glotpress_duplicate_glossary_entry` | 409 | An identical glossary entry already exists in the glossary |
 | `glotpress_glossary_entry_storage_failed` | 500 | The glossary entry could not be stored |
+| `glotpress_project_has_children` | 409 | The project has sub-projects, originals or translations; send `force=true` |
+| `glotpress_project_storage_failed` | 500 | The project could not be stored or deleted |
+| `glotpress_invalid_project` | 422 | The project failed the model's validation |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -80,7 +83,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1107 tests
+vendor/bin/phpunit                       # 1141 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1159,3 +1162,82 @@ Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`, import and export
 
 The legacy cookie-message formatting is covered unchanged by
 `GP_Test_Route_Glossary_Entry_Csv`, which asserts the exact strings after the refactor.
+
+### `POST /projects`, `PATCH /projects/{id}`, `DELETE /projects/{id}`, `POST /projects/{id}/branch` (PRJ-03, PRJ-04, PRJ-05, PRJ-07)
+
+- **Purpose and consumer:** project management over HTTP — creating the project tree,
+  editing metadata, branching releases and removing dead projects.
+- **Permission:** create needs `write` on the parent — a top-level project has no parent,
+  so it needs a global `write` or `admin`, which is what `user_can()` falls back to for a
+  null object, exactly as the plan noted. Update needs `write` on the project plus, for a
+  move, `write` on the new parent. Delete needs `delete` on the project. Branch needs
+  `write` on both the source and the target parent, the legacy branch gate.
+- **Arguments:** create takes `name` (required) and the five editable fields with
+  defaults; PATCH takes the five editable fields without defaults — only sent keys change,
+  and an argument carrying a default would rewrite its field on every update. `force`
+  guards the delete cascade; branch takes `name` (required), `slug`, and description /
+  source URL template defaulting to the source's, like the legacy form's prefill.
+- **Response fields:** the item shape of `GET /projects/{id}`; create and branch answer
+  `201` with `Location`; delete answers `204`.
+- **Status codes:** `201`; `200`; `204`; `400 rest_missing_callback_param`; `400
+  rest_invalid_param`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_project_not_found`; `409 glotpress_project_has_children`; `422
+  glotpress_invalid_project`; `500 glotpress_project_storage_failed`.
+- **Design note — the force guard:** agreed with the product owner. `GP_Project::delete()`
+  cascades through sub-projects, sets, translations, originals, glossaries and permissions,
+  so a plain DELETE would be a one-call tree wipe. `force=false` refuses with `409
+  glotpress_project_has_children` when the project has sub-projects, originals or
+  translations, and `data.counts` names how much of each; `force=true` confirms. The
+  legacy's protection was a confirmation page, which an API caller does not have.
+- **Design note — argument defaults split:** the editable fields carry their defaults only
+  on the create endpoint. A PATCH must see an unsent argument as absent, or the default
+  would overwrite the stored value — caught by a test where every PATCH silently reset the
+  slug, re-derived from the name on save.
+- **Design note — path recomputation:** the update saves with no arguments, which runs
+  `GP_Project::after_save()` → `update_path()`, so the path follows slug and parent changes
+  exactly like the legacy edit. The move rules are the legacy edit flow's:
+  `is_self_or_ancestor_of()` refuses cycles, and the new parent needs `write`.
+- **Design note — branch:** the copy is `duplicate_project_contents_from()` itself —
+  originals, sets, translations and glossaries for the root, then every sub-project with
+  the hierarchy preserved. The new project inherits the source's `active`, and the
+  description and source URL template default to the source's, mirroring the prefilled
+  legacy form.
+
+Test coverage map (`GP_Test_REST_Projects_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_post_item_creates_a_project` | happy path, `201`, slug and path derived |
+| `test_post_item_creates_a_sub_project` | happy path, parent path |
+| `test_post_item_allows_a_writer_of_the_parent` | S2, write-on-parent |
+| `test_post_item_requires_authentication` | S1 |
+| `test_post_item_forbids_a_writer_of_another_project` | S2 |
+| `test_post_item_forbids_project_writers_from_top_level` | S2, top-level needs a global right |
+| `test_post_item_unknown_parent_returns_not_found` | S7 |
+| `test_post_item_rejects_missing_name` | S4 |
+| `test_patch_item_updates_only_the_sent_keys` | happy path, partial update |
+| `test_patch_item_recomputes_the_path_on_slug_change` | path recomputation |
+| `test_patch_item_moves_a_project_under_a_new_parent` | happy path, move + write on both |
+| `test_patch_item_rejects_moving_under_itself` | S5, cycle |
+| `test_patch_item_rejects_moving_under_a_sub_project` | S5, cycle |
+| `test_patch_item_forbids_moving_without_write_on_the_new_parent` | S2, move gate |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_patch_item_unknown_parent_returns_not_found` | S7 |
+| `test_delete_item_deletes_an_empty_project` | happy path, `204` without force |
+| `test_delete_item_with_force_cascades` | happy path, the full cascade |
+| `test_delete_item_without_force_reports_the_cascade` | S10, 409 + counts, nothing deleted |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_forbids_users_without_the_right` | S2, write does not include delete |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_branch_item_copies_the_source_contents` | happy path, contents and hierarchy |
+| `test_branch_item_defaults_to_the_source_values` | prefill defaults, inherited active |
+| `test_branch_item_requires_authentication` | S1 |
+| `test_branch_item_forbids_a_writer_of_the_target_parent_only` | S2, both rights needed |
+| `test_branch_item_forbids_a_writer_of_the_source_only` | S2, both rights needed |
+| `test_branch_item_unknown_source_returns_not_found` | S7 |
+| `test_branch_item_unknown_parent_returns_not_found` | S7 |
+| `test_branch_item_rejects_missing_name` | S4 |
+| `test_write_options_document_the_arguments` | discoverability, all three writes |
+| `test_branch_options_document_the_arguments` | discoverability |

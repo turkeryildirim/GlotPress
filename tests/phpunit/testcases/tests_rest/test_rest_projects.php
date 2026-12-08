@@ -417,7 +417,7 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	 * Sad path: an unsupported method is a route error.
 	 */
 	public function test_unsupported_method_returns_rest_no_route() {
-		$response = $this->dispatch( 'POST', '/projects' );
+		$response = $this->dispatch( 'PUT', '/projects' );
 
 		$this->assertStatus( 404, $response );
 		$this->assertErrorCode( 'rest_no_route', $response );
@@ -434,5 +434,696 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'parent_project_id', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'active', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'parent_project_id', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Creates a user with the GlotPress admin right and makes them the current one.
+	 *
+	 * @return int The user ID.
+	 */
+	private function act_as_admin() {
+		$user_id = $this->factory->user->create_admin();
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * Creates a user with the write right on the given projects and makes them the
+	 * current one.
+	 *
+	 * @param int[] $project_ids The projects the user may write to.
+	 * @return int The user ID.
+	 */
+	private function act_as_writer_of( $project_ids ) {
+		$user_id = $this->factory->user->create();
+
+		foreach ( (array) $project_ids as $project_id ) {
+			GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'write',
+					'object_type' => 'project',
+					'object_id'   => $project_id,
+				)
+			);
+		}
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A new top-level project is created.
+	 */
+	public function test_post_item_creates_a_project() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects',
+			array(
+				'name'        => 'My Plugin',
+				'description' => 'A plugin project.',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/projects/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'My Plugin', $data['name'] );
+		$this->assertSame( 'my-plugin', $data['slug'] );
+		$this->assertSame( 'my-plugin', $data['path'] );
+		$this->assertSame( 'A plugin project.', $data['description'] );
+		$this->assertNull( $data['parent_project_id'] );
+		$this->assertTrue( $data['active'] );
+
+		$stored = GP::$project->get( $data['id'] );
+
+		$this->assertSame( 'my-plugin', $stored->path );
+	}
+
+	/**
+	 * A sub-project is created under its parent.
+	 */
+	public function test_post_item_creates_a_sub_project() {
+		$this->act_as_admin();
+
+		$parent = $this->factory->project->create();
+
+		$data = $this->dispatch(
+			'POST',
+			'/projects',
+			array(
+				'name'              => 'Child',
+				'parent_project_id'  => $parent->id,
+			)
+		)->get_data();
+
+		$this->assertSame( (int) $parent->id, $data['parent_project_id'] );
+		$this->assertSame( $parent->path . '/child', $data['path'] );
+	}
+
+	/**
+	 * A writer of the parent may create a sub-project under it.
+	 */
+	public function test_post_item_allows_a_writer_of_the_parent() {
+		$parent = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $parent->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects',
+			array(
+				'name'             => 'Child',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not create projects.
+	 */
+	public function test_post_item_requires_authentication() {
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'X' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: writing to one project does not grant creating under another.
+	 */
+	public function test_post_item_forbids_a_writer_of_another_project() {
+		$parent = $this->factory->project->create();
+		$other  = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $other->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects',
+			array(
+				'name'             => 'Child',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: creating a top-level project needs a global right, not one project's.
+	 */
+	public function test_post_item_forbids_project_writers_from_top_level() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'Top level' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown parent is a 404.
+	 */
+	public function test_post_item_unknown_parent_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects',
+			array(
+				'name'             => 'Child',
+				'parent_project_id' => 999999,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the name is required.
+	 */
+	public function test_post_item_rejects_missing_name() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'description' => 'No name' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * A PATCH changes only the sent keys.
+	 */
+	public function test_patch_item_updates_only_the_sent_keys() {
+		$project = $this->factory->project->create( array( 'name' => 'Old', 'description' => 'Old description.' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'description' => 'New description.' ) )->get_data();
+
+		$this->assertSame( 'Old', $data['name'] );
+		$this->assertSame( 'New description.', $data['description'] );
+	}
+
+	/**
+	 * Changing the slug recomputes the path.
+	 */
+	public function test_patch_item_recomputes_the_path_on_slug_change() {
+		$project = $this->factory->project->create( array( 'name' => 'Old', 'slug' => 'old' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'slug' => 'renamed' ) )->get_data();
+
+		$this->assertSame( 'renamed', $data['slug'] );
+		$this->assertSame( 'renamed', $data['path'] );
+	}
+
+	/**
+	 * A writer of both projects may move a project under a new parent.
+	 */
+	public function test_patch_item_moves_a_project_under_a_new_parent() {
+		$project = $this->factory->project->create( array( 'slug' => 'mover' ) );
+		$parent  = $this->factory->project->create( array( 'slug' => 'new-home' ) );
+
+		$this->act_as_writer_of( array( $project->id, $parent->id ) );
+
+		$data = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => $parent->id ) )->get_data();
+
+		$this->assertSame( (int) $parent->id, $data['parent_project_id'] );
+		$this->assertSame( 'new-home/mover', $data['path'] );
+	}
+
+	/**
+	 * Sad path: a project cannot be moved under itself.
+	 */
+	public function test_patch_item_rejects_moving_under_itself() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => $project->id ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: a project cannot be moved under one of its sub-projects.
+	 */
+	public function test_patch_item_rejects_moving_under_a_sub_project() {
+		$project = $this->factory->project->create();
+		$child   = $this->factory->project->create( array( 'parent_project_id' => $project->id ) );
+
+		$this->act_as_writer_of( array( $project->id, $child->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => $child->id ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: moving needs the write right on the new parent.
+	 */
+	public function test_patch_item_forbids_moving_without_write_on_the_new_parent() {
+		$project = $this->factory->project->create();
+		$parent  = $this->factory->project->create();
+
+		// May edit the project, but not create under the other project.
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => $parent->id ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not edit.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$project = $this->factory->project->create();
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'description' => 'X' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: editing needs the write right.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'description' => 'X' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/projects/999999', array( 'description' => 'X' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown new parent is a 404.
+	 */
+	public function test_patch_item_unknown_parent_returns_not_found() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * An empty project deletes without force.
+	 */
+	public function test_delete_item_deletes_an_empty_project() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$project->get( $project->id ) );
+	}
+
+	/**
+	 * With force, the deletion takes the sub-project, originals and translations with it.
+	 */
+	public function test_delete_item_with_force_cascades() {
+		$project = $this->factory->project->create();
+		$child   = $this->factory->project->create( array( 'parent_project_id' => $project->id ) );
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id ) );
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id, array( 'force' => true ) );
+
+		$this->assertStatus( 204, $response );
+		$this->assertFalse( GP::$project->get( $project->id ) );
+		$this->assertFalse( GP::$project->get( $child->id ) );
+		$this->assertSame( array(), GP::$translation_set->by_project_id( $project->id ) );
+		$this->assertSame( array(), GP::$original->by_project_id( $project->id ) );
+	}
+
+	/**
+	 * Sad path: without force, a project with anything under it is refused and kept.
+	 */
+	public function test_delete_item_without_force_reports_the_cascade() {
+		$project = $this->factory->project->create();
+		$this->factory->project->create( array( 'parent_project_id' => $project->id ) );
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id ) );
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id );
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_project_has_children', $response );
+
+		$this->assertSame(
+			array(
+				'sub_projects' => 1,
+				'originals'    => 1,
+				'translations' => 1,
+			),
+			$response->get_data()['data']['counts']
+		);
+
+		// Nothing was deleted.
+		$this->assertInstanceOf( 'GP_Project', GP::$project->get( $project->id ) );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$project = $this->factory->project->create();
+
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: the write right does not include deleting.
+	 */
+	public function test_delete_item_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/projects/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the write arguments.
+	 */
+	public function test_write_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/projects' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'POST', $methods );
+		$this->assertArrayHasKey( 'name', $methods['POST']['args'] );
+		$this->assertArrayHasKey( 'parent_project_id', $methods['POST']['args'] );
+
+		$data = $this->dispatch( 'OPTIONS', '/projects/1' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'PATCH', $methods );
+		$this->assertArrayNotHasKey( 'name', $methods['PATCH']['args'] );
+
+		$this->assertArrayHasKey( 'DELETE', $methods );
+		$this->assertArrayHasKey( 'force', $methods['DELETE']['args'] );
+	}
+
+	/**
+	 * A branch copies the source's contents and hierarchy.
+	 */
+	public function test_branch_item_copies_the_source_contents() {
+		$source = $this->factory->project->create(
+			array(
+				'name'        => 'Source',
+				'slug'        => 'source',
+				'description' => 'The source.',
+				'active'      => 1,
+			)
+		);
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $source->id, 'locale' => 'de' ) );
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $source->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo Welt',
+			)
+		);
+		$this->factory->project->create(
+			array(
+				'name'             => 'Sub',
+				'slug'             => 'sub',
+				'parent_project_id' => $source->id,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array( 'name' => 'Branch' )
+		);
+
+		$this->assertStatus( 201, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'Branch', $data['name'] );
+		$this->assertSame( 'branch', $data['path'] );
+		$this->assertSame( 'The source.', $data['description'] );
+		$this->assertTrue( $data['active'] );
+
+		// The originals, sets and translations were copied.
+		$branch_originals = GP::$original->by_project_id( $data['id'] );
+
+		$this->assertCount( 1, $branch_originals );
+		$this->assertSame( 'Hello world', $branch_originals[0]->singular );
+
+		$branch_set = GP::$translation_set->by_project_id_slug_and_locale( $data['id'], 'default', 'de' );
+
+		$this->assertNotFalse( $branch_set );
+
+		$branch_translations = GP::$translation->find_many( array( 'translation_set_id' => $branch_set->id ) );
+
+		$this->assertCount( 1, $branch_translations );
+		$this->assertSame( 'Hallo Welt', $branch_translations[0]->translation_0 );
+
+		// The sub-project was copied and keeps the hierarchy.
+		$this->assertInstanceOf( 'GP_Project', GP::$project->by_path( 'branch/sub' ) );
+	}
+
+	/**
+	 * The branch inherits the source's description, source URL and active state.
+	 */
+	public function test_branch_item_defaults_to_the_source_values() {
+		$source = $this->factory->project->create(
+			array(
+				'name'               => 'Source',
+				'slug'               => 'source',
+				'description'        => 'Inherited.',
+				'source_url_template' => 'https://example.com/%s',
+				'active'             => 1,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array( 'name' => 'Branch' )
+		)->get_data();
+
+		$this->assertSame( 'Inherited.', $data['description'] );
+		$this->assertSame( 'https://example.com/%s', $data['source_url_template'] );
+		$this->assertTrue( $data['active'] );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not branch.
+	 */
+	public function test_branch_item_requires_authentication() {
+		$source = $this->factory->project->create();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $source->id . '/branch', array( 'name' => 'Branch' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: writing to the target parent does not grant branching from the source.
+	 */
+	public function test_branch_item_forbids_a_writer_of_the_target_parent_only() {
+		$source = $this->factory->project->create();
+		$parent = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $parent->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'             => 'Branch',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: writing to the source does not grant creating under another parent.
+	 */
+	public function test_branch_item_forbids_a_writer_of_the_source_only() {
+		$source = $this->factory->project->create();
+		$parent = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $source->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'             => 'Branch',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown source is a 404.
+	 */
+	public function test_branch_item_unknown_source_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects/999999/branch', array( 'name' => 'Branch' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown parent is a 404.
+	 */
+	public function test_branch_item_unknown_parent_returns_not_found() {
+		$source = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'             => 'Branch',
+				'parent_project_id' => 999999,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the name is required.
+	 */
+	public function test_branch_item_rejects_missing_name() {
+		$source = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $source->id . '/branch' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * OPTIONS documents the branch arguments.
+	 */
+	public function test_branch_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/projects/1/branch' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'id', 'name', 'slug', 'description', 'source_url_template', 'parent_project_id' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
 	}
 }

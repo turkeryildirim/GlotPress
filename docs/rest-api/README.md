@@ -1849,3 +1849,169 @@ download.
 **Differences from the legacy `/api/` surface:** the legacy export was the CSV download
 route only. The REST pair adds a JSON rendition (`export`) and keeps the download available
 through `export-file` without duplicating the file-serving code.
+
+### `POST /projects`
+
+Creates a project.
+
+**Permission:** the `write` right on the parent project. Creating a **top-level** project
+needs a global `write` or an `admin` right, because it has no parent to check against.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | — | **required**. Name of the project |
+| `slug` | string | `""` | Slug; defaults to the sanitized name |
+| `description` | string | `""` | Description |
+| `parent_project_id` | integer\|null | `null` | Parent project, or null for a top-level project |
+| `source_url_template` | string | `""` | URL template of the source code |
+| `active` | boolean | `true` | Whether the project is active |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/projects' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"name":"My Plugin","description":"A plugin project."}'
+```
+
+The response is `201` with a `Location` header pointing at the project, and the same shape
+as `GET /projects/{id}`. The `path` is computed from the parent's path and the slug.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the project |
+| `400` | `rest_missing_callback_param` | `name` was not sent |
+| `400` | `rest_invalid_param` | An argument has the wrong type |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right on the parent |
+| `404` | `glotpress_project_not_found` | The parent does not exist |
+
+### `PATCH /projects/{id}`
+
+Changes a project. Only the sent keys change; the `path` is recomputed when the slug or
+the parent changes.
+
+**Permission:** the `write` right on the project. Moving a project under a new parent
+additionally needs the `write` right on that parent, and a project can never be moved under
+itself or one of its sub-projects.
+
+**Arguments** — the same fields as `POST /projects`, all optional:
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `slug` | string | — | Slug |
+| `description` | string | — | Description |
+| `parent_project_id` | integer\|null | — | New parent; null moves the project to the top level |
+| `source_url_template` | string | — | URL template of the source code |
+| `active` | boolean | — | Whether the project is active |
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/projects/1' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"description":"A better description."}'
+```
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_invalid_param` | An argument is invalid, or the move would put the project under itself or a sub-project |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right, including the `write` right on a new parent |
+| `404` | `glotpress_project_not_found` | The project, or the requested new parent, does not exist |
+
+### `DELETE /projects/{id}`
+
+Deletes a project. The deletion cascades through sub-projects, translation sets,
+translations, originals, glossaries and permissions, like the UI's delete button.
+
+**Permission:** the `delete` right on the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `force` | boolean | `false` | Confirm deleting everything under the project |
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/projects/1?force=true' \
+  -u application-password
+```
+
+Without `force`, a project that has anything under it — sub-projects, originals, or
+translations through its sets — is refused with `409 glotpress_project_has_children`, and
+the error's `data.counts` names how much of each would be deleted. An empty project deletes
+without `force`. This mirrors the UI's delete confirmation page.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `delete` right |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+| `409` | `glotpress_project_has_children` | The project has sub-projects, originals or translations; send `force=true` |
+
+**Differences from the legacy `/api/` surface:** none of these had JSON — the legacy flows
+were the HTML forms on the project pages. The REST versions keep their rules (write on the
+parent, the self-move check, the delete right) and add the `force` guard, which the legacy
+confirm page provided in the UI instead.
+
+### `POST /projects/{id}/branch`
+
+Branches a project: creates a new project and copies the source's contents — originals,
+translation sets, translations and glossaries, then the same for every sub-project, keeping
+the hierarchy.
+
+**Permission:** the `write` right on the project being branched, and on the parent the new
+project will live under.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | — | **required**. Name of the new project |
+| `slug` | string | — | Slug of the new project; defaults to the sanitized name |
+| `description` | string | the source's | Description of the new project |
+| `source_url_template` | string | the source's | URL template of the source code |
+| `parent_project_id` | integer\|null | `null` | Parent of the new project, or null for a top-level project |
+
+The new project inherits the source's `active` state, like the legacy branch form.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/projects/1/branch' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"name":"My Plugin 2.0"}'
+```
+
+The response is `201` with a `Location` header pointing at the new project.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the new project |
+| `400` | `rest_missing_callback_param` | `name` was not sent |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right on the source or on the target parent |
+| `404` | `glotpress_project_not_found` | The project, or the requested parent, does not exist |
+
+**Differences from the legacy `/api/` surface:** the legacy branch was the form on the
+project page, prefilled with the source's description and source URL template. The REST
+version keeps the prefilling as the defaults and reproduces
+`GP_Project::duplicate_project_contents_from()` exactly.
