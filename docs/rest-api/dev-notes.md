@@ -87,7 +87,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1192 tests
+vendor/bin/phpunit                       # 1203 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1396,4 +1396,45 @@ Test coverage map (`GP_Test_REST_Originals_Controller`, write tests):
 | `test_batch_unknown_project_returns_not_found` | S7 |
 | `test_batch_rejects_an_unknown_priority` | S5 |
 | `test_batch_requires_ids` | S4 |
+| `test_batch_options_document_the_arguments` | discoverability |
+
+### `POST /translation-sets/batch` (TS-07)
+
+- **Purpose and consumer:** standing up a project's locales in one call — the bulk
+  counterpart of `POST /translation-sets`.
+- **Permission:** the `write` right on the project, the legacy mass-create gate.
+- **Arguments:** `project_id` (required), then **either** `locales[]` (a set with slug
+  `default` and the locale's English name per entry) **or** `sets[]` (explicit
+  `{ locale, slug?, name? }` definitions) — mutually exclusive, like the other batch
+  endpoints' pairs — plus `dry_run`.
+- **Response fields:** `{ project_id, dry_run, results[] }`, one entry per request item
+  with `locale`, `slug`, `name` and its result: `created` (+ the new set object),
+  `would_create` (dry run), `exists` (+ `set_id` when one is known), `invalid_locale`,
+  `error`.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `401 rest_forbidden`; `403 glotpress_forbidden`; `404 glotpress_project_not_found`.
+- **Design note — explicit targets:** the legacy mass-create diffed against a donor
+  project (`set_difference_from()`) and could also delete the extra sets. The plan's
+  argument list gives this endpoint the target list explicitly, so the donor becomes a
+  client-side step (`GET /translation-sets?project_id=…` → post the locales), and
+  removing is always the explicit `DELETE /translation-sets/{id}`. Nothing is silently
+  removed by a bulk call.
+- **Design note — in-request duplicates:** a repeated entry is reported as `exists`
+  within the same run — the created run records the new set's ID for the report, the dry
+  run records only a marker, so a dry run's repeated entry has no `set_id`.
+
+Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, batch tests):
+
+| Test | Case |
+| --- | --- |
+| `test_batch_creates_sets_for_locales` | happy path, per-set results, defaults |
+| `test_batch_accepts_explicit_sets` | happy path, `sets[]` with slug and name |
+| `test_batch_dry_run_previews_without_creating` | dry run, repeated entry without ID |
+| `test_batch_reports_existing_and_invalid_entries` | `exists`, `invalid_locale` |
+| `test_batch_reports_repeated_entries_as_existing` | in-request duplicate |
+| `test_batch_rejects_both_forms` | S5, mutually exclusive |
+| `test_batch_requires_locales_or_sets` | S4 |
+| `test_batch_requires_authentication` | S1 |
+| `test_batch_forbids_users_without_the_right` | S2 |
+| `test_batch_unknown_project_returns_not_found` | S7 |
 | `test_batch_options_document_the_arguments` | discoverability |

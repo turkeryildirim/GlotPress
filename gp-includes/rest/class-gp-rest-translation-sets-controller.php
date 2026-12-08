@@ -50,6 +50,20 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 
 		register_rest_route(
 			$this->namespace,
+			'/' . $this->rest_base . '/batch',
+			array(
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'batch_items' ),
+					'permission_callback' => array( $this, 'check_batch_permission' ),
+					'args'                => $this->get_batch_params(),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
 				array(
@@ -442,6 +456,255 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $set->id ) );
 
 		return $response;
+	}
+
+	/**
+	 * Retrieves the arguments of the batch endpoint.
+	 *
+	 * A batch names locales — a set with the slug `default` is created for each — or
+	 * explicit set definitions. The two cannot be combined, like the other batch endpoints'
+	 * argument pairs.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_batch_params() {
+		return array(
+			'project_id' => array(
+				'description'       => __( 'Project to create the sets in.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'locales'    => array(
+				'description'       => __( 'Locales to create a set for, each with the slug `default` and the locale\'s English name. Required unless `sets` is used.', 'glotpress' ),
+				'type'              => 'array',
+				'items'             => array(
+					'type' => 'string',
+				),
+				'minItems'          => 1,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'sets'       => array(
+				'description'       => __( 'Sets to create, each with a required `locale` and optional `slug` and `name`. Required unless `locales` is used.', 'glotpress' ),
+				'type'              => 'array',
+				'items'             => array(
+					'type'       => 'object',
+					'properties' => array(
+						'locale' => array(
+							'description' => __( 'Locale of the set.', 'glotpress' ),
+							'type'        => 'string',
+							'required'    => true,
+						),
+						'slug'   => array(
+							'description' => __( 'Slug of the set. Defaults to `default`.', 'glotpress' ),
+							'type'        => 'string',
+						),
+						'name'   => array(
+							'description' => __( 'Name of the set. Defaults to the locale\'s English name.', 'glotpress' ),
+							'type'        => 'string',
+						),
+					),
+				),
+				'minItems'          => 1,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'dry_run'    => array(
+				'description'       => __( 'Preview the results without creating anything.', 'glotpress' ),
+				'type'              => 'boolean',
+				'default'           => false,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Checks whether the current user may create sets in a project in bulk.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_batch_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$project_id = $request->get_param( 'project_id' );
+
+		if ( null === $project_id || ! is_numeric( $project_id ) ) {
+			return true;
+		}
+
+		if ( ! GP::$project->get( (int) $project_id ) ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'write', 'project', (int) $project_id );
+	}
+
+	/**
+	 * Creates sets for a project in bulk, one result per set.
+	 *
+	 * A batch names locales or explicit set definitions. An existing set is skipped, an
+	 * unknown locale is reported, and with `dry_run` the batch reports what it would do
+	 * without creating anything — replacing the legacy mass-create form and its preview.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function batch_items( $request ) {
+		$project = GP::$project->get( (int) $request->get_param( 'project_id' ) );
+
+		if ( ! $project ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		$use_locales = null !== $request->get_param( 'locales' );
+
+		if ( $use_locales && null !== $request->get_param( 'sets' ) ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'Send either locales, or sets, not both.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		if ( ! $use_locales && null === $request->get_param( 'sets' ) ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'Either locales, or sets, is required.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$dry_run = (bool) $request->get_param( 'dry_run' );
+
+		// One entry per requested set, in the request's order.
+		$entries = array();
+		if ( $use_locales ) {
+			foreach ( (array) $request->get_param( 'locales' ) as $locale ) {
+				$entries[] = array(
+					'locale' => (string) $locale,
+					'slug'   => 'default',
+					'name'   => null,
+				);
+			}
+		} else {
+			foreach ( (array) $request->get_param( 'sets' ) as $set ) {
+				$slug = isset( $set['slug'] ) ? (string) $set['slug'] : '';
+
+				$entries[] = array(
+					'locale' => isset( $set['locale'] ) ? (string) $set['locale'] : '',
+					'slug'   => '' === $slug ? 'default' : $slug,
+					'name'   => isset( $set['name'] ) ? (string) $set['name'] : null,
+				);
+			}
+		}
+
+		$results   = array();
+		$seen      = array();
+		$create_ok = 'created';
+
+		if ( $dry_run ) {
+			$create_ok = 'would_create';
+		}
+
+		foreach ( $entries as $entry ) {
+			$result = array(
+				'locale' => $entry['locale'],
+				'slug'   => $entry['slug'],
+			);
+
+			$locale = GP_Locales::by_slug( $entry['locale'] );
+
+			if ( ! $locale ) {
+				$result['result'] = 'invalid_locale';
+				$results[]        = $result;
+				continue;
+			}
+
+			$result['name'] = null === $entry['name'] ? $locale->english_name : $entry['name'];
+
+			// A repeated request entry, or a set that already exists, is reported and skipped.
+			$pair = $locale->slug . '|' . $entry['slug'];
+
+			if ( isset( $seen[ $pair ] ) ) {
+				$result['result'] = 'exists';
+
+				// A created run records the new set's ID; a dry run records a marker.
+				if ( is_int( $seen[ $pair ] ) ) {
+					$result['set_id'] = $seen[ $pair ];
+				}
+
+				$results[] = $result;
+				continue;
+			}
+
+			$existing = GP::$translation_set->by_project_id_slug_and_locale( $project->id, $entry['slug'], $locale->slug );
+
+			if ( $existing ) {
+				$seen[ $pair ]    = (int) $existing->id;
+				$result['result'] = 'exists';
+				$result['set_id'] = (int) $existing->id;
+				$results[]        = $result;
+				continue;
+			}
+
+			if ( $dry_run ) {
+				$seen[ $pair ]    = true;
+				$result['result'] = $create_ok;
+				$results[]        = $result;
+				continue;
+			}
+
+			$set = GP::$translation_set->create(
+				array(
+					'project_id' => $project->id,
+					'locale'     => $locale->slug,
+					'slug'       => $entry['slug'],
+					'name'       => $result['name'],
+				)
+			);
+
+			if ( ! $set ) {
+				$result['result'] = 'error';
+				$results[]        = $result;
+				continue;
+			}
+
+			$seen[ $pair ]    = (int) $set->id;
+			$result['result'] = $create_ok;
+			$result['set']    = $this->prepare_item_for_response( $set, $request )->get_data();
+			$results[]        = $result;
+		}
+
+		return rest_ensure_response(
+			array(
+				'project_id' => (int) $project->id,
+				'dry_run'    => $dry_run,
+				'results'    => $results,
+			)
+		);
 	}
 
 	/**
