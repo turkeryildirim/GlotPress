@@ -41,6 +41,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_cannot_create_locale_glossary` | 403 | Locale glossary creation not permitted |
 | `glotpress_import_failed` | 422 | Import content could not be parsed |
 | `glotpress_duplicate_glossary` | 409 | A glossary already exists for that set |
+| `glotpress_meta_storage_failed` | 500 | `gp_update_meta()` could not store the meta value |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -73,7 +74,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 957 tests
+vendor/bin/phpunit                       # 984 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -680,3 +681,78 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
   implemented and the route table stays one shorter than the original 59.
 - **Locale ordering** (`GET /locales`): sorts by `english_name`, slug as tiebreaker — the
   legacy page's order, made total so pagination is stable.
+
+### `GET /meta`, `PUT /meta` (SYS-03, SYS-04)
+
+- **Purpose and consumer:** the `gp_meta` table over HTTP. GlotPress itself never reads it;
+  the `gp_get_meta()`/`gp_update_meta()` helpers are a public API for plugins to attach
+  key/value data to GlotPress objects. The REST pair gives the same surface to tooling that
+  cannot load the plugin — reading what a plugin stored, and storing its own annotations.
+- **Permission:** reads are public for public objects; the hidden-original rule applies (the
+  meta of a hidden original, or of a translation of one, is a `404` to callers who cannot
+  write to the project, because the object itself is). Writes require the object's own write
+  right: `write` on the project for `project`, `original`, `translation`, `translation_set`;
+  `approve` on the set for `glossary`, `glossary_entry`. Both were agreed with the product
+  owner during implementation.
+- **Arguments:** `object_type` is an enum of the six GlotPress things — the types with a
+  `$meta_object_type`, so a row is always tied to something GlotPress can load and authorise.
+  A type a plugin invents is rejected (`400 rest_invalid_param`); such plugins already use the
+  PHP API. `value` is scalar-only (`string`, `integer`, `number`, `boolean`), per the plan's
+  "restricting is safer": an open schema would let a caller push arbitrary structures through
+  `maybe_serialize()`. Richer values stay possible through the PHP API.
+- **Response fields:** GET returns the meta map as a JSON object (`{}` when empty — a plain
+  PHP array would encode as `[]`); a value can be any JSON type because the PHP API also
+  stores arrays and objects. PUT returns `{ key, value }`, echoing the **sanitized** key so
+  the caller learns the name the value is actually stored under.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `404 glotpress_{type}_not_found`; `401 rest_forbidden`; `403 glotpress_forbidden`; `500
+  glotpress_meta_storage_failed`.
+- **Design note — write endpoint shape:** only `PUT` is registered. The plan names PUT and
+  upsert semantics (same request, created or replaced) map to PUT rather than POST; a POST to
+  `/meta` is a `404 rest_no_route`, consistent with every other method/route mismatch.
+- **Design note — permission callback:** the write permission is checked in a real
+  `permission_callback`, not in the callback after `__return_true`. The callback runs before
+  argument validation, so it defers to validation when the arguments do not identify an
+  object: a `400 rest_invalid_param` beats a speculative 404. The loaded object is memoised,
+  so the callback and the handler share one database read.
+- **Design note — hidden rule in the write check:** for `original` and `translation` the
+  permission callback applies the read rule first, so a caller who cannot even see a hidden
+  original gets a `404`, never a `403` that would confirm the ID exists. The rule is the
+  original's own: `current_user_can( 'write', 'project', <project_id> )`.
+- **Design note — key sanitisation:** `gp_sanitize_meta_key()` strips everything but
+  `[A-Za-z0-9_]`, and a key that sanitises to nothing (`'!!!'`) is rejected with `400
+  rest_invalid_param` rather than stored under an empty key.
+- **Design note — failure path:** `gp_update_meta()` returning `false` (the insert or update
+  failed) surfaces as `500 glotpress_meta_storage_failed`, the only 5xx in the API so far.
+
+Test coverage map (`GP_Test_REST_Meta_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_the_meta_map` | happy path, map shape |
+| `test_get_items_returns_an_empty_object_without_meta` | `{}` vs missing |
+| `test_get_items_serves_every_object_type` | happy path, all six types |
+| `test_get_items_hidden_original_meta_returns_not_found` | S13, anonymous |
+| `test_get_items_hidden_original_meta_is_visible_to_writers` | S13 inverse |
+| `test_get_items_hidden_translation_meta_returns_not_found` | S13, translation of hidden |
+| `test_get_items_unknown_object_returns_not_found` | S7 |
+| `test_get_items_missing_object_type_returns_missing_param` | S4 |
+| `test_get_items_missing_object_id_returns_missing_param` | S4 |
+| `test_get_items_rejects_unknown_object_type` | S5 |
+| `test_get_items_rejects_zero_object_id` | S5 |
+| `test_put_item_stores_a_value` | happy path, storage round trip |
+| `test_put_item_updates_an_existing_value` | upsert replaces |
+| `test_put_item_sanitizes_the_key` | key sanitisation contract |
+| `test_put_item_allows_project_writers_for_project_scoped_types` | S2, per-type write right |
+| `test_put_item_allows_validators_for_glossary_types` | S2, per-type write right |
+| `test_put_item_requires_authentication` | S1 |
+| `test_put_item_forbids_users_without_the_permission` | S2 |
+| `test_put_item_forbids_validators_for_project_scoped_types` | S2, cross-type negative |
+| `test_put_item_hidden_original_is_not_found_for_strangers` | S13, no 403 leak |
+| `test_put_item_unknown_object_returns_not_found` | S7 |
+| `test_put_item_missing_key_returns_missing_param` | S4 |
+| `test_put_item_missing_value_returns_missing_param` | S4 |
+| `test_put_item_rejects_non_scalar_values` | S5, value restriction |
+| `test_put_item_rejects_a_key_without_usable_characters` | S5, key restriction |
+| `test_unsupported_method_returns_rest_no_route` | S8, PUT-only |
+| `test_options_documents_the_schema` | discoverability, both endpoints' args |
