@@ -798,4 +798,272 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'name', $methods['PATCH']['args'] );
 		$this->assertArrayNotHasKey( 'project_id', $methods['PATCH']['args'] );
 	}
+
+	/**
+	 * A writer creates sets for a list of locales in one batch.
+	 */
+	public function test_batch_creates_sets_for_locales() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de', 'fr' ),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( (int) $project->id, $data['project_id'] );
+		$this->assertFalse( $data['dry_run'] );
+		$this->assertCount( 2, $data['results'] );
+
+		foreach ( $data['results'] as $result ) {
+			$this->assertSame( 'created', $result['result'] );
+			$this->assertSame( 'default', $result['slug'] );
+			$this->assertSame( $result['locale'], $result['set']['locale'] );
+			$this->assertSame( $result['name'], $result['set']['name'] );
+		}
+
+		$this->assertSame( 'German', $data['results'][0]['name'] );
+		$this->assertSame( 'French (France)', $data['results'][1]['name'] );
+
+		$sets = GP::$translation_set->by_project_id( $project->id );
+
+		$this->assertCount( 2, $sets );
+	}
+
+	/**
+	 * Explicit set definitions carry their own slug and name.
+	 */
+	public function test_batch_accepts_explicit_sets() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'sets'       => array(
+					array(
+						'locale' => 'de',
+						'slug'  => 'formal',
+						'name'  => 'Deutsch (Sie)',
+					),
+				),
+			)
+		)->get_data();
+
+		$this->assertSame( 'created', $data['results'][0]['result'] );
+		$this->assertSame( 'formal', $data['results'][0]['slug'] );
+		$this->assertSame( 'Deutsch (Sie)', $data['results'][0]['name'] );
+
+		$set = GP::$translation_set->by_project_id_slug_and_locale( $project->id, 'formal', 'de' );
+
+		$this->assertSame( 'Deutsch (Sie)', $set->name );
+	}
+
+	/**
+	 * A dry run reports what would happen without creating anything.
+	 */
+	public function test_batch_dry_run_previews_without_creating() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de', 'de' ),
+				'dry_run'    => true,
+			)
+		)->get_data();
+
+		$this->assertTrue( $data['dry_run'] );
+		$this->assertSame( 'would_create', $data['results'][0]['result'] );
+		$this->assertArrayNotHasKey( 'set', $data['results'][0] );
+
+		// A repeated entry is reported as existing, without an ID in a dry run.
+		$this->assertSame( 'exists', $data['results'][1]['result'] );
+		$this->assertArrayNotHasKey( 'set_id', $data['results'][1] );
+
+		// Nothing was created.
+		$this->assertSame( array(), GP::$translation_set->by_project_id( $project->id ) );
+	}
+
+	/**
+	 * Existing and invalid entries are reported per entry.
+	 */
+	public function test_batch_reports_existing_and_invalid_entries() {
+		$project = $this->factory->project->create();
+		$this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'slug'       => 'default',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de', 'zzz', 'fr' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'exists', $data['results'][0]['result'] );
+		$this->assertArrayHasKey( 'set_id', $data['results'][0] );
+
+		$this->assertSame( 'invalid_locale', $data['results'][1]['result'] );
+
+		$this->assertSame( 'created', $data['results'][2]['result'] );
+		$this->assertCount( 2, GP::$translation_set->by_project_id( $project->id ) );
+	}
+
+	/**
+	 * A repeated entry within one run is reported as existing.
+	 */
+	public function test_batch_reports_repeated_entries_as_existing() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de', 'de' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'created', $data['results'][0]['result'] );
+		$this->assertSame( 'exists', $data['results'][1]['result'] );
+		$this->assertArrayHasKey( 'set_id', $data['results'][1] );
+		$this->assertCount( 1, GP::$translation_set->by_project_id( $project->id ) );
+	}
+
+	/**
+	 * Sad path: the two list forms cannot be combined.
+	 */
+	public function test_batch_rejects_both_forms() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de' ),
+				'sets'       => array( array( 'locale' => 'fr' ) ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: one of the list forms is required.
+	 */
+	public function test_batch_requires_locales_or_sets() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array( 'project_id' => $project->id )
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not batch.
+	 */
+	public function test_batch_requires_authentication() {
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => 1,
+				'locales'    => array( 'de' ),
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: the batch needs the write right on the project.
+	 */
+	public function test_batch_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => $project->id,
+				'locales'    => array( 'de' ),
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_batch_unknown_project_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/batch',
+			array(
+				'project_id' => 999999,
+				'locales'    => array( 'de' ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the batch arguments.
+	 */
+	public function test_batch_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/translation-sets/batch' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'project_id', 'locales', 'sets', 'dry_run' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
 }

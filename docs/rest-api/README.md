@@ -2313,3 +2313,71 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/originals/batch' \
 **Differences from the legacy `/api/` surface:** the legacy bulk action was the editor's
 form post with row IDs. The REST version keeps the priority transitions, takes plain
 original IDs, and reports every ID's outcome instead of only aggregate counts.
+
+### `POST /translation-sets/batch`
+
+Creates sets for a project in bulk, one result per set. This replaces the legacy
+mass-create form **and** its preview route: `dry_run=true` reports what would happen
+without creating anything.
+
+**Permission:** the `write` right on the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project_id` | integer | — | **required**. Project to create the sets in |
+| `locales` | string[] | — | Locales to create a set for, each with the slug `default` and the locale's English name. Required unless `sets` is used |
+| `sets` | object[] | — | Explicit set definitions, each with a required `locale` and optional `slug` (default `default`) and `name` (default the locale's English name). Required unless `locales` is used |
+| `dry_run` | boolean | `false` | Preview without creating |
+
+`locales` and `sets` are mutually exclusive.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/translation-sets/batch' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"project_id":1,"locales":["de","fr","es"]}'
+```
+
+```json
+{
+  "project_id": 1,
+  "dry_run": false,
+  "results": [
+    { "locale": "de", "slug": "default", "name": "German", "result": "created", "set": { "…": "… the set object" } },
+    { "locale": "fr", "slug": "default", "name": "French (France)", "result": "exists", "set_id": 3 },
+    { "locale": "zzz", "slug": "default", "result": "invalid_locale" }
+  ]
+}
+```
+
+**Result codes**
+
+| Result | When |
+| --- | --- |
+| `created` | The set was created; `set` carries the new set object |
+| `would_create` | `dry_run=true`: the set would be created; nothing was |
+| `exists` | The project already has a set with this slug and locale (`set_id`), or the request repeats the entry |
+| `invalid_locale` | The locale is not in GlotPress's registry |
+| `error` | The set could not be created |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; per-set results in the body |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | `locales` and `sets` were combined, neither was sent, or a `sets` entry lacks its `locale` |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right on the project |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy mass-create form diffed this
+project's sets against **another** project's, creating the missing ones and optionally
+removing the extra ones. The REST version takes the target list explicitly — a client
+reproduces the old flow by reading the donor's sets
+(`GET /translation-sets?project_id=…`) and posting their locales — and never removes
+anything: removing is `DELETE /translation-sets/{id}`.
