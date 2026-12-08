@@ -786,6 +786,67 @@ assert_status 403 "deleting needs the approve right"
 assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
 
 echo
+echo "Glossary entry export"
+request GET "${BASE}/glossary-entries/export?glossary_id=1"
+assert_status 200 "the export is public"
+assert_body 'type == "array" and length == 1 and .[0].term == "world" and .[0].translation == "Welt"' "the export returns the glossary"
+
+request GET "${BASE}/glossary-entries/export?glossary_id=999999"
+assert_status 404 "an unknown glossary is a 404"
+assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
+
+request GET "${BASE}/glossary-entries/export-file?glossary_id=1"
+assert_status 200 "the download URL is returned"
+assert_body '.format == "csv" and .filename == "integration-de-glossary.csv" and (.url | test("^https?://.*/projects/integration/de/default/glossary/-export/?$"))' "the URL is the legacy project route"
+
+# The URL must actually serve the glossary, so follow it like a client would.
+DOWNLOAD_URL="$(jq -r '.url' "${BODY_FILE}")"
+DOWNLOAD_STATUS="$(curl -sSL -o "${TMP_DIR}/glossary.csv" -w '%{http_code}' "${DOWNLOAD_URL}")"
+if [[ "${DOWNLOAD_STATUS}" == "200" ]] && head -1 "${TMP_DIR}/glossary.csv" | grep -q '^en,de,pos,description$' && grep -q 'world,Welt,noun' "${TMP_DIR}/glossary.csv"; then
+	pass "the download URL serves the seeded glossary as CSV"
+else
+	fail "the download URL does not serve the glossary (HTTP ${DOWNLOAD_STATUS})"
+fi
+
+echo
+echo "Glossary entry import"
+request POST "${BASE}/glossary-entries/import" translator '{"glossary_id":1,"content":"en,de,pos,description\nHaus,house,noun,\n"}'
+assert_status 200 "a validator imports CSV text"
+assert_body '.imported == 1 and .invalid == 0 and .existing == 0 and .errors == []' "the report counts the added entry"
+
+request POST "${BASE}/glossary-entries/import" translator '{"glossary_id":1,"content":"en,de,pos,description\nHaus,house,noun,\n"}'
+assert_status 200 "re-importing reports the duplicate"
+assert_body '.imported == 0 and .existing == 1' "the identical row is skipped as existing"
+
+request POST "${BASE}/glossary-entries/import" translator '{"glossary_id":1,"content":"en,de,pos,description\nkaputt,broken,banana,\n"}'
+assert_body '.imported == 0 and .invalid == 1 and .errors[0].term == "kaputt" and .errors[0].row == 2' "invalid rows are identified"
+
+request POST "${BASE}/glossary-entries/import" translator '{"glossary_id":1,"content":"en,fr,pos,description\n"}'
+assert_status 422 "a header naming another locale fails"
+assert_error_code 'glotpress_import_failed' "error code is glotpress_import_failed"
+
+request POST "${BASE}/glossary-entries/import" stranger '{"glossary_id":1,"content":"en,de,pos,description\n"}'
+assert_status 403 "importing needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/glossary-entries/import" '' '{"glossary_id":1,"content":"en,de,pos,description\n"}'
+assert_status 401 "an anonymous import is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+# The multipart endpoint takes a real upload, which needs a real multipart request.
+printf 'en,de,pos,description\nSonne,sun,noun,\n' > "${TMP_DIR}/import.csv"
+MULTIPART_STATUS="$(curl -sS -X POST -o "${TMP_DIR}/import-report.json" -w '%{http_code}' -u "translator:$(cat "${STATE_DIR}/translator.password")" -F "file=@${TMP_DIR}/import.csv;type=text/csv" "${BASE}/glossary-entries/import-file?glossary_id=1")"
+if [[ "${MULTIPART_STATUS}" == "200" ]] && jq -e '.imported == 1 and .errors == []' "${TMP_DIR}/import-report.json" >/dev/null 2>&1; then
+	pass "the multipart import uses the same parser"
+else
+	fail "the multipart import failed (HTTP ${MULTIPART_STATUS}): $(head -c 300 "${TMP_DIR}/import-report.json")"
+fi
+
+request POST "${BASE}/glossary-entries/import-file" translator '{"glossary_id":1}'
+assert_status 400 "the file endpoint requires an uploaded file"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
