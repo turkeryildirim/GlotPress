@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+#
+# Smoke tests for the GlotPress REST API against a real WordPress install.
+#
+# Run bin/integration/setup.sh first. Every check makes a real HTTP request, so this
+# exercises routing, authentication, permissions, serialisation and headers end to end.
+#
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${HERE}/.state"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+if [[ ! -f "${STATE_DIR}/env" ]]; then
+	echo "No integration environment found. Run bin/integration/setup.sh first." >&2
+	exit 1
+fi
+
+# shellcheck disable=SC1091
+source "${STATE_DIR}/env"
+
+BASE="${SITE_URL}/wp-json/glotpress/v1"
+LEGACY="${SITE_URL}/glotpress/api"
+
+PASSED=0
+FAILED=0
+FAILURES=()
+
+# request METHOD PATH [USER]
+# Populates STATUS, BODY_FILE and HEADER_FILE for the current request.
+request() {
+	local method="$1"
+	local path="$2"
+	local user="${3:-}"
+
+	BODY_FILE="${TMP_DIR}/body.json"
+	HEADER_FILE="${TMP_DIR}/headers.txt"
+
+	local args=(-sS -X "${method}" -D "${HEADER_FILE}" -o "${BODY_FILE}" -w '%{http_code}' -H 'Accept: application/json')
+
+	if [[ -n "${user}" && -s "${STATE_DIR}/${user}.password" ]]; then
+		args+=(-u "${user}:$(cat "${STATE_DIR}/${user}.password")")
+	fi
+
+	STATUS="$(curl "${args[@]}" "${path}")" || STATUS="000"
+}
+
+fail() {
+	FAILED=$((FAILED + 1))
+	FAILURES+=("$1")
+	echo "  FAIL  $1"
+}
+
+pass() {
+	PASSED=$((PASSED + 1))
+	echo "  ok    $1"
+}
+
+# assert_status EXPECTED DESCRIPTION
+assert_status() {
+	if [[ "${STATUS}" == "$1" ]]; then
+		pass "$2 (HTTP $1)"
+	else
+		fail "$2 — expected HTTP $1, got ${STATUS}: $(head -c 300 "${BODY_FILE}")"
+	fi
+}
+
+# assert_body JQ_EXPRESSION DESCRIPTION
+assert_body() {
+	if jq -e "$1" "${BODY_FILE}" >/dev/null 2>&1; then
+		pass "$2"
+	else
+		fail "$2 — body did not match: $1 ($(head -c 300 "${BODY_FILE}"))"
+	fi
+}
+
+# assert_error_code CODE DESCRIPTION
+assert_error_code() {
+	assert_body ".code == \"$1\"" "$2"
+}
+
+# assert_header NAME EXPECTED DESCRIPTION
+assert_header() {
+	local actual
+	actual="$(grep -i "^$1:" "${HEADER_FILE}" | tail -1 | cut -d' ' -f2- | tr -d '\r')"
+
+	if [[ "${actual}" == "$2" ]]; then
+		pass "$3"
+	else
+		fail "$3 — expected header $1: $2, got '${actual}'"
+	fi
+}
+
+echo "GlotPress REST API smoke tests against ${BASE}"
+echo
+
+echo "GET /formats"
+request GET "${BASE}/formats"
+assert_status 200 "formats are listed anonymously"
+assert_body 'type == "array" and length > 0' "returns a non-empty array"
+assert_body '[.[].key] | index("po") != null' "contains the po format"
+assert_body 'all(.[]; has("key") and has("name") and has("extension") and has("alt_extensions"))' "every item has the documented fields"
+assert_header 'X-WP-Total' "$(jq 'length' "${BODY_FILE}")" "X-WP-Total matches the body length"
+assert_header 'X-WP-TotalPages' "1" "X-WP-TotalPages is 1"
+
+request GET "${BASE}/formats?per_page=2"
+assert_status 200 "per_page limits the collection"
+assert_body 'length == 2' "per_page=2 returns two items"
+
+TOTAL="$(grep -i '^X-WP-Total:' "${HEADER_FILE}" | tail -1 | cut -d' ' -f2- | tr -d '\r')"
+PAGES="$(grep -i '^X-WP-TotalPages:' "${HEADER_FILE}" | tail -1 | cut -d' ' -f2- | tr -d '\r')"
+EXPECTED_PAGES=$(( (TOTAL + 1) / 2 ))
+
+if [[ "${PAGES}" == "${EXPECTED_PAGES}" ]]; then
+	pass "X-WP-TotalPages reflects per_page (${TOTAL} items, ${PAGES} pages)"
+else
+	fail "X-WP-TotalPages should be ${EXPECTED_PAGES} for ${TOTAL} items, got '${PAGES}'"
+fi
+
+echo
+echo "Pagination errors"
+request GET "${BASE}/formats?page=1&offset=1"
+assert_status 400 "page and offset together are rejected"
+assert_error_code 'glotpress_invalid_pagination' "error code is glotpress_invalid_pagination"
+
+request GET "${BASE}/formats?per_page=101"
+assert_status 400 "per_page above the maximum is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/formats?page=0"
+assert_status 400 "page below the minimum is rejected"
+
+echo
+echo "Routing"
+request GET "${BASE}/formats/unknown"
+assert_status 404 "unknown child route is a 404"
+assert_error_code 'rest_no_route' "error code is rest_no_route"
+
+request POST "${BASE}/formats"
+assert_status 404 "unsupported method is a 404"
+assert_error_code 'rest_no_route' "unsupported method returns rest_no_route"
+
+request OPTIONS "${BASE}/formats"
+assert_status 200 "OPTIONS describes the route"
+assert_body '.namespace == "glotpress/v1"' "OPTIONS reports the namespace"
+assert_body '.methods | index("GET") != null' "OPTIONS lists GET"
+assert_body '.schema.properties | has("key") and has("name")' "OPTIONS includes the item schema"
+
+echo
+echo "Authenticated access"
+request GET "${BASE}/formats" admin
+assert_status 200 "an Application Password request succeeds"
+assert_body '[.[].key] | index("po") != null' "authenticated response has the same shape"
+
+echo
+echo "No regressions"
+# WordPress canonicalises these to a trailing slash with a 302, so follow redirects.
+LEGACY_STATUS="$(curl -sSL -o "${TMP_DIR}/legacy.json" -w '%{http_code}' "${LEGACY}/projects/")"
+if [[ "${LEGACY_STATUS}" == "200" ]] && jq -e 'type == "array"' "${TMP_DIR}/legacy.json" >/dev/null 2>&1; then
+	pass "legacy /api/projects still returns JSON (HTTP 200)"
+else
+	fail "legacy /api/projects is broken (HTTP ${LEGACY_STATUS})"
+fi
+
+# The GlotPress home page redirects to /glotpress/projects/.
+UI_STATUS="$(curl -sSL -o "${TMP_DIR}/ui.html" -w '%{http_code}' "${SITE_URL}/glotpress/")"
+if [[ "${UI_STATUS}" == "200" ]] && grep -qi 'glotpress' "${TMP_DIR}/ui.html"; then
+	pass "GlotPress home page still renders (HTTP 200)"
+else
+	fail "GlotPress home page is broken (HTTP ${UI_STATUS})"
+fi
+
+echo
+echo "Passed: ${PASSED}  Failed: ${FAILED}"
+
+if [[ "${FAILED}" -gt 0 ]]; then
+	echo
+	echo "Failures:"
+	printf ' - %s\n' "${FAILURES[@]}"
+	exit 1
+fi
+
+exit 0
