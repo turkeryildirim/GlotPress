@@ -150,6 +150,45 @@ assert_status 400 "an invalid in_use value is rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
+echo "GET /projects"
+request GET "${BASE}/projects"
+assert_status 200 "projects are listed anonymously"
+assert_body 'type == "array" and length >= 2' "returns the seeded projects"
+assert_body 'all(.[]; has("id") and has("name") and has("slug") and has("path") and has("parent_project_id") and has("active"))' "every item has the documented fields"
+assert_body '[.[].path] == ([.[].path] | sort)' "items are ordered by path"
+assert_body '[.[].id] | index(2) != null' "the child project is included by default"
+assert_body '.[] | select(.id == 1) | .active == true' "active is a boolean"
+
+request GET "${BASE}/projects?parent_project_id=0"
+assert_status 200 "parent_project_id=0 is accepted"
+assert_body '([.[].id] | index(2)) == null' "parent_project_id=0 returns only top level projects"
+
+request GET "${BASE}/projects?locale=de"
+assert_status 200 "the locale filter is accepted"
+assert_body 'length == 1 and .[0].id == 1' "only the project with a German set is returned"
+
+request GET "${BASE}/projects?search=integ"
+assert_status 200 "the search filter is accepted"
+assert_body 'length >= 1 and all(.[]; (.name + .slug) | test("integ"; "i"))' "search matches by name"
+
+request GET "${BASE}/projects/1"
+assert_status 200 "a single project is returned"
+assert_body '.id == 1 and .name == "Integration" and .slug == "integration" and .path == "integration"' "the project has the seeded values"
+assert_body '.parent_project_id == null and .active == true' "a top level project has no parent and is active"
+
+request GET "${BASE}/projects/2"
+assert_status 200 "the child project is returned"
+assert_body '.parent_project_id == 1 and .path == "integration/child"' "the child reports its parent and path"
+
+request GET "${BASE}/projects/999999"
+assert_status 404 "an unknown project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request GET "${BASE}/projects?locale=zzz"
+assert_status 400 "an unknown locale is rejected"
+assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
