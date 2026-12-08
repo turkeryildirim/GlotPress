@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 807 tests
+vendor/bin/phpunit                       # 828 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -244,3 +244,66 @@ Test coverage map (`GP_Test_REST_Projects_Controller`):
 | `test_options_documents_the_schema` | discoverability, schema |
 
 No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
+### `GET /translation-sets`, `GET /translation-sets/{id}` (TS-01, TS-02)
+
+- **Purpose and consumer:** lets a client list the sets of a project and read progress
+  numbers without parsing the project page, and without the legacy endpoint's nesting.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** the standard pagination set plus `project_id`, `locale` and `slug`. All
+  three are filters; sets are addressed by numeric ID only.
+- **Response fields:** `id`, `project_id`, the seven counts, `percent_translated` (all ints),
+  `name`, `slug`, `locale`, `wp_locale` (string or null) and `last_modified` (string or null).
+- **Status codes:** `200`; `400 glotpress_invalid_locale`; `400 glotpress_invalid_pagination`;
+  `400 rest_invalid_param`; `404 glotpress_translation_set_not_found`; `404 rest_no_route`.
+- **Difference from legacy:** `last_modified` is `null` instead of `false` when the set has no
+  current translations. The legacy payload also returned the raw row plus whatever the route
+  had populated; this endpoint always returns the full documented set of fields.
+- **Design note — counts on both routes:** counts cost a handful of aggregate queries per set,
+  cached in `translation_set_status_breakdown`. They are included in the collection as well as
+  the item because a set list exists to show progress; making clients refetch each set for its
+  counts would multiply the request count for no benefit. `GP_Translation_Set` caches the
+  breakdown, so a page of sets costs one breakdown per set, not per count.
+- **Design note — visibility:** every count funnels through `update_status_breakdown()`, which
+  picks `total` or `public` depending on `GP_Permission::current_user_can( 'write', 'project',
+  project_id )`. `percent_translated()` makes the same choice for the denominator. Both are
+  therefore correct for the caller, and the REST layer adds nothing of its own.
+- **Design note — ordering:** `ORDER BY project_id ASC, name ASC, id ASC`. The legacy
+  `by_project_id()` order (`name ASC`) is preserved inside a project, and grouping by project
+  keeps a global list readable. The ID tie breaker keeps pagination deterministic when two
+  sets share a name.
+
+Test coverage map (`GP_Test_REST_Translation_Sets_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_sets` | happy path |
+| `test_get_items_filters_by_project_id` | `project_id` filter |
+| `test_get_items_filters_by_locale` | `locale` filter |
+| `test_get_items_filters_by_slug` | `slug` filter |
+| `test_get_items_rejects_unknown_locale` | S5, unknown locale |
+| `test_get_items_are_ordered` | ordering contract |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_respects_offset` | happy path, `offset` |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_items_rejects_per_page_above_maximum` | S10 |
+| `test_get_items_rejects_invalid_project_id` | S5 |
+| `test_get_item_returns_the_set` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_counts_reflect_translations` | happy path, counts and percentage |
+| `test_get_item_last_modified_is_null_without_translations` | happy path, null `last_modified` |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7, ID 0 |
+| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
+
+### Integration seed fix
+
+The smoke suite caught a real bug in the integration fixtures: `bin/integration/seed.php`
+created originals with `status => 'active'`, but GlotPress stores the sign in the status
+(`+active`, `-obsolete`). Every count query filters on `+active`, so the seeded project looked
+empty. The seed now uses `+active`; the counts endpoint is what surfaced it.

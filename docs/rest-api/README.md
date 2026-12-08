@@ -415,3 +415,113 @@ A child project also carries an `up` link pointing at its parent.
 **Differences from the legacy `/api/` surface:** new — the legacy surface had no single
 project route.
 
+
+### `GET /translation-sets`
+
+Lists translation sets, with their translation counts.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `project_id` | integer | — | Only sets of this project |
+| `locale` | string | — | Only sets in this locale |
+| `slug` | string | — | Only sets with this slug |
+
+The collection is ordered by `project_id`, then `name`, then ID.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/translation-sets?project_id=1'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "name": "German",
+    "slug": "default",
+    "project_id": 1,
+    "locale": "de",
+    "wp_locale": "de_DE",
+    "current_count": 1,
+    "untranslated_count": 0,
+    "waiting_count": 1,
+    "changesrequested_count": 0,
+    "fuzzy_count": 1,
+    "warnings_count": 0,
+    "all_count": 3,
+    "percent_translated": 33,
+    "last_modified": "2026-12-08 09:12:44"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Translation set ID |
+| `name` | string | Display name |
+| `slug` | string | Slug, `default` for the primary set of a locale |
+| `project_id` | integer | Project the set belongs to |
+| `locale` | string | Locale slug |
+| `wp_locale` | string\|null | WordPress locale code |
+| `current_count` | integer | Current translations |
+| `untranslated_count` | integer | Originals with no translation in this set |
+| `waiting_count` | integer | Translations waiting for review |
+| `changesrequested_count` | integer | Translations with changes requested |
+| `fuzzy_count` | integer | Fuzzy translations |
+| `warnings_count` | integer | Translations with warnings |
+| `all_count` | integer | Originals in the project |
+| `percent_translated` | integer | Percentage of originals that are current, rounded down |
+| `last_modified` | string\|null | Date of the most recent translation, `null` when there are none |
+
+> **Counts and hidden strings.** The counts respect the caller's visibility. For a user with
+> `write` on the project they include strings hidden from translation; for everyone else
+> only the public strings are counted. `percent_translated` uses the same rule.
+
+> **Difference from the legacy `/api/` surface:** the legacy payload reports
+> `last_modified: false` when a set has no current translations. This API returns `null`,
+> which is what a JSON client expects for "no value".
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_locale` | The `locale` filter names a locale that does not exist |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+
+### `GET /translation-sets/{id}`
+
+Returns a single translation set with its counts. The fields are the same as in the
+collection.
+
+**Permission:** none. The endpoint is public.
+
+**Example**
+
+```bash
+curl https://example.com/wp-json/glotpress/v1/translation-sets/1
+```
+
+The response also carries `self`, `collection` and `up` links; `up` points at the project.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+**Differences from the legacy `/api/` surface:** new — the legacy surface returned sets only
+nested inside a project response.
