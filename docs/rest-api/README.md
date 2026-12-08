@@ -1066,3 +1066,87 @@ The REST version returns both so a client can follow up with
 profile also showed the permissions as a list of set names; here each entry is identified by
 IDs. `translation_sets[].name` is the set's own name, not the legacy `set_name` composite of
 project path and locale.
+
+### `GET /locales/{slug}/projects`
+
+Lists the active projects of a locale, with the translation counts of one of its translation
+sets. One row per active project that has a set in this locale with the requested slug.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `set` | string | `default` | Slug of the translation set each row reports |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+
+Rows are ordered by project `path`, so a parent project precedes its sub projects. Every row
+carries **its own set's** counts; a parent does not absorb the counts of its sub projects, so
+a client can build any grouping it needs.
+
+**Example**
+
+```bash
+curl https://example.com/wp-json/glotpress/v1/locales/de/projects
+```
+
+```json
+[
+  {
+    "project": {
+      "id": 1,
+      "name": "Integration",
+      "slug": "integration",
+      "path": "integration",
+      "description": "Project used by the REST API integration tests.",
+      "parent_project_id": null,
+      "source_url_template": "",
+      "active": true
+    },
+    "set": {
+      "id": 1,
+      "name": "German",
+      "slug": "default",
+      "locale": "de"
+    },
+    "waiting_count": 1,
+    "current_count": 1,
+    "fuzzy_count": 1,
+    "all_count": 3
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `project` | object | The project, with the same fields as `GET /projects/{id}` returns |
+| `set` | object | `{ id, name, slug, locale }` of the translation set the counts belong to |
+| `waiting_count` | integer | Waiting translations in the set |
+| `current_count` | integer | Current translations in the set |
+| `fuzzy_count` | integer | Fuzzy translations in the set |
+| `all_count` | integer | Originals of the project |
+
+Hidden originals (priority `-2`) are not counted for callers who cannot write to the project,
+matching the editor's counters. Rows carry `up` (the locale), `project` and `translation-set`
+links.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+| `404` | `glotpress_locale_not_found` | No locale has that slug |
+| `404` | `glotpress_translation_set_not_found` | The locale has no translation set with that `set` slug |
+
+**Differences from the legacy `/api/` surface:** there was no JSON for this view — it existed
+only as the locale HTML page, which nests sub projects under parents and adds their counts to
+the parent's totals. The REST version returns flat rows without rollups. It also answers `404`
+whenever the locale has no set with the requested slug, including `default`, where the legacy
+page rendered an empty page.
