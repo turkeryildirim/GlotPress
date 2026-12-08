@@ -1150,3 +1150,97 @@ only as the locale HTML page, which nests sub projects under parents and adds th
 the parent's totals. The REST version returns flat rows without rollups. It also answers `404`
 whenever the locale has no set with the requested slug, including `default`, where the legacy
 page rendered an empty page.
+
+### `GET /meta`
+
+Returns the meta of an object as a key/value map. Meta is an extension surface: plugins store
+arbitrary data against GlotPress objects with the PHP meta API, and this endpoint exposes it
+over HTTP.
+
+**Permission:** none for public objects. The meta of a hidden original, or of a translation of
+one, is a `404` for callers who cannot write to the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `object_type` | string | — | **required**. One of `project`, `original`, `translation`, `translation_set`, `glossary`, `glossary_entry` |
+| `object_id` | integer | — | **required**. ID of the object |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/meta?object_type=project&object_id=1'
+```
+
+```json
+{
+  "deadline": "2026-01-31",
+  "owner": "team-a"
+}
+```
+
+An object without meta is an empty object `{}`, not a missing one. A value can be any JSON
+type: the PHP meta API also stores arrays and objects.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success, including an empty map |
+| `400` | `rest_missing_callback_param` | `object_type` or `object_id` was not sent |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+| `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
+
+**Differences from the legacy `/api/` surface:** none — this endpoint is new. GlotPress never
+read its own meta table; the PHP API exists for plugins.
+
+### `PUT /meta`
+
+Stores one meta value for an object. Storing the same key again replaces the value.
+
+**Permission:** the right the object's own write endpoints require: `write` on the project for
+`project`, `original`, `translation` and `translation_set`; `approve` on the translation set
+for `glossary` and `glossary_entry`.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `object_type` | string | — | **required**. One of `project`, `original`, `translation`, `translation_set`, `glossary`, `glossary_entry` |
+| `object_id` | integer | — | **required**. ID of the object |
+| `key` | string | — | **required**. Characters other than letters, numbers and underscores are removed |
+| `value` | scalar | — | **required**. A string, integer, number or boolean |
+
+**Example**
+
+```bash
+curl -X PUT 'https://example.com/wp-json/glotpress/v1/meta' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-01-31"}'
+```
+
+```json
+{
+  "key": "deadline",
+  "value": "2026-01-31"
+}
+```
+
+Only `PUT` is supported. Values are restricted to scalars: the PHP meta API accepts anything,
+but an open REST schema that allowed arrays and objects would let a caller push arbitrary
+structures through `maybe_serialize()`. Plugins that need richer values keep using the PHP
+API.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success, whether the key was created or replaced |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | An argument is invalid, the value is not a scalar, or the key has no letters, numbers or underscores |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right |
+| `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
+| `500` | `glotpress_meta_storage_failed` | The value could not be stored |
