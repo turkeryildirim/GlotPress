@@ -51,6 +51,8 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_project_has_children` | 409 | The project has sub-projects, originals or translations; send `force=true` |
 | `glotpress_project_storage_failed` | 500 | The project could not be stored or deleted |
 | `glotpress_invalid_project` | 422 | The project failed the model's validation |
+| `glotpress_duplicate_translation_set` | 409 | The project and locale already have a set with this slug |
+| `glotpress_translation_set_storage_failed` | 500 | The translation set could not be stored or deleted |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -83,7 +85,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1141 tests
+vendor/bin/phpunit                       # 1158 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1241,3 +1243,56 @@ Test coverage map (`GP_Test_REST_Projects_Controller`, write tests):
 | `test_branch_item_rejects_missing_name` | S4 |
 | `test_write_options_document_the_arguments` | discoverability, all three writes |
 | `test_branch_options_document_the_arguments` | discoverability |
+
+### `POST /translation-sets`, `PATCH /translation-sets/{id}`, `DELETE /translation-sets/{id}` (TS-03, TS-04, TS-05)
+
+- **Purpose and consumer:** creating and managing a project's locale sets — the first step
+  before translations can be submitted for a locale.
+- **Permission:** create needs `write` on the target project; edit needs `write` on the
+  set's current project (the legacy edit flow's rule, "independent of any project supplied
+  in the request"); delete needs `delete` on that project.
+- **Arguments:** create takes `project_id` and `locale` (required), `name` (defaults to the
+  locale's English name) and `slug` (defaults to `default`, the legacy form's prefill).
+  PATCH takes `name` and `slug` only, without defaults, so an unsent argument never touches
+  the field — the set's project and locale are fixed, per the plan's argument list, unlike
+  the legacy form which could move a set between projects.
+- **Response fields:** the item shape of `GET /translation-sets/{id}`; create answers `201`
+  with `Location`; delete answers `204`.
+- **Status codes:** `201`; `200`; `204`; `400 rest_missing_callback_param`; `400
+  rest_invalid_param`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{project,translation_set}_not_found`; `409
+  glotpress_duplicate_translation_set`; `500 glotpress_translation_set_storage_failed`.
+- **Design note — locale validation:** the `locale` argument is checked against
+  `GP_Locales::by_slug()`. Core wraps a custom argument-validation error into
+  `400 rest_invalid_param` with the detail under `data.params`, which is the shape the test
+  pins; the read filters' `glotpress_invalid_locale` stays the code for value checks the
+  controllers build themselves.
+- **Design note — duplicates:** `(project_id, slug, locale)` is the table's unique key.
+  Create and slug-changing updates pre-check it and answer `409
+  glotpress_duplicate_translation_set` instead of letting the insert fail as a 500, and the
+  update check excludes the set itself so re-sending its own slug is fine.
+- **Design note — no force flag:** the plan gives the delete no `force`, unlike project
+  deletion. A set is scoped to one locale of one project; deleting it removes exactly its
+  own translations, glossary and permissions — data that cannot belong to anything else.
+
+Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_post_item_creates_a_set` | happy path, `201`, name and slug defaults |
+| `test_post_item_honours_the_sent_name_and_slug` | sent values win |
+| `test_post_item_rejects_duplicate_sets` | S10, 409 |
+| `test_post_item_requires_authentication` | S1 |
+| `test_post_item_forbids_users_without_the_right` | S2, a validator is not a writer |
+| `test_post_item_unknown_project_returns_not_found` | S7 |
+| `test_post_item_rejects_unknown_locales` | S5, core-shaped params detail |
+| `test_patch_item_updates_only_the_sent_keys` | happy path, partial update |
+| `test_patch_item_rejects_slug_collisions` | S10, 409 excluding itself |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_delete_item_deletes_the_set_and_its_contents` | happy path, translations and glossary gone |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_forbids_users_without_the_right` | S2, write does not include delete |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_write_options_document_the_arguments` | discoverability, PATCH pins project and locale |

@@ -38,6 +38,12 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					'permission_callback' => '__return_true',
 					'args'                => $this->get_collection_params(),
 				),
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'create_item' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_create_params(),
+				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
@@ -50,6 +56,24 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
 					'permission_callback' => '__return_true',
+					'args'                => array(
+						'id' => array(
+							'description' => __( 'Unique identifier for the translation set.', 'glotpress' ),
+							'type'        => 'integer',
+							'required'    => true,
+						),
+					),
+				),
+				array(
+					'methods'             => 'PATCH',
+					'callback'            => array( $this, 'update_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
+					'args'                => $this->get_update_params(),
+				),
+				array(
+					'methods'             => 'DELETE',
+					'callback'            => array( $this, 'delete_item' ),
+					'permission_callback' => array( $this, 'check_delete_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the translation set.', 'glotpress' ),
@@ -153,9 +177,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function get_item( $request ) {
-		$id = (int) $request->get_param( 'id' );
-
-		$set = $id > 0 ? GP::$translation_set->get( $id ) : false;
+		$set = $this->get_set( (int) $request->get_param( 'id' ) );
 
 		if ( ! $set ) {
 			return $this->not_found_error(
@@ -165,6 +187,343 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
+	}
+
+	/**
+	 * Fetches a translation set by ID.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $id The set ID.
+	 * @return GP_Translation_Set|false The set, or false when it does not exist.
+	 */
+	protected function get_set( $id ) {
+		return $id > 0 ? GP::$translation_set->get( $id ) : false;
+	}
+
+	/**
+	 * Retrieves the arguments of the create endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_create_params() {
+		return array(
+			'project_id' => array(
+				'description'       => __( 'Project the set belongs to.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'locale'     => array(
+				'description'       => __( 'Locale of the set.', 'glotpress' ),
+				'type'              => 'string',
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => array( $this, 'validate_locale' ),
+			),
+			'name'       => array(
+				'description'       => __( 'Name of the set. Defaults to the locale\'s English name.', 'glotpress' ),
+				'type'              => 'string',
+				'default'           => '',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'slug'       => array(
+				'description'       => __( 'Slug of the set.', 'glotpress' ),
+				'type'              => 'string',
+				'default'           => 'default',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the update endpoint.
+	 *
+	 * Only the sent keys change; the set's project and locale are fixed, like the plan's
+	 * argument list.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_update_params() {
+		return array(
+			'id'   => array(
+				'description' => __( 'Unique identifier for the translation set.', 'glotpress' ),
+				'type'        => 'integer',
+				'required'    => true,
+			),
+			'name' => array(
+				'description'       => __( 'Name of the set.', 'glotpress' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'slug' => array(
+				'description'       => __( 'Slug of the set.', 'glotpress' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Validates the locale argument: it must exist in the GlotPress locale registry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $locale The locale slug.
+	 * @return true|WP_Error True when valid, an error otherwise.
+	 */
+	public function validate_locale( $locale ) {
+		if ( GP_Locales::by_slug( (string) $locale ) ) {
+			return true;
+		}
+
+		return new WP_Error(
+			'glotpress_invalid_locale',
+			__( 'The requested locale does not exist.', 'glotpress' ),
+			array( 'status' => 400 )
+		);
+	}
+
+	/**
+	 * Checks whether the current user may create a translation set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_create_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$project_id = $request->get_param( 'project_id' );
+
+		if ( null === $project_id || ! is_numeric( $project_id ) ) {
+			return true;
+		}
+
+		if ( ! GP::$project->get( (int) $project_id ) ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'write', 'project', (int) $project_id );
+	}
+
+	/**
+	 * Checks whether the current user may edit a translation set.
+	 *
+	 * Editing a set requires the write right on the project it belongs to.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_update_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'write', 'project', (int) $set->project_id );
+	}
+
+	/**
+	 * Checks whether the current user may delete a translation set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_delete_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'delete', 'project', (int) $set->project_id );
+	}
+
+	/**
+	 * Creates a translation set.
+	 *
+	 * A project and locale can have only one set per slug, so a duplicate answers 409
+	 * instead of surfacing the database's unique key as a storage failure.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function create_item( $request ) {
+		$project = GP::$project->get( (int) $request->get_param( 'project_id' ) );
+
+		if ( ! $project ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		$locale = GP_Locales::by_slug( (string) $request->get_param( 'locale' ) );
+		$slug   = (string) $request->get_param( 'slug' );
+		$name   = (string) $request->get_param( 'name' );
+
+		if ( GP::$translation_set->by_project_id_slug_and_locale( $project->id, $slug, $locale->slug ) ) {
+			return new WP_Error(
+				'glotpress_duplicate_translation_set',
+				__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' ),
+				array( 'status' => 409 )
+			);
+		}
+
+		$set = GP::$translation_set->create_and_select(
+			array(
+				'project_id' => $project->id,
+				'locale'     => $locale->slug,
+				'slug'       => $slug,
+				'name'       => '' === $name ? $locale->english_name : $name,
+			)
+		);
+
+		if ( ! $set ) {
+			return new WP_Error(
+				'glotpress_translation_set_storage_failed',
+				__( 'Error in creating translation set!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$response = rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
+		$response->set_status( 201 );
+		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $set->id ) );
+
+		return $response;
+	}
+
+	/**
+	 * Updates a translation set. Only the sent keys change.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function update_item( $request ) {
+		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		$slug = $request->get_param( 'slug' );
+
+		if ( null !== $slug && (string) $slug !== (string) $set->slug ) {
+			$duplicate = GP::$translation_set->by_project_id_slug_and_locale( (int) $set->project_id, (string) $slug, (string) $set->locale );
+
+			if ( $duplicate && (int) $duplicate->id !== (int) $set->id ) {
+				return new WP_Error(
+					'glotpress_duplicate_translation_set',
+					__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' ),
+					array( 'status' => 409 )
+				);
+			}
+		}
+
+		if ( null !== $request->get_param( 'name' ) ) {
+			$set->name = (string) $request->get_param( 'name' );
+		}
+
+		if ( null !== $slug ) {
+			$set->slug = (string) $slug;
+		}
+
+		$saved = $set->validate() ? $set->save() : false;
+
+		if ( null === $saved || false === $saved ) {
+			return new WP_Error(
+				'glotpress_translation_set_storage_failed',
+				__( 'Error in updating translation set!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
+	}
+
+	/**
+	 * Deletes a translation set, with its translations, glossary and permissions.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function delete_item( $request ) {
+		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		if ( ! $set->delete() ) {
+			return new WP_Error(
+				'glotpress_translation_set_storage_failed',
+				__( 'Error deleting translation set!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return new WP_REST_Response( null, 204 );
 	}
 
 	/**

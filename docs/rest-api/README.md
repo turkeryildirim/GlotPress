@@ -2015,3 +2015,109 @@ The response is `201` with a `Location` header pointing at the new project.
 project page, prefilled with the source's description and source URL template. The REST
 version keeps the prefilling as the defaults and reproduces
 `GP_Project::duplicate_project_contents_from()` exactly.
+
+### `POST /translation-sets`
+
+Creates a translation set for one locale of a project.
+
+**Permission:** the `write` right on the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project_id` | integer | — | **required**. Project the set belongs to |
+| `locale` | string | — | **required**. Locale of the set |
+| `name` | string | the locale's English name | Name of the set |
+| `slug` | string | `default` | Slug of the set |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/translation-sets' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"project_id":1,"locale":"de"}'
+```
+
+The response is `201` with a `Location` header pointing at the set, and the same shape as
+`GET /translation-sets/{id}` — counts at zero for a fresh set.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the set |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | An argument is invalid, including an unknown `locale` (detail under `data.params`) |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right on the project |
+| `404` | `glotpress_project_not_found` | The project does not exist |
+| `409` | `glotpress_duplicate_translation_set` | The project and locale already have a set with this slug |
+
+### `PATCH /translation-sets/{id}`
+
+Changes a translation set. Only the sent keys change; the set's project and locale are
+fixed.
+
+**Permission:** the `write` right on the project the set belongs to.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | — | Name of the set |
+| `slug` | string | — | Slug of the set |
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/translation-sets/1' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"name":"Deutsch"}'
+```
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_invalid_param` | An argument is invalid |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right on the set's project |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+| `409` | `glotpress_duplicate_translation_set` | The project and locale already have another set with this slug |
+
+### `DELETE /translation-sets/{id}`
+
+Deletes a translation set, with its translations, its glossary and the permissions granted
+on it.
+
+**Permission:** the `delete` right on the project the set belongs to.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/translation-sets/1' \
+  -u application-password
+```
+
+The response is `204` with no body. There is no `force` flag: a set is scoped to one
+locale of one project, so the deletion takes exactly the data that belongs to it — unlike a
+project, which owns a tree.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `delete` right on the set's project |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy flows were the HTML forms on
+the set pages, which could also move a set between projects. The REST pair keeps the gates
+(write to create and edit, delete to delete) and pins the set to its project and locale, as
+the plan's argument list does. A duplicate slug is answered with `409` instead of surfacing
+the database's unique key as a storage failure.
