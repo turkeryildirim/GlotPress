@@ -582,7 +582,12 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	 * Sad path: an unsupported method is a route error.
 	 */
 	public function test_unsupported_method_returns_rest_no_route() {
-		$response = $this->dispatch( 'POST', '/translations' );
+		$response = $this->dispatch( 'PUT', '/translations' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+
+		$response = $this->dispatch( 'POST', '/translations/1' );
 
 		$this->assertStatus( 404, $response );
 		$this->assertErrorCode( 'rest_no_route', $response );
@@ -599,5 +604,920 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'translations', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'row_id', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'translation_set_id', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Creates a project translation set with an explicit locale.
+	 *
+	 * @param string $locale Locale slug.
+	 * @return array `[ project, set ]`.
+	 */
+	private function write_set( $locale = 'de' ) {
+		$project = $this->factory->project->create( array( 'active' => 1 ) );
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => $locale,
+			)
+		);
+
+		return array( $project, $set );
+	}
+
+	/**
+	 * Creates a translation of a specific original.
+	 *
+	 * @param GP_Translation_Set $set      The translation set.
+	 * @param GP_Original        $original The original.
+	 * @param array              $args     Extra arguments.
+	 * @return GP_Translation The translation.
+	 */
+	private function translation_of( $set, $original, $args = array() ) {
+		return $this->factory->translation->create(
+			$args + array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'A translation',
+			)
+		);
+	}
+
+	/**
+	 * Creates a user with validator rights on a set and makes them the current one.
+	 *
+	 * @param GP_Translation_Set $set The translation set.
+	 * @return int The user ID.
+	 */
+	private function act_as_validator( $set ) {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => $set->project_id,
+				'locale_slug' => $set->locale,
+				'set_slug'    => $set->slug,
+			)
+		);
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A logged-in user submits a translation.
+	 */
+	public function test_post_item_submits_a_translation() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$user_id = $this->factory->user->create();
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/translations/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'waiting', $data['status'] );
+		$this->assertSame( $user_id, $data['user_id'] );
+		$this->assertSame( array( 'Hallo Welt', null ), $data['translations'] );
+		$this->assertSame( 'Hello world', $data['singular'] );
+
+		$stored = GP::$translation->get( $data['id'] );
+
+		$this->assertSame( 'waiting', $stored->status );
+		$this->assertSame( 'Hallo Welt', $stored->translation_0 );
+	}
+
+	/**
+	 * Every plural form of the locale is stored.
+	 */
+	public function test_post_item_stores_the_plural_forms() {
+		list( $project, $set ) = $this->write_set( 'de' );
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'One file',
+				'plural'     => '%s files',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Eine Datei', '%s Dateien' ),
+			)
+		)->get_data();
+
+		$this->assertSame( array( 'Eine Datei', '%s Dateien' ), $data['translations'] );
+	}
+
+	/**
+	 * A validator may submit straight to current, superseding the previous one.
+	 */
+	public function test_post_item_allows_a_validator_to_store_current() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$previous = $this->translation_of( $set, $original, array( 'status' => 'current', 'translation_0' => 'Moin Welt' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+				'status'             => 'current',
+			)
+		)->get_data();
+
+		$this->assertSame( 'current', $data['status'] );
+
+		// The previous current row is preserved as `old`, keeping the history.
+		$this->assertSame( 'old', GP::$translation->get( $previous->id )->status );
+	}
+
+	/**
+	 * Warnings are recalculated and stored.
+	 */
+	public function test_post_item_recalculates_warnings() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		)->get_data();
+
+		$this->assertIsArray( $data['warnings'] );
+		$this->assertArrayHasKey( 'placeholders', $data['warnings'][0] );
+	}
+
+	/**
+	 * A submission may resubmit content whose declined row was withdrawn by its author.
+	 */
+	public function test_post_item_allows_resubmitting_withdrawn_suggestions() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$author = $this->factory->user->create();
+		$this->translation_of(
+			$set,
+			$original,
+			array(
+				'status'                => 'rejected',
+				'translation_0'         => 'Hallo Welt',
+				'user_id'               => $author,
+				'user_id_last_modified' => $author,
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not submit.
+	 */
+	public function test_post_item_requires_authentication() {
+		list( , $set ) = $this->write_set();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => 1,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: approving needs the approve right.
+	 */
+	public function test_post_item_rejects_approving_without_the_right() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+				'status'             => 'current',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_post_item_unknown_set_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => 1,
+				'translation_set_id' => 999999,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown original is a 404.
+	 */
+	public function test_post_item_unknown_original_returns_not_found() {
+		list( , $set ) = $this->write_set();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => 999999,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_original_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an original of another project cannot be translated into this set.
+	 */
+	public function test_post_item_rejects_an_original_of_another_project() {
+		list( , $set ) = $this->write_set();
+
+		$other_project = $this->factory->project->create();
+		$original      = $this->factory->original->create(
+			array(
+				'project_id' => $other_project->id,
+				'singular'   => 'Elsewhere',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Irgendwo' ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: hidden originals are not disclosed to non-writers.
+	 */
+	public function test_post_item_hidden_original_is_not_found_for_strangers() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Intern' ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_original_not_found', $response );
+	}
+
+	/**
+	 * Writers may translate hidden originals.
+	 */
+	public function test_post_item_hidden_original_is_submittable_by_writers() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Intern' ),
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
+	 * Sad path: an empty submission is rejected.
+	 */
+	public function test_post_item_rejects_empty_translations() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( '' ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the required arguments must be sent.
+	 */
+	public function test_post_item_rejects_missing_arguments() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'POST', '/translations', array( 'translations' => array( 'Hallo Welt' ) ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * Sad path: only waiting and current are submittable statuses.
+	 */
+	public function test_post_item_rejects_an_unknown_status() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+				'status'             => 'fuzzy',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: a submission with blocking errors is rejected.
+	 */
+	public function test_post_item_rejects_blocking_errors() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		// References %2$s, which the original does not pass to sprintf().
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo %1$s und %2$s' ),
+			)
+		);
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_invalid_translation', $response );
+		$this->assertNotEmpty( $response->get_data()['data']['messages'] );
+	}
+
+	/**
+	 * Sad path: an identical current translation already exists.
+	 */
+	public function test_post_item_rejects_identical_current_translations() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->translation_of( $set, $original, array( 'status' => 'current', 'translation_0' => 'Hallo Welt' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation', $response );
+	}
+
+	/**
+	 * Sad path: an identical waiting suggestion already exists.
+	 */
+	public function test_post_item_rejects_identical_waiting_translations() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->translation_of( $set, $original, array( 'status' => 'waiting', 'translation_0' => 'Hallo Welt' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation', $response );
+	}
+
+	/**
+	 * Sad path: declined content is not silently resubmitted.
+	 */
+	public function test_post_item_rejects_resubmitting_declined_content() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->translation_of( $set, $original, array( 'status' => 'rejected', 'translation_0' => 'Moin Welt' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Moin Welt' ),
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation', $response );
+	}
+
+	/**
+	 * A validator approves a waiting suggestion.
+	 */
+	public function test_patch_item_approves_a_translation() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$previous = $this->translation_of( $set, $original, array( 'status' => 'current', 'translation_0' => 'Moin Welt' ) );
+		$waiting  = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'translation_0' => 'Hallo Welt' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $waiting->id, array( 'status' => 'current' ) );
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'current', $data['status'] );
+		$this->assertSame( get_current_user_id(), $data['user_last_modified']['id'] );
+
+		// The previous current row is preserved as `old`.
+		$this->assertSame( 'old', GP::$translation->get( $previous->id )->status );
+	}
+
+	/**
+	 * A validator rejects a translation.
+	 */
+	public function test_patch_item_rejects_a_translation() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'rejected' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'rejected', $response->get_data()['status'] );
+	}
+
+	/**
+	 * The author of a waiting suggestion may withdraw it without approval rights.
+	 */
+	public function test_patch_item_allows_the_author_to_withdraw_their_suggestion() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$author = $this->factory->user->create();
+		$translation = $this->translation_of(
+			$set,
+			$original,
+			array(
+				'status'  => 'waiting',
+				'user_id' => $author,
+			)
+		);
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'rejected' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'rejected', $response->get_data()['status'] );
+	}
+
+	/**
+	 * A validator flags a translation as fuzzy.
+	 */
+	public function test_patch_item_moves_a_translation_to_fuzzy() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'fuzzy' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'fuzzy', $response->get_data()['status'] );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not change a status.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+		$translation = $this->make_translation( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'current' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: judging someone else's translation needs the approve right.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'rejected' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: approving your own suggestion still needs the approve right.
+	 */
+	public function test_patch_item_forbids_the_author_from_approving_their_own_suggestion() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$author = $this->factory->user->create();
+		$translation = $this->translation_of(
+			$set,
+			$original,
+			array(
+				'status'  => 'waiting',
+				'user_id' => $author,
+			)
+		);
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'current' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown translation is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/translations/999999', array( 'status' => 'rejected' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the status argument is required.
+	 */
+	public function test_patch_item_rejects_missing_status() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+		$translation = $this->make_translation( $set );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * Sad path: `old` marks superseded rows and cannot be requested.
+	 */
+	public function test_patch_item_rejects_status_old() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+		$translation = $this->make_translation( $set );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'old' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the translations argument points at the submit endpoint.
+	 */
+	public function test_patch_item_rejects_the_translations_argument() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+		$translation = $this->make_translation( $set );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'PATCH',
+			'/translations/' . $translation->id,
+			array(
+				'status'       => 'rejected',
+				'translations' => array( 'Neu' ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: approving a translation with blocking errors fails.
+	 */
+	public function test_patch_item_rejects_approving_a_translation_with_errors() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		// Rows created behind the editor's back can carry blocking errors: this one references
+		// %2$s, which the original does not pass to sprintf().
+		$translation = $this->translation_of(
+			$set,
+			$original,
+			array(
+				'status'       => 'waiting',
+				'translation_0' => 'Hallo %1$s und %2$s',
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'current' ) );
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_invalid_translation', $response );
+	}
+
+	/**
+	 * OPTIONS documents the submit and status arguments.
+	 */
+	public function test_write_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/translations' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'POST', $methods );
+
+		foreach ( array( 'original_id', 'translation_set_id', 'translations', 'status' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $methods['POST']['args'] );
+		}
+
+		$data = $this->dispatch( 'OPTIONS', '/translations/1' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'PATCH', $methods );
+		$this->assertArrayHasKey( 'status', $methods['PATCH']['args'] );
+		$this->assertArrayHasKey( 'translations', $methods['PATCH']['args'] );
 	}
 }

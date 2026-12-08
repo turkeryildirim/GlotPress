@@ -42,6 +42,9 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_import_failed` | 422 | Import content could not be parsed |
 | `glotpress_duplicate_glossary` | 409 | A glossary already exists for that set |
 | `glotpress_meta_storage_failed` | 500 | `gp_update_meta()` could not store the meta value |
+| `glotpress_invalid_translation` | 422 | The translation failed GlotPress's blocking checks |
+| `glotpress_duplicate_translation` | 409 | An identical translation already exists, or the content was declined |
+| `glotpress_translation_storage_failed` | 500 | The translation could not be stored |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -74,7 +77,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1005 tests
+vendor/bin/phpunit                       # 1037 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -836,3 +839,93 @@ Test coverage map (`GP_Test_REST_Users_Controller`, me tests; `GP_Test_REST_Sett
 | `test_patch_item_requires_authentication` | S1 |
 | `test_unsupported_method_returns_rest_no_route` | S8, PATCH-only |
 | `test_options_documents_the_schema` | discoverability, update args |
+
+### `POST /translations`, `PATCH /translations/{id}` (TR-03, TR-07)
+
+- **Purpose and consumer:** the translator loop over HTTP — submit a suggestion, then
+  approve, reject or re-flag it — without the editor's HTML routes.
+- **Permission:** submit needs `edit` on the set, which GlotPress grants to every logged-in
+  user (`gp_allow_everyone_to_translate`), and `status=current` additionally needs
+  `approve/set` or `write/project`, matching the plan. PATCH keeps the legacy
+  `set_status` gate: the author of a waiting suggestion may withdraw or re-flag it, judging
+  any translation needs `approve/translation`, which the advanced-permissions chain maps to
+  the validator right for the set. The plan's "edit/set" shorthand was a summary of exactly
+  these rules.
+- **Arguments:** POST takes `original_id`, `translation_set_id`, `translations[]` (strings,
+  one per plural form, empty string for untranslated forms) and `status` (`waiting` default,
+  `current` for approvers). PATCH takes `status` only, from `current`, `waiting`,
+  `rejected`, `fuzzy`, `changesrequested` — not `old`, which only approving sets.
+- **Response fields:** the same row shape as `GET /translations/{id}`; POST answers `201`
+  with `Location`.
+- **Status codes:** `201`; `200`; `400 rest_missing_callback_param`; `400
+  rest_invalid_param`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{set,original,translation}_not_found`; `409 glotpress_duplicate_translation`;
+  `422 glotpress_invalid_translation`; `500 glotpress_translation_storage_failed`.
+- **Design note — new endpoint added:** the agreed 56-endpoint spec had no way to *submit* a
+  translation — TR-03..TR-06 are PATCH/DELETE/batch/discard — so the API could read and judge
+  but never write new text except through a PO import. Agreed with the product owner:
+  `POST /translations` is the single-row submit, and the import endpoints stay bulk-only,
+  mirroring the editor/import-screen split in the UI. The spec is now 57 endpoints.
+- **Design note — submissions never update rows:** the product owner confirmed the legacy
+  data model: a text change is a new row, never an edit of the old one, so the history stays
+  visible — approving supersedes the previous current row as `old`. Consequently PATCH is
+  status-only, and a `translations` argument on PATCH is loudly rejected with a pointer to
+  POST rather than silently ignored.
+- **Design note — faithful to `translations_post()`:** the submit flow runs the same checks
+  in the same order: blocking errors first (`GP::$translation_errors`), then the identical
+  current/waiting/fuzzy refusal, then the declined-content refusal
+  (`GP_Translation_Set::get_blocked_suggestion_reason()`), then the row is created as
+  `waiting` and `set_status()` applies the target — so approving runs
+  `set_as_current()` with its supersede logic and cache cleaning. One deliberate omission:
+  the editor silently approves an identical *waiting* row when its author re-saves it; the
+  API answers `409` instead, because approving is a separate, explicit call.
+- **Design note — the duplicate comparison:** the legacy pads the forms to `nplurals` and
+  compares loosely, so a stored empty string matches a padded null. The endpoint normalizes
+  both sides with `strval()` and compares strictly — same outcome, no loose comparison.
+- **Design note — 409/422:** duplicates and declined content answer `409
+  glotpress_duplicate_translation`, a distinct status from validation failures; a submission
+  that fails the blocking checks answers `422 glotpress_invalid_translation` with the
+  messages in `data.messages`, mirroring `glotpress_import_failed`'s 422 for content the
+  parsers reject.
+- **Design note — PATCH permission callback:** the gate needs the row and the requested
+  status, so it runs as a real `permission_callback` that defers to validation when the
+  status argument is unusable and memoises nothing the callback re-checks cheaply;
+  `can_set_status()` runs again inside the handler so the
+  `gp_pre_can_set_translation_status` filter stays decisive.
+
+Test coverage map (`GP_Test_REST_Translations_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_post_item_submits_a_translation` | happy path, `201`, `Location`, row shape |
+| `test_post_item_stores_the_plural_forms` | happy path, plural forms |
+| `test_post_item_allows_a_validator_to_store_current` | S2, approve path, supersede to `old` |
+| `test_post_item_recalculates_warnings` | warnings stored on the row |
+| `test_post_item_allows_resubmitting_withdrawn_suggestions` | withdrawn-own exception |
+| `test_post_item_requires_authentication` | S1 |
+| `test_post_item_rejects_approving_without_the_right` | S2, `status=current` gate |
+| `test_post_item_unknown_set_returns_not_found` | S7, set |
+| `test_post_item_unknown_original_returns_not_found` | S7, original |
+| `test_post_item_rejects_an_original_of_another_project` | S5, set/original mismatch |
+| `test_post_item_hidden_original_is_not_found_for_strangers` | S13 |
+| `test_post_item_hidden_original_is_submittable_by_writers` | S13 inverse |
+| `test_post_item_rejects_empty_translations` | S5 |
+| `test_post_item_rejects_missing_arguments` | S4 |
+| `test_post_item_rejects_an_unknown_status` | S5, enum |
+| `test_post_item_rejects_blocking_errors` | S9, 422 |
+| `test_post_item_rejects_identical_current_translations` | S10, 409 |
+| `test_post_item_rejects_identical_waiting_translations` | S10, 409 |
+| `test_post_item_rejects_resubmitting_declined_content` | S10, 409 |
+| `test_patch_item_approves_a_translation` | happy path, supersede, `user_last_modified` |
+| `test_patch_item_rejects_a_translation` | happy path, reject |
+| `test_patch_item_allows_the_author_to_withdraw_their_suggestion` | S2, own-waiting exception |
+| `test_patch_item_moves_a_translation_to_fuzzy` | happy path, fuzzy |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_forbids_the_author_from_approving_their_own_suggestion` | S2, approval still gated |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_patch_item_rejects_missing_status` | S4 |
+| `test_patch_item_rejects_status_old` | S5, `old` excluded |
+| `test_patch_item_rejects_the_translations_argument` | S5, pointer to POST |
+| `test_patch_item_rejects_approving_a_translation_with_errors` | S9, 422 on approve |
+| `test_write_options_document_the_arguments` | discoverability, both endpoints' args |
