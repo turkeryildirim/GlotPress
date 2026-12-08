@@ -847,6 +847,87 @@ assert_status 400 "the file endpoint requires an uploaded file"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
+echo "POST/PATCH/DELETE /projects and branch"
+request POST "${BASE}/projects" admin '{"name":"Smoke Project","description":"Created by the smoke tests."}'
+assert_status 201 "an admin creates a project"
+assert_body '.name == "Smoke Project" and .slug == "smoke-project" and .path == "smoke-project" and .active == true' "the slug and path are derived"
+NEW_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/projects" admin '{"name":"Smoke Child","parent_project_id":'"${NEW_PROJECT_ID}"'}'
+assert_status 201 "a sub-project is created"
+assert_body '.path == "smoke-project/smoke-child"' "the sub-project path nests"
+CHILD_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"description":"Renamed by the smoke tests."}'
+assert_status 200 "the description changes"
+assert_body '.name == "Smoke Project" and .description == "Renamed by the smoke tests."' "only the sent key changed"
+
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"slug":"smoke-renamed"}'
+assert_body '.slug == "smoke-renamed" and .path == "smoke-renamed"' "the path follows the slug"
+
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"parent_project_id":'"${NEW_PROJECT_ID}"'}'
+assert_status 400 "a project cannot be moved under itself"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/projects" translator '{"name":"Nope"}'
+assert_status 403 "a validator may not create top-level projects"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/projects" '' '{"name":"Nope"}'
+assert_status 401 "an anonymous create is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/projects" admin '{"name":"Nope","parent_project_id":999999}'
+assert_status 404 "an unknown parent is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request POST "${BASE}/projects/1/branch" admin '{"name":"Integration Branch"}'
+assert_status 201 "an admin branches the seeded project"
+assert_body '.name == "Integration Branch" and .path == "integration-branch" and .description == "Project used by the REST API integration tests."' "the branch inherits the source values"
+BRANCH_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request GET "${BASE}/originals?project_id=${BRANCH_PROJECT_ID}"
+assert_body 'length == 4' "the branch copies the source originals"
+
+request GET "${BASE}/translation-sets?project_id=${BRANCH_PROJECT_ID}"
+assert_body 'length == 1' "the branch copies the source set"
+
+request POST "${BASE}/projects/1/branch" translator '{"name":"Nope"}'
+assert_status 403 "branching needs the write right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+# The write checks earlier in this run added translations to the seeded set, so count what
+# the source has now and expect the branch to have copied exactly that.
+request GET "${BASE}/translations?translation_set_id=1&per_page=100"
+SOURCE_TRANSLATIONS="$(jq 'length' "${BODY_FILE}")"
+
+request DELETE "${BASE}/projects/${BRANCH_PROJECT_ID}" admin
+assert_status 409 "a project with contents needs force"
+assert_error_code 'glotpress_project_has_children' "error code is glotpress_project_has_children"
+assert_body ".data.counts.sub_projects == 1 and .data.counts.originals == 4 and .data.counts.translations == ${SOURCE_TRANSLATIONS}" "the counts name what would be deleted"
+
+request DELETE "${BASE}/projects/${BRANCH_PROJECT_ID}?force=true" admin
+assert_status 204 "force deletes the branch and its contents"
+
+request GET "${BASE}/projects/${BRANCH_PROJECT_ID}"
+assert_status 404 "the branch is gone"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request DELETE "${BASE}/projects/${CHILD_PROJECT_ID}" admin
+assert_status 204 "an empty sub-project deletes without force"
+
+request DELETE "${BASE}/projects/${NEW_PROJECT_ID}" admin
+assert_status 204 "an empty project deletes without force"
+
+request DELETE "${BASE}/projects/999999" admin
+assert_status 404 "an unknown project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request DELETE "${BASE}/projects/1" translator
+assert_status 403 "deleting needs the delete right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
