@@ -928,6 +928,48 @@ assert_status 403 "deleting needs the delete right"
 assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
 
 echo
+echo "POST/PATCH/DELETE /translation-sets"
+request POST "${BASE}/translation-sets" admin '{"project_id":1,"locale":"fr"}'
+assert_status 201 "an admin creates a French set"
+assert_body '.project_id == 1 and .locale == "fr" and .name == "French (France)" and .slug == "default" and .current_count == 0' "the set defaults match the locale"
+NEW_SET_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/translation-sets" admin '{"project_id":1,"locale":"fr"}'
+assert_status 409 "a duplicate set is refused"
+assert_error_code 'glotpress_duplicate_translation_set' "error code is glotpress_duplicate_translation_set"
+
+request POST "${BASE}/translation-sets" admin '{"project_id":1,"locale":"zzz"}'
+assert_status 400 "an unknown locale is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translation-sets" translator '{"project_id":1,"locale":"fr"}'
+assert_status 403 "a validator may not create sets"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/translation-sets" '' '{"project_id":1,"locale":"fr"}'
+assert_status 401 "an anonymous create is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PATCH "${BASE}/translation-sets/${NEW_SET_ID}" admin '{"name":"Französisch"}'
+assert_status 200 "the name changes"
+assert_body '.name == "Französisch" and .slug == "default"' "only the sent key changed"
+
+request DELETE "${BASE}/translation-sets/${NEW_SET_ID}" translator
+assert_status 403 "deleting needs the delete right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/translation-sets/${NEW_SET_ID}" admin
+assert_status 204 "the admin deletes the set"
+
+request GET "${BASE}/translation-sets/${NEW_SET_ID}"
+assert_status 404 "the set is gone"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request DELETE "${BASE}/translation-sets/999999" admin
+assert_status 404 "an unknown set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
