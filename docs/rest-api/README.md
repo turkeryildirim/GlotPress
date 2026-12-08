@@ -1712,3 +1712,140 @@ The response is `204` with no body.
 were form posts on the project/locale/set glossary page. The REST versions keep their rules —
 the duplicate check, the model's term validation, the approve gate on the glossary's own set,
 and the entry never moving between glossaries — while addressing entries by their global ID.
+
+### `POST /glossary-entries/import`, `POST /glossary-entries/import-file`
+
+Imports glossary entries from a CSV file. The import endpoint carries the CSV text in the
+JSON body; the file endpoint takes the CSV as a multipart upload — one or the other, never
+both.
+
+**Permission:** the `approve` right on the glossary's translation set.
+
+**Import arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `glossary_id` | integer | — | **required**. Glossary to import into |
+| `content` | string | — | **required**. The CSV text: a header row, then one entry per row — term, translation, part of speech, comment |
+
+**Import-file arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `glossary_id` | integer | — | **required**. Glossary to import into |
+| `file` | upload | — | **required**. The CSV file, multipart |
+
+The parser is the one the legacy import screen runs, so a CSV file behaves identically
+wherever it enters GlotPress: the header row's second column must name the glossary's
+locale, a value the export prefixed with a tab against formulas is read back without the
+tab, and rows identical in term, translation and part of speech are skipped as existing.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/glossary-entries/import' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"glossary_id":1,"content":"en,de,pos,description\nHaus,house,noun,\n"}'
+```
+
+```json
+{
+  "glossary_id": 1,
+  "imported": 1,
+  "invalid": 0,
+  "existing": 0,
+  "errors": []
+}
+```
+
+The report describes the outcome instead of returning the rows: `imported` counts the
+entries added, `invalid` the rows skipped for failing the model's rules, `existing` the
+rows skipped as duplicates, and `errors` identifies every invalid row by its `term` (null
+when blank) and its `row` number in the file. The legacy screen listed only the first ten
+invalid entries because the message reached the next page through a cookie; the REST report
+lists them all.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; the report is the body, even when every row was skipped |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | The file endpoint was called without an uploaded file |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+| `422` | `glotpress_import_failed` | The file could not be read, or the header row names another locale |
+
+**Differences from the legacy `/api/` surface:** the legacy import was the HTML form on the
+project glossary page, reporting through a cookie message capped at ten invalid entries. The
+REST pair keeps the parser and reports every invalid row. The form's flush option (delete
+all entries before importing) is not part of v1; delete entries with
+`DELETE /glossary-entries/{id}` first.
+
+### `GET /glossary-entries/export`, `GET /glossary-entries/export-file`
+
+`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the CSV
+download route. Exports are public, like the legacy download.
+
+**Export arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `glossary_id` | integer | — | **required**. Glossary to export |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/glossary-entries/export?glossary_id=1'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "glossary_id": 1,
+    "term": "world",
+    "part_of_speech": "noun",
+    "translation": "Welt",
+    "comment": "Integration entry",
+    "date_modified": "2026-12-08 09:20:11"
+  }
+]
+```
+
+The entries are ordered by term and the list is not paginated — an export is a whole
+glossary. The shape is the same as `GET /glossary-entries/{id}`, editor-only fields
+excluded.
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/glossary-entries/export-file?glossary_id=1'
+```
+
+```json
+{
+  "url": "https://example.com/glotpress/projects/integration/de/default/glossary/-export",
+  "format": "csv",
+  "filename": "integration-de-glossary.csv"
+}
+```
+
+The client follows `url` to download the CSV. The download is the **legacy non-REST route**,
+which stays alive for it: a project glossary exports through
+`/projects/{path}/{locale}/{set}/glossary/-export`, a locale glossary through
+`/languages/{locale}/{set}/glossary/-export`. Glossary exports are CSV — that is all
+GlotPress implements. For a locale glossary the filename is `{locale}-glossary.csv`; the
+legacy route itself names its attachment slightly differently, which does not affect the
+download.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy export was the CSV download
+route only. The REST pair adds a JSON rendition (`export`) and keeps the download available
+through `export-file` without duplicating the file-serving code.

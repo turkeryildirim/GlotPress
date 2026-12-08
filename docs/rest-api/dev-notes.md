@@ -80,7 +80,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1090 tests
+vendor/bin/phpunit                       # 1107 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1093,3 +1093,69 @@ Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`, write tests):
 | `test_delete_item_forbids_users_without_the_right` | S2 |
 | `test_delete_item_unknown_id_returns_not_found` | S7 |
 | `test_write_options_document_the_arguments` | discoverability, PATCH without `glossary_id` |
+
+### `POST /glossary-entries/import`, `POST /glossary-entries/import-file`, `GET /glossary-entries/export`, `GET /glossary-entries/export-file` (GLE-06, GLE-06F, GLE-07, GLE-07F)
+
+- **Purpose and consumer:** moving glossaries in and out — seeding terms from a CAT tool,
+  feeding a translation memory, backing a glossary up.
+- **Permission:** import needs the `approve` right on the glossary's set, the legacy import
+  screen's gate. Exports are public, like the legacy CSV download.
+- **Arguments:** the import endpoint takes `glossary_id` + `content` (the CSV text); the
+  file endpoint takes `glossary_id` + a multipart `file`, validated against
+  `WP_REST_Request::get_file_params()` because WordPress does not merge multipart fields
+  into the body parameters. Exports take `glossary_id`.
+- **Response fields:** the import report is `{ glossary_id, imported, invalid, existing,
+  errors[] }`, with every invalid row identified as `{ term, row }` — the legacy capped the
+  list at ten because the message reached the next page through a cookie; a REST body has no
+  such limit. `export` returns the whole glossary, ordered by term, in the item shape.
+  `export-file` returns `{ url, format, filename }` pointing at the legacy download route,
+  never streaming a body.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400 rest_invalid_param`;
+  `401 rest_forbidden`; `403 glotpress_forbidden`; `404 glotpress_glossary_not_found`;
+  `422 glotpress_import_failed`; `500 glotpress_glossary_entry_storage_failed` (temp file
+  could not be written).
+- **Design note — one parser:** the CSV reading moved from the legacy route into
+  `GP_Glossary_Entry::import_entries_from_csv()`, which returns structured results
+  (`added`, `invalid[]`, `existing`); the legacy route formats the same cookie messages
+  from that structure, so the UI is byte-identical while the REST endpoints format the
+  report. The formula-escaping helpers moved to the model with it, and the route delegates.
+  One deliberate change: rows with more than four columns are now reported as invalid with
+  their term, where the legacy mangled them into garbage that failed validation with a
+  mangled identifier — same outcome, honest message.
+- **Design note — direct file operations:** the parser and the temp-file handling use
+  `fopen`/`fputcsv`/`unlink` like the legacy code they replace; `WP_Filesystem` is not
+  loaded for REST requests and credential plumbing for a request-scoped temp file would be
+  disproportionate. Marked with `phpcs:ignore` comments.
+- **Design note — the download URL:** per the plan's export rules, `export-file` returns the
+  legacy route's URL: `/projects/{path}/{locale}/{set}/glossary/-export` for project
+  glossaries (verified live), `/languages/{locale}/{set}/glossary/-export` for locale
+  glossaries (verified live). If those routes are ever removed, `export-file` must switch
+  to streaming.
+- **Design note — no flush:** the legacy import form's flush option (delete everything
+  first) is not in the v1 contract the plan pinned; deleting entries is the
+  `DELETE /glossary-entries/{id}` loop, and a bulk flush can be added later if needed.
+
+Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`, import and export tests):
+
+| Test | Case |
+| --- | --- |
+| `test_import_items_adds_entries` | happy path, report, last editor |
+| `test_import_items_reports_invalid_and_existing_rows` | report vocabulary |
+| `test_import_items_unescapes_formula_values` | CSV escaping round-trip |
+| `test_import_items_skips_blank_lines_and_reports_extra_columns` | blank lines, extra columns |
+| `test_import_items_rejects_a_header_for_another_locale` | S9, 422 |
+| `test_import_items_requires_authentication` | S1 |
+| `test_import_items_forbids_users_without_the_right` | S2 |
+| `test_import_items_unknown_glossary_returns_not_found` | S7 |
+| `test_import_items_rejects_missing_content` | S4 |
+| `test_import_items_from_file_uses_the_same_parser` | happy path, multipart |
+| `test_import_items_from_file_requires_a_file` | S5 |
+| `test_export_items_returns_every_entry` | happy path, ordering, item shape |
+| `test_export_items_unknown_glossary_returns_not_found` | S7 |
+| `test_export_file_item_returns_the_project_download_url` | happy path, project URL |
+| `test_export_file_item_returns_the_locale_download_url` | happy path, languages URL |
+| `test_export_file_item_unknown_glossary_returns_not_found` | S7 |
+| `test_import_export_options_document_the_arguments` | discoverability |
+
+The legacy cookie-message formatting is covered unchanged by
+`GP_Test_Route_Glossary_Entry_Csv`, which asserts the exact strings after the refactor.

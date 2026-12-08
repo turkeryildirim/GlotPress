@@ -85,6 +85,62 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/import',
+			array(
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'import_items' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_import_params(),
+				),
+				'schema' => array( $this, 'get_import_report_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/import-file',
+			array(
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'import_items_from_file' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_import_file_params(),
+				),
+				'schema' => array( $this, 'get_import_report_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/export',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'export_items' ),
+					'permission_callback' => '__return_true',
+					'args'                => $this->get_glossary_id_params(),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/export-file',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'export_file_item' ),
+					'permission_callback' => '__return_true',
+					'args'                => $this->get_glossary_id_params(),
+				),
+				'schema' => array( $this, 'get_export_file_schema' ),
+			)
+		);
 	}
 
 	/**
@@ -425,7 +481,8 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 	public function validate_term( $term ) {
 		$term = (string) $term;
 
-		if ( '' === $term ) {
+		// The model trims the term before validating it, so a blank term is empty there too.
+		if ( '' === trim( $term ) ) {
 			return new WP_Error(
 				'rest_invalid_param',
 				__( 'The term must not be empty.', 'glotpress' ),
@@ -663,6 +720,384 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		return new WP_REST_Response( null, 204 );
+	}
+
+	/**
+	 * Retrieves the arguments of the JSON import endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_import_params() {
+		return array(
+			'glossary_id' => $this->get_glossary_id_param(),
+			'content'     => array(
+				'description'       => __( 'The CSV text: a header row, then one entry per row — term, translation, part of speech, comment.', 'glotpress' ),
+				'type'              => 'string',
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the file import endpoint.
+	 *
+	 * The uploaded file is validated in the callback: WordPress does not merge multipart
+	 * fields into the body parameters, so the `file` argument is checked against
+	 * `get_file_params()` explicitly.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_import_file_params() {
+		return array(
+			'glossary_id' => $this->get_glossary_id_param(),
+		);
+	}
+
+	/**
+	 * Retrieves the shared glossary_id argument of the export endpoints.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The argument.
+	 */
+	public function get_glossary_id_params() {
+		return array(
+			'glossary_id' => $this->get_glossary_id_param(),
+		);
+	}
+
+	/**
+	 * Builds the glossary_id argument definition.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The argument.
+	 */
+	protected function get_glossary_id_param() {
+		return array(
+			'description'       => __( 'Unique identifier for the glossary.', 'glotpress' ),
+			'type'              => 'integer',
+			'minimum'           => 1,
+			'required'          => true,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+	}
+
+	/**
+	 * Imports glossary entries from CSV text in the request body.
+	 *
+	 * The parser is the one the legacy import screen runs, `GP_Glossary_Entry::import_entries_from_csv()`,
+	 * so a CSV file behaves identically wherever it enters GlotPress.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function import_items( $request ) {
+		$glossary = GP::$glossary->get( (int) $request->get_param( 'glossary_id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$set = GP::$translation_set->get( (int) $glossary->translation_set_id );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		// The request's CSV text goes through a temp file, like the legacy import's upload;
+		// WP_Filesystem is not loaded for REST requests.
+		$file = wp_tempnam( 'glossary-import' );
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		if ( ! $file || false === file_put_contents( $file, (string) $request->get_param( 'content' ) ) ) {
+			if ( $file ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+				unlink( $file );
+			}
+
+			return new WP_Error(
+				'glotpress_glossary_entry_storage_failed',
+				__( 'Error in reading glossary entries!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$report = $this->import_from_csv_file( $file, $glossary, $set );
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- wp_delete_file() is an admin-only helper.
+		unlink( $file );
+
+		return $report;
+	}
+
+	/**
+	 * Imports glossary entries from an uploaded CSV file.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function import_items_from_file( $request ) {
+		$glossary = GP::$glossary->get( (int) $request->get_param( 'glossary_id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$set = GP::$translation_set->get( (int) $glossary->translation_set_id );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$file_params = $request->get_file_params();
+		$file        = isset( $file_params['file'] ) && is_array( $file_params['file'] ) ? $file_params['file'] : null;
+
+		if (
+			! isset( $file['tmp_name'] ) ||
+			! is_string( $file['tmp_name'] ) ||
+			'' === $file['tmp_name'] ||
+			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
+			! is_readable( $file['tmp_name'] )
+		) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The file argument is required and must be an uploaded CSV file.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return $this->import_from_csv_file( $file['tmp_name'], $glossary, $set );
+	}
+
+	/**
+	 * Runs the shared CSV importer and builds the import report.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string             $file     The path of the CSV file.
+	 * @param GP_Glossary        $glossary The glossary to import into.
+	 * @param GP_Translation_Set $set The glossary's translation set.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	protected function import_from_csv_file( $file, $glossary, $set ) {
+		$result = GP::$glossary_entry->import_entries_from_csv( $file, (int) $glossary->id, $set->locale, get_current_user_id() );
+
+		if ( null === $result ) {
+			return new WP_Error(
+				'glotpress_import_failed',
+				__( 'The CSV file could not be read.', 'glotpress' ),
+				array( 'status' => 422 )
+			);
+		}
+
+		if ( false === $result ) {
+			return new WP_Error(
+				'glotpress_import_failed',
+				__( 'Unexpected values in the CSV file header row.', 'glotpress' ),
+				array( 'status' => 422 )
+			);
+		}
+
+		$errors = array();
+		foreach ( $result['invalid'] as $invalid_entry ) {
+			$errors[] = array(
+				'term' => '' === $invalid_entry['term'] ? null : (string) $invalid_entry['term'],
+				'row'  => (int) $invalid_entry['row'],
+			);
+		}
+
+		return rest_ensure_response(
+			array(
+				'glossary_id' => (int) $glossary->id,
+				'imported'    => (int) $result['added'],
+				'invalid'     => count( $result['invalid'] ),
+				'existing'    => (int) $result['existing'],
+				'errors'      => $errors,
+			)
+		);
+	}
+
+	/**
+	 * Returns every entry of a glossary, ordered by term.
+	 *
+	 * An export is a whole glossary, so the list is not paginated.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function export_items( $request ) {
+		$glossary = GP::$glossary->get( (int) $request->get_param( 'glossary_id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$data = array();
+
+		foreach ( GP::$glossary_entry->by_glossary_id( $glossary->id ) as $entry ) {
+			$data[] = $this->prepare_response_for_collection(
+				$this->prepare_item_for_response( $entry, $request )
+			);
+		}
+
+		return rest_ensure_response( $data );
+	}
+
+	/**
+	 * Returns the URL of the CSV download route for a glossary.
+	 *
+	 * The download itself is the legacy non-REST route, which stays alive: the REST response
+	 * is JSON, and the client follows the URL to fetch the file.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function export_file_item( $request ) {
+		$glossary = GP::$glossary->get( (int) $request->get_param( 'glossary_id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$set = GP::$translation_set->get( (int) $glossary->translation_set_id );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		if ( (int) $set->project_id > 0 ) {
+			$project = GP::$project->get( (int) $set->project_id );
+
+			if ( ! $project ) {
+				return $this->not_found_error(
+					'project',
+					__( 'Invalid project ID.', 'glotpress' )
+				);
+			}
+
+			$url      = gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), array( 'glossary', '-export' ) );
+			$filename = sprintf( '%s-%s-glossary.csv', str_replace( '/', '-', $project->path ), $set->locale );
+		} else {
+			// A locale glossary exports through the languages route.
+			$url      = gp_url( gp_url_join( 'languages', $set->locale, $set->slug, 'glossary', '-export' ) );
+			$filename = sprintf( '%s-glossary.csv', $set->locale );
+		}
+
+		return rest_ensure_response(
+			array(
+				'url'      => $url,
+				'format'   => 'csv',
+				'filename' => $filename,
+			)
+		);
+	}
+
+	/**
+	 * Retrieves the import report schema.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_import_report_schema() {
+		return $this->add_additional_fields_schema(
+			array(
+				'$schema'    => 'http://json-schema.org/draft-04/schema#',
+				'title'      => 'glotpress_glossary_entry_import_report',
+				'type'       => 'object',
+				'properties' => array(
+					'glossary_id' => array(
+						'description' => __( 'The glossary the entries were imported into.', 'glotpress' ),
+						'type'        => 'integer',
+					),
+					'imported'    => array(
+						'description' => __( 'The number of entries added.', 'glotpress' ),
+						'type'        => 'integer',
+					),
+					'invalid'     => array(
+						'description' => __( 'The number of rows skipped because they are invalid.', 'glotpress' ),
+						'type'        => 'integer',
+					),
+					'existing'    => array(
+						'description' => __( 'The number of rows skipped because identical entries exist.', 'glotpress' ),
+						'type'        => 'integer',
+					),
+					'errors'      => array(
+						'description' => __( 'The invalid rows, as `term` (null when blank) and `row` (the row number in the file).', 'glotpress' ),
+						'type'        => 'array',
+					),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Retrieves the export download schema.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_export_file_schema() {
+		return $this->add_additional_fields_schema(
+			array(
+				'$schema'    => 'http://json-schema.org/draft-04/schema#',
+				'title'      => 'glotpress_glossary_entry_export_file',
+				'type'       => 'object',
+				'properties' => array(
+					'url'      => array(
+						'description' => __( 'The URL of the CSV download route.', 'glotpress' ),
+						'type'        => 'string',
+						'format'      => 'uri',
+					),
+					'format'   => array(
+						'description' => __( 'The file format of the download.', 'glotpress' ),
+						'type'        => 'string',
+					),
+					'filename' => array(
+						'description' => __( 'The file name of the download.', 'glotpress' ),
+						'type'        => 'string',
+					),
+				),
+			)
+		);
 	}
 
 	/**
