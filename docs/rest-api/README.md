@@ -163,3 +163,145 @@ curl https://example.com/wp-json/glotpress/v1/formats
 **Differences from the legacy `/api/` surface:** none — this endpoint is new. The legacy
 surface exposed formats only through the export route's `format` argument.
 
+### `GET /locales`
+
+Lists the locales GlotPress knows about. Locales are a static registry built into GlotPress,
+not rows in the database, so this endpoint needs no project or translation set.
+
+**Permission:** none. The endpoint is public.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `in_use` | boolean | `false` | Only return locales that have at least one translation set |
+
+The collection is sorted by English name, with the slug as a tie breaker.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/locales?per_page=2'
+```
+
+```json
+[
+  {
+    "slug": "aa",
+    "english_name": "Afar",
+    "native_name": "Afaraf",
+    "text_direction": "ltr",
+    "lang_code_iso_639_1": "aa",
+    "lang_code_iso_639_2": "aar",
+    "lang_code_iso_639_3": null,
+    "country_code": null,
+    "wp_locale": null,
+    "nplurals": 2,
+    "plural_expression": "n != 1",
+    "google_code": null,
+    "preferred_sans_serif_font_family": null,
+    "facebook_locale": null,
+    "alphabet": "latin",
+    "word_count_type": "words"
+  },
+  {
+    "slug": "af",
+    "english_name": "Afrikaans",
+    "native_name": "Afrikaans",
+    "text_direction": "ltr",
+    "lang_code_iso_639_1": "af",
+    "lang_code_iso_639_2": "afr",
+    "lang_code_iso_639_3": null,
+    "country_code": "za",
+    "wp_locale": "af",
+    "nplurals": 2,
+    "plural_expression": "n != 1",
+    "google_code": "af",
+    "preferred_sans_serif_font_family": null,
+    "facebook_locale": "af_ZA",
+    "alphabet": "latin",
+    "word_count_type": "words"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `slug` | string | Locale slug, as used in translation set routes |
+| `english_name` | string | English name |
+| `native_name` | string | Name in the locale itself |
+| `text_direction` | string | `ltr` or `rtl` |
+| `lang_code_iso_639_1` | string\|null | ISO 639-1 code |
+| `lang_code_iso_639_2` | string\|null | ISO 639-2 code |
+| `lang_code_iso_639_3` | string\|null | ISO 639-3 code |
+| `country_code` | string\|null | ISO 3166 country code |
+| `wp_locale` | string\|null | WordPress locale code |
+| `nplurals` | integer | Number of plural forms |
+| `plural_expression` | string | Gettext plural expression |
+| `google_code` | string\|null | Google Translate code |
+| `preferred_sans_serif_font_family` | string\|null | Font hint used by the UI |
+| `facebook_locale` | string\|null | Facebook locale code |
+| `alphabet` | string | Alphabet identifier, `latin` by default |
+| `word_count_type` | string | How the locale counts words |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+
+**Differences from the legacy `/api/` surface:** the legacy locale page under
+`/glotpress/locales/` only lists locales that already have a translation set. This endpoint
+lists every known locale by default; pass `in_use=true` for the legacy behaviour.
+
+### `GET /locales/{slug}`
+
+Returns a single locale.
+
+**Permission:** none. The endpoint is public.
+
+**Example**
+
+```bash
+curl https://example.com/wp-json/glotpress/v1/locales/de
+```
+
+```json
+{
+  "slug": "de",
+  "english_name": "German",
+  "native_name": "Deutsch",
+  "text_direction": "ltr",
+  "lang_code_iso_639_1": "de",
+  "lang_code_iso_639_2": "deu",
+  "lang_code_iso_639_3": "deu",
+  "country_code": null,
+  "wp_locale": "de_DE",
+  "nplurals": 2,
+  "plural_expression": "n != 1",
+  "google_code": "de",
+  "preferred_sans_serif_font_family": null,
+  "facebook_locale": "de_DE",
+  "alphabet": "latin",
+  "word_count_type": "words"
+}
+```
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_locale_not_found` | No locale has that slug |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+**Differences from the legacy `/api/` surface:** new. The legacy surface returned locale data
+only embedded in translation set responses.
+

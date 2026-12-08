@@ -38,6 +38,12 @@ class GP_UnitTestCase_REST extends GP_UnitTestCase {
 	public function setUp(): void {
 		parent::setUp();
 
+		// GP_UnitTestCase::clean_up_global_scope() empties the locale registry before every
+		// test. Its shared instance is still set, so GP_Locales::instance() will not rebuild
+		// it. Endpoints that read locales need the full registry, so recreate it.
+		unset( $GLOBALS['gp_locales'] );
+		GP_Locales::instance();
+
 		global $wp_rest_server;
 
 		$this->server    = new WP_REST_Server();
