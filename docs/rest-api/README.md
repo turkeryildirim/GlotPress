@@ -1602,3 +1602,113 @@ The response is `204` with no body. The set's cached counts are refreshed, and t
 
 **Differences from the legacy `/api/` surface:** none — this endpoint is new. Deleting is the
 cleanup the UI never offered; everything else keeps rows and changes statuses.
+
+### `POST /glossary-entries`
+
+Adds an entry to a glossary.
+
+**Permission:** the `approve` right on the glossary's translation set, which validator
+permissions grant.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `glossary_id` | integer | — | **required**. Glossary to add the entry to |
+| `term` | string | — | **required**. The term, printable characters |
+| `translation` | string | `""` | Translation of the term |
+| `part_of_speech` | string | `noun` | One of `noun`, `verb`, `adjective`, `adverb`, `interjection`, `conjunction`, `preposition`, `pronoun`, `expression`, `abbreviation` |
+| `comment` | string | `""` | Comment about the term |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/glossary-entries' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"glossary_id":1,"term":"glossary","translation":"Glossar","part_of_speech":"noun"}'
+```
+
+The response is `201` with a `Location` header pointing at the entry, and the same shape as
+`GET /glossary-entries/{id}`. An entry identical in term, translation and part of speech is
+refused with `409 glotpress_duplicate_glossary_entry`. The creator is recorded as the last
+editor, but the editor-only fields stay excluded from the response.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the entry |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | A term is empty or unprintable, or the part of speech is unknown |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+| `409` | `glotpress_duplicate_glossary_entry` | An identical entry already exists in the glossary |
+
+### `PATCH /glossary-entries/{id}`
+
+Changes a glossary entry. Only the sent keys change; the entry stays in its glossary — a
+`glossary_id` in the request changes nothing, matching the legacy edit flow.
+
+**Permission:** the `approve` right on the entry's glossary's translation set.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `term` | string | — | The term, printable characters |
+| `translation` | string | — | Translation of the term |
+| `part_of_speech` | string | — | One of the parts of speech above |
+| `comment` | string | — | Comment about the term |
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/glossary-entries/1' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"translation":"Verzeichnis"}'
+```
+
+The response is the updated entry. `date_modified` is refreshed and the caller becomes the
+last editor.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_invalid_param` | A term is empty or unprintable, or the part of speech is unknown |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_glossary_entry_not_found` | No entry has that ID |
+
+### `DELETE /glossary-entries/{id}`
+
+Deletes a glossary entry.
+
+**Permission:** the `approve` right on the entry's glossary's translation set.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/glossary-entries/1' \
+  -u application-password
+```
+
+The response is `204` with no body.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_glossary_entry_not_found` | No entry has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy create, edit and delete flows
+were form posts on the project/locale/set glossary page. The REST versions keep their rules —
+the duplicate check, the model's term validation, the approve gate on the glossary's own set,
+and the entry never moving between glossaries — while addressing entries by their global ID.

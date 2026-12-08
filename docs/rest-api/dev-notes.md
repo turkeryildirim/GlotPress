@@ -46,6 +46,8 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_duplicate_translation` | 409 | An identical translation already exists, or the content was declined |
 | `glotpress_translation_storage_failed` | 500 | The translation could not be stored |
 | `glotpress_warning_not_found` | 404 | The translation has no warning with that key |
+| `glotpress_duplicate_glossary_entry` | 409 | An identical glossary entry already exists in the glossary |
+| `glotpress_glossary_entry_storage_failed` | 500 | The glossary entry could not be stored |
 
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
@@ -78,7 +80,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1070 tests
+vendor/bin/phpunit                       # 1090 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1035,3 +1037,59 @@ Test coverage map (`GP_Test_REST_Translations_Controller`, delete tests):
 | `test_delete_item_forbids_the_author_of_a_waiting_suggestion` | S2, withdraw vs delete |
 | `test_delete_item_unknown_id_returns_not_found` | S7 |
 | `test_delete_item_hidden_translation_returns_not_found_for_strangers` | S13 |
+
+### `POST /glossary-entries`, `PATCH /glossary-entries/{id}`, `DELETE /glossary-entries/{id}` (GLE-03, GLE-04, GLE-05)
+
+- **Purpose and consumer:** glossary maintenance without the HTML form — adding terms,
+  fixing translations and removing stale entries.
+- **Permission:** the legacy gate for all three flows: `approve` on the glossary's own
+  translation set (the set the glossary row names, not a parent project's), which validator
+  permissions grant.
+- **Arguments:** create takes `glossary_id`, `term` (required), `translation`, `comment`
+  (default `""`) and `part_of_speech` (default `noun`, enum from
+  `GP_Glossary_Entry->parts_of_speech`). PATCH takes the same four content fields, all
+  optional — only sent keys change — and no `glossary_id`, because the legacy edit flow
+  explicitly keeps an entry in its glossary.
+- **Response fields:** the same entry shape as `GET /glossary-entries/{id}`; create answers
+  `201` with `Location`; delete answers `204`.
+- **Status codes:** `201`; `200`; `204`; `400 rest_missing_callback_param`; `400
+  rest_invalid_param`; `401 rest_forbidden`; `403 glotpress_forbidden`; `404
+  glotpress_{glossary,glossary_entry}_not_found`; `409
+  glotpress_duplicate_glossary_entry`; `500 glotpress_glossary_entry_storage_failed`.
+- **Design note — validation:** the create and update endpoints reuse the model's own rules.
+  `term` is checked in the argument validation with `gp_is_ascii_string()` — the exact
+  function `consisting_only_of_ASCII_characters` registers — so an empty or unprintable term
+  is a `400 rest_invalid_param` rather than a storage failure, and the part of speech enum
+  comes from the model's list.
+- **Design note — duplicates:** like the legacy add flow, an entry with the same term,
+  translation and part of speech in the same glossary is refused with `409
+  glotpress_duplicate_glossary_entry`. The legacy edit flow does not re-check duplicates on
+  update, and neither does PATCH.
+- **Design note — last editor:** the caller becomes `last_edited_by` and `date_modified` is
+  refreshed by the model, but the editor-only fields stay excluded from every response, as on
+  the read endpoints.
+
+Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_post_item_adds_an_entry` | happy path, `201`, `Location`, editor fields absent |
+| `test_post_item_defaults` | defaults: `noun`, empty translation and comment |
+| `test_post_item_rejects_identical_entries` | S10, 409 |
+| `test_post_item_requires_authentication` | S1 |
+| `test_post_item_forbids_users_without_the_right` | S2 |
+| `test_post_item_unknown_glossary_returns_not_found` | S7, glossary |
+| `test_post_item_rejects_missing_arguments` | S4 |
+| `test_post_item_rejects_an_unknown_part_of_speech` | S5 |
+| `test_post_item_rejects_invalid_terms` | S5, empty and unprintable |
+| `test_patch_item_updates_only_the_sent_keys` | happy path, partial update, last editor |
+| `test_patch_item_keeps_the_entry_in_its_glossary` | `glossary_id` is not an argument |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_patch_item_rejects_an_unknown_part_of_speech` | S5 |
+| `test_delete_item_deletes_an_entry` | happy path, `204`, gone |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_forbids_users_without_the_right` | S2 |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_write_options_document_the_arguments` | discoverability, PATCH without `glossary_id` |
