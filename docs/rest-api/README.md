@@ -2121,3 +2121,101 @@ the set pages, which could also move a set between projects. The REST pair keeps
 (write to create and edit, delete to delete) and pins the set to its project and locale, as
 the plan's argument list does. A duplicate slug is answered with `409` instead of surfacing
 the database's unique key as a storage failure.
+
+### `POST /glossaries`
+
+Creates a glossary. There are two ways, and they cannot be combined:
+
+- for a named translation set, with `translation_set_id`;
+- as the **locale glossary** of a locale, with `locale` and `scope=locale` — this resolves
+  or creates the virtual locale set the glossary lives on.
+
+**Permission:** the `approve` right on the set for the first form; for the locale glossary,
+the validator right for the locale, which is what the legacy locale glossary creation
+checks.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `translation_set_id` | integer | — | Set to create the glossary for. Required unless `locale` is used |
+| `locale` | string | — | Locale to create the locale glossary of. Requires `scope=locale` |
+| `scope` | string | — | `locale` — the only scope a creation can name |
+| `description` | string | `""` | Description |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/glossaries' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"translation_set_id":1,"description":"German glossary"}'
+```
+
+The locale glossary's set is created with the slug `default` and the locale's English name,
+like the legacy creation flow.
+
+The response is `201` with a `Location` header pointing at the glossary, and the same shape
+as `GET /glossaries/{id}`.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the glossary |
+| `400` | `rest_invalid_param` | Neither or both of the modes were sent, `scope` came without `locale`, or the `locale` does not exist |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right on the set |
+| `403` | `glotpress_cannot_create_locale_glossary` | Authenticated without the validator right for the locale |
+| `404` | `glotpress_translation_set_not_found` | The set does not exist |
+| `409` | `glotpress_duplicate_glossary` | The set, or the locale, already has a glossary |
+
+### `PATCH /glossaries/{id}`
+
+Changes a glossary's description.
+
+**Permission:** the `approve` right on the glossary's set.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `description` | string | — | Description |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+
+### `DELETE /glossaries/{id}`
+
+Deletes a glossary, with its entries.
+
+**Permission:** the `delete` right on the glossary's set.
+
+**Example**
+
+```bash
+curl -X DELETE 'https://example.com/wp-json/glotpress/v1/glossaries/1' \
+  -u application-password
+```
+
+The response is `204` with no body.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `204` | — | Success |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `delete` right |
+| `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy creation was the form on the
+set page plus the locale glossary button on the languages page, which silently redirected
+when the glossary already existed. The REST pair keeps both flows and their gates and
+answers a duplicate with `409` instead.

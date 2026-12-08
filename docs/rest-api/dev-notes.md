@@ -41,6 +41,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_cannot_create_locale_glossary` | 403 | Locale glossary creation not permitted |
 | `glotpress_import_failed` | 422 | Import content could not be parsed |
 | `glotpress_duplicate_glossary` | 409 | A glossary already exists for that set |
+| `glotpress_glossary_storage_failed` | 500 | The glossary could not be stored or deleted |
 | `glotpress_meta_storage_failed` | 500 | `gp_update_meta()` could not store the meta value |
 | `glotpress_invalid_translation` | 422 | The translation failed GlotPress's blocking checks |
 | `glotpress_duplicate_translation` | 409 | An identical translation already exists, or the content was declined |
@@ -85,7 +86,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1158 tests
+vendor/bin/phpunit                       # 1176 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -1296,3 +1297,56 @@ Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, write tests):
 | `test_delete_item_forbids_users_without_the_right` | S2, write does not include delete |
 | `test_delete_item_unknown_id_returns_not_found` | S7 |
 | `test_write_options_document_the_arguments` | discoverability, PATCH pins project and locale |
+
+### `POST /glossaries`, `PATCH /glossaries/{id}`, `DELETE /glossaries/{id}` (GLS-03, GLS-04, GLS-05)
+
+- **Purpose and consumer:** creating the container the glossary entries live in — per set,
+  or once per locale — and retiring it.
+- **Permission:** create for a set needs `approve` on that set, the legacy add form's gate;
+  the locale glossary needs `gp_can_create_locale_glossary()`'s validator right for the
+  locale, answered as the plan's `403 glotpress_cannot_create_locale_glossary`. Edit needs
+  `approve` on the glossary's set; delete needs `delete` on it — the legacy routes' gates.
+- **Arguments:** `translation_set_id` **or** (`locale` + `scope=locale`), plus
+  `description`. The modes are validated explicitly and cannot be combined, like the
+  glossary entries' scope pair. PATCH takes `description` only; the glossary cannot move
+  between sets.
+- **Response fields:** the item shape of `GET /glossaries/{id}`; create answers `201` with
+  `Location`; delete answers `204`.
+- **Status codes:** `201`; `200`; `204`; `400 rest_invalid_param`; `401 rest_forbidden`;
+  `403 glotpress_forbidden`; `403 glotpress_cannot_create_locale_glossary`; `404
+  glotpress_{translation_set,glossary}_not_found`; `409 glotpress_duplicate_glossary`; `500
+  glotpress_glossary_storage_failed`.
+- **Design note — the locale glossary's set:** the second mode resolves or creates the
+  virtual locale set (`project_id = 0`, slug `default`, name from the locale's English
+  name), exactly as `glossary_create_post()` does, then attaches the glossary to it. The
+  locale is validated against the registry first, so the virtual set is never created for
+  a locale that does not exist.
+- **Design note — duplicates:** both modes answer `409 glotpress_duplicate_glossary` when
+  the target set already has a glossary. The legacy locale flow silently redirected
+  instead; the REST version reports, consistently with the per-set form.
+- **Design note — the delete gate:** the legacy delete route checks the `delete` action on
+  the set, unlike the entries' `approve` — deleting a whole glossary is a management
+  action, and the plan's `delete/set` shorthand is exactly that gate.
+
+Test coverage map (`GP_Test_REST_Glossaries_Controller`, write tests):
+
+| Test | Case |
+| --- | --- |
+| `test_post_item_creates_a_glossary` | happy path, `201`, per set |
+| `test_post_item_creates_a_locale_glossary` | happy path, virtual locale set created |
+| `test_post_item_rejects_a_duplicate_locale_glossary` | S10, 409 |
+| `test_post_item_rejects_both_modes` | S5, mutually exclusive |
+| `test_post_item_rejects_a_scope_without_a_locale` | S5 |
+| `test_post_item_requires_authentication` | S1 |
+| `test_post_item_forbids_users_without_the_right` | S2 |
+| `test_post_item_forbids_project_validators_from_locale_glossaries` | S2, the locale's own validator right |
+| `test_post_item_unknown_set_returns_not_found` | S7 |
+| `test_patch_item_updates_the_description` | happy path, persisted |
+| `test_patch_item_requires_authentication` | S1 |
+| `test_patch_item_forbids_users_without_the_right` | S2 |
+| `test_patch_item_unknown_id_returns_not_found` | S7 |
+| `test_delete_item_deletes_the_glossary_and_its_entries` | happy path, entries cascade |
+| `test_delete_item_requires_authentication` | S1 |
+| `test_delete_item_forbids_users_without_the_right` | S2, approve does not include delete |
+| `test_delete_item_unknown_id_returns_not_found` | S7 |
+| `test_write_options_document_the_arguments` | discoverability |
