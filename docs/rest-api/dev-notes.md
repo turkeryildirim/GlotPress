@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 850 tests
+vendor/bin/phpunit                       # 879 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -355,6 +355,80 @@ Test coverage map (`GP_Test_REST_Originals_Controller`):
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_item_returns_the_original` | happy path, single item |
 | `test_get_item_returns_documented_fields` | happy path, field types, references split |
+| `test_get_item_hidden_returns_not_found_to_anonymous` | S13 |
+| `test_get_item_hidden_is_visible_to_writers` | S13 inverse |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+### `GET /translations`, `GET /translations/{id}` (TR-01, TR-02)
+
+- **Purpose and consumer:** gives a client the editor's row model as JSON — translation plus
+  its original — so external tooling can read translations without scraping HTML or parsing
+  an exported PO file.
+- **Permission:** none, public, plus the hidden-string rule (below).
+- **Arguments:** `translation_set_id` is **required**; an unknown set is `404
+  glotpress_translation_set_not_found`. The rest are filters: `status`, `original_id`,
+  `user_id`, `term` + `term_scope`, `priority[]`, `warnings`, `with_context`, `with_comment`,
+  `with_plural` and `before_date_added`. The set is the only required scope because, without a
+  project/locale/slug path, an unscoped translation query would scan the table.
+- **Response fields:** see the end-user documentation. `translations` is a list sized by the
+  locale's `nplurals`; `row_id` is kept for editor compatibility but `id` is canonical.
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400
+  glotpress_invalid_pagination`; `400 rest_invalid_param`; `404
+  glotpress_translation_set_not_found`; `404 glotpress_translation_not_found`; `404
+  rest_no_route`.
+- **Difference from legacy:** there was no JSON translations collection. The row shape mirrors
+  `GP_Translation::for_translation()`, which is what the editor consumes, so warnings, flags
+  and the user summary already have a familiar meaning.
+- **Design note — one query, not two:** the collection JOINs `gp_originals` so each row carries
+  the source string, priority and status the response needs. Fetching originals one by one
+  would be N+1; `for_translation()` cannot be reused unchanged because it pages the *originals*
+  (INNER JOIN from originals) and drops originals without a translation, while this endpoint
+  lists translations and must report their total.
+- **Design note — obsolete originals:** the collection adds `o.status = '+active'`, matching
+  the editor and the counts, so an obsolete source string does not appear as if it were live.
+- **Design note — term scopes:** `term_scope` accepts the same names as the editor
+  (`any`, `originals`, `translations`, `context`, `references`, `both`), and `term_fields()`
+  maps them to the same columns `for_translation()` searches, so filtering here and filtering
+  in the UI agree.
+- **Design note — hidden strings:** identical to originals. `can_view()` gates the item route
+  and the collection's `WHERE` adds `o.priority > -2` for callers without `write` on the
+  project, so a hidden string's translation is a `404` and never enters `X-WP-Total`.
+- **Design note — set cache:** `prepare_row_for_response()` memoises translation sets in
+  `$set_cache` so a page of rows for one set resolves the locale once instead of once per row.
+- **Design note — user summaries:** only `id`, `user_login`, `display_name` and
+  `user_nicename` are exposed. The editor needs nothing else, and email addresses must not
+  leak through a public endpoint.
+
+Test coverage map (`GP_Test_REST_Translations_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_translations` | happy path, set scoping |
+| `test_get_items_requires_translation_set_id` | S4 |
+| `test_get_items_unknown_set_returns_not_found` | S7, set |
+| `test_get_items_filters_by_status` | `status` filter |
+| `test_get_items_rejects_invalid_status` | S5 |
+| `test_get_items_filters_by_original_id` | `original_id` filter |
+| `test_get_items_filters_by_user_id` | `user_id` filter |
+| `test_get_items_filters_by_term` | `term`, default scope |
+| `test_get_items_term_scope_originals` | `term_scope=originals` |
+| `test_get_items_rejects_invalid_term_scope` | S5 |
+| `test_get_items_term_escapes_wildcards` | S5, LIKE escaping |
+| `test_get_items_filters_by_priority` | `priority[]` filter |
+| `test_get_items_with_context_comment_and_plural` | `with_context`, `with_comment`, `with_plural` |
+| `test_get_items_filters_by_warnings` | `warnings` true and false |
+| `test_get_items_hides_hidden_originals` | S13, anonymous |
+| `test_get_items_shows_hidden_originals_to_writers` | S13 inverse |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total` reflects the filter |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_item_returns_the_translation` | happy path, joined original |
+| `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_summarises_the_author` | user summary, no email |
+| `test_get_item_reports_the_priority_flag` | `flags` |
 | `test_get_item_hidden_returns_not_found_to_anonymous` | S13 |
 | `test_get_item_hidden_is_visible_to_writers` | S13 inverse |
 | `test_get_item_links` | happy path, `_links` |

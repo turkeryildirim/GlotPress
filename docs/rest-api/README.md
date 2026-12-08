@@ -619,3 +619,126 @@ project.
 | `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden |
 
 The response carries `self`, `collection` and `up` links; `up` points at the project.
+
+### `GET /translations`
+
+Lists the translations of a translation set, each joined with its original.
+
+**Permission:** none, but translations of hidden strings are only disclosed to users who can
+write to the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `translation_set_id` | integer | **required** | Translation set to list |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `status` | string | — | `current`, `waiting`, `rejected`, `fuzzy`, `old` or `changesrequested` |
+| `original_id` | integer | — | Only the translations of this original |
+| `user_id` | integer | — | Only translations last modified by this user |
+| `term` | string | — | Substring to search for, scoped by `term_scope` |
+| `term_scope` | string | `any` | `any`, `originals`, `translations`, `context`, `references` or `both` |
+| `priority` | integer[] | — | Any of `-2` hidden, `-1` low, `0` normal, `1` high (of the original) |
+| `warnings` | boolean | — | `true` for translations with warnings, `false` for ones without |
+| `with_context` | boolean | — | Only translations whose original has a context |
+| `with_comment` | boolean | — | Only translations whose original has an extracted comment |
+| `with_plural` | boolean | — | Only translations whose original has a plural form |
+| `before_date_added` | string | — | Only translations added after this MySQL datetime |
+
+The collection is ordered by translation ID. Obsolete originals are not listed.
+
+> **Hidden strings.** Translations whose original has priority `-2` are withheld from callers
+> who cannot write to the project, and are excluded from `X-WP-Total`.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/translations?translation_set_id=1&status=current'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "original_id": 1,
+    "translation_set_id": 1,
+    "user_id": null,
+    "status": "current",
+    "translations": ["Hallo Welt", null],
+    "singular": "Hello world",
+    "plural": null,
+    "context": null,
+    "references": ["src/greeting.php:12"],
+    "extracted_comments": null,
+    "priority": 1,
+    "original_status": "active",
+    "date_added": "2026-12-08 09:12:44",
+    "date_modified": null,
+    "warnings": null,
+    "row_id": "1-1",
+    "user": null,
+    "user_last_modified": null,
+    "flags": ["gp-priority: high"]
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Translation ID |
+| `original_id` | integer | ID of the original |
+| `translation_set_id` | integer | ID of the translation set |
+| `user_id` | integer\|null | User who created the translation |
+| `status` | string | Translation status |
+| `translations` | (string\|null)[] | Translation forms, one per plural form of the locale |
+| `singular` | string | Singular source string |
+| `plural` | string\|null | Plural source string |
+| `context` | string\|null | Gettext context |
+| `references` | string[] | Files and line numbers of the original |
+| `extracted_comments` | string\|null | Extracted comment of the original |
+| `priority` | integer | Priority of the original |
+| `original_status` | string | `active` or `obsolete` |
+| `date_added` | string | Date the translation was added |
+| `date_modified` | string\|null | Date the translation was last modified |
+| `warnings` | array\|object\|null | Warnings of the translation |
+| `row_id` | string | Legacy editor identifier, `original_id`-`id`. `id` is the canonical identifier |
+| `user` | object\|null | `{ id, user_login, display_name, user_nicename }` of the creator |
+| `user_last_modified` | object\|null | Same shape, for the last modifier |
+| `flags` | string[] | Translate flags, such as `gp-priority: high` |
+
+`user` objects never include the email address or roles.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_missing_callback_param` | `translation_set_id` was not sent |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy API exposed translations only
+through the editor's HTML pages and the export routes; there was no JSON collection. The
+row shape follows the editor payload so existing tooling recognises the fields.
+
+### `GET /translations/{id}`
+
+Returns a single translation with its original's data. Translations of hidden originals are a
+`404` for callers who cannot write to the project.
+
+**Permission:** none, subject to the hidden-string rule above.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden |
+| `404` | `rest_no_route` | The path does not match the route pattern |
+
+The response carries `self`, `collection`, `up` (the translation set) and `original` links.
