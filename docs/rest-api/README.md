@@ -2521,3 +2521,192 @@ permissions page — a project writer appointing and removing validators for one
 The REST group keeps that gate and generalizes it: any permission row is addressable, the
 project's other rows are visible through the `project_id` filter, and the global rights
 that only lived in the database or the CLI are manageable with the `admin` right.
+
+### `POST /translation-sets/{id}/import`, `POST /translation-sets/{id}/import-file`
+
+Imports translations into a set. The import endpoint carries the file text in the JSON
+body; the file endpoint takes the file as a multipart upload — one or the other, never
+both.
+
+**Permission:** importing as `current` needs the `approve` right on the set; importing as
+`waiting` needs the `import-waiting` right (or `approve`).
+
+**Import arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | — | **required**. One of the import formats: `po`, `mo`, `android`, `strings`, `properties`, `json`, `jed1x`, `ngx`, `resx` |
+| `content` | string | — | **required**. The translations file as text |
+| `status` | string | `waiting` | `waiting`, or `current` when the caller may approve |
+
+**Import-file arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | the file's extension | One of the import formats |
+| `status` | string | `waiting` | `waiting`, or `current` when the caller may approve |
+| `file` | upload | — | **required**. The translations file, multipart |
+
+The PHP format is export-only. The parsers are the format classes' own readers — the same
+code the legacy import form runs — and the import is `GP_Translation_Set::import()`.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/translation-sets/1/import' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"format":"po","content":"msgid \"Hello world\"\nmsgstr \"Hallo Welt\"\n"}'
+```
+
+```json
+{
+  "translation_set_id": 1,
+  "format": "po",
+  "status": "waiting",
+  "imported": 1
+}
+```
+
+The report counts the translations added. Strings without a matching original are not
+counted and not imported, exactly as in the legacy flow.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; the report is the body, even when nothing matched |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | The format or status is not one of the choices, or the file endpoint was called without an upload |
+| `400` | `glotpress_invalid_format` | The file endpoint could not resolve the uploaded file's format |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without an import right, or `status=current` without the approve right |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+| `422` | `glotpress_import_failed` | The file could not be parsed |
+
+### `GET /translation-sets/{id}/export`, `GET /translation-sets/{id}/export-file`
+
+`export` returns the set's entries as JSON; `export-file` returns the URL of the file
+download route. Exports are public, like the legacy download.
+
+**Export arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `status` | string | `current_or_untranslated` | `current_or_untranslated`, or a status like `current`, `waiting`, `fuzzy` |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/translation-sets/1/export'
+```
+
+```json
+[
+  {
+    "context": null,
+    "singular": "Hello world",
+    "plural": null,
+    "translations": [ "Hallo Welt", null ]
+  }
+]
+```
+
+The entries are the export route's own selection — `GP_Translation::for_export()` — so
+the JSON rendition and the file download always agree on what a set contains. The default
+follows the export route: current strings and untranslated originals. Each entry carries
+one translation form per plural form of the locale; untranslated forms are null.
+
+**Export-file arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | — | **required**. One of `po`, `mo`, `android`, `strings`, `properties`, `json`, `jed1x`, `ngx`, `php`, `resx` |
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/translation-sets/1/export-file?format=mo'
+```
+
+```json
+{
+  "url": "https://example.com/glotpress/projects/integration/de/default/-export?format=mo",
+  "format": "mo",
+  "filename": "integration-de.mo"
+}
+```
+
+The client follows `url` to download the file. The download is the **legacy non-REST export
+route**, which stays alive for it.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_invalid_param` | The format or status is not one of the choices |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+
+### `POST /projects/{id}/import-originals`, `POST /projects/{id}/import-originals-file`
+
+Imports a project's source strings. The import endpoint carries the file text in the JSON
+body; the file endpoint takes the file as a multipart upload.
+
+**Permission:** the `write` right on the project.
+
+**Import arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | — | **required**. One of the import formats: `po`, `mo`, `android`, `strings`, `properties`, `json`, `jed1x`, `ngx`, `resx` |
+| `content` | string | — | **required**. The originals file as text |
+
+**Import-file arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `format` | string | the file's extension | One of the import formats |
+| `file` | upload | — | **required**. The originals file, multipart |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/projects/1/import-originals' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"format":"po","content":"msgid \"Hello world\"\nmsgstr \"\"\n"}'
+```
+
+```json
+{
+  "project_id": 1,
+  "format": "po",
+  "added": 1,
+  "updated": 0,
+  "fuzzied": 0,
+  "obsoleted": 0,
+  "errors": 0
+}
+```
+
+The import is `GP_Original::import_for_project()`, the exact code path the legacy import
+form runs: new strings are added, changed strings updated, strings missing from the file
+obsoleted, and strings that fail validation counted as `errors` without stopping the rest.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; the report is the body |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | The format is not one of the choices, or the file endpoint was called without an upload |
+| `400` | `glotpress_invalid_format` | The file endpoint could not resolve the uploaded file's format |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+| `422` | `glotpress_import_failed` | The file could not be parsed |
+
+**Differences from the legacy `/api/` surface:** the legacy imports were the upload forms
+on the project and set pages, reporting through a cookie message. The REST pair keeps the
+parsers, the importers and the rights unchanged, answers in JSON, and adds the JSON export
+rendition. The `status=current` import keeps the legacy rule that only approvers may import
+straight to current.
