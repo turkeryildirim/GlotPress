@@ -38,6 +38,12 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 					'permission_callback' => '__return_true',
 					'args'                => $this->get_collection_params(),
 				),
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'create_item' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_create_params(),
+				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
@@ -50,6 +56,24 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
 					'permission_callback' => '__return_true',
+					'args'                => array(
+						'id' => array(
+							'description' => __( 'Unique identifier for the glossary entry.', 'glotpress' ),
+							'type'        => 'integer',
+							'required'    => true,
+						),
+					),
+				),
+				array(
+					'methods'             => 'PATCH',
+					'callback'            => array( $this, 'update_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
+					'args'                => $this->get_update_params(),
+				),
+				array(
+					'methods'             => 'DELETE',
+					'callback'            => array( $this, 'delete_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the glossary entry.', 'glotpress' ),
@@ -314,6 +338,331 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $entry, $request ) );
+	}
+
+	/**
+	 * Retrieves the arguments of the create endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_create_params() {
+		return array(
+			'glossary_id'    => array(
+				'description'       => __( 'Glossary to add the entry to.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'term'           => array(
+				'description'       => __( 'The glossary term, in ASCII characters.', 'glotpress' ),
+				'type'              => 'string',
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => array( $this, 'validate_term' ),
+			),
+			'translation'    => array(
+				'description'       => __( 'Translation of the term.', 'glotpress' ),
+				'type'              => 'string',
+				'default'           => '',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'part_of_speech' => array(
+				'description'       => __( 'Part of speech of the term.', 'glotpress' ),
+				'type'              => 'string',
+				'enum'              => array_keys( GP::$glossary_entry->parts_of_speech ),
+				'default'           => 'noun',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'comment'        => array(
+				'description'       => __( 'Comment about the term.', 'glotpress' ),
+				'type'              => 'string',
+				'default'           => '',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the update endpoint.
+	 *
+	 * Everything except the ID is optional: a PATCH changes only the sent keys.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_update_params() {
+		$params = array(
+			'id' => array(
+				'description' => __( 'Unique identifier for the glossary entry.', 'glotpress' ),
+				'type'        => 'integer',
+				'required'    => true,
+			),
+		);
+
+		$update = array_diff_key( $this->get_create_params(), array( 'glossary_id' => '' ) );
+		unset( $update['term']['required'] );
+
+		return $params + $update;
+	}
+
+	/**
+	 * Validates the term argument against the model's own rule: a term must not be empty and
+	 * must consist of printable characters.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $term The term.
+	 * @return true|WP_Error True when valid, an error otherwise.
+	 */
+	public function validate_term( $term ) {
+		$term = (string) $term;
+
+		if ( '' === $term ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The term must not be empty.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		if ( ! gp_is_ascii_string( $term ) ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The term must consist of printable characters.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * Checks whether the current user may add an entry to a glossary.
+	 *
+	 * The gate is the legacy one: the approve right on the glossary's translation set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_create_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$glossary_id = $request->get_param( 'glossary_id' );
+
+		if ( null === $glossary_id || ! is_numeric( $glossary_id ) ) {
+			return true;
+		}
+
+		$glossary = GP::$glossary->get( (int) $glossary_id );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'approve', 'translation-set', (int) $glossary->translation_set_id );
+	}
+
+	/**
+	 * Checks whether the current user may edit or delete one glossary entry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_update_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$id = $request->get_param( 'id' );
+
+		if ( null === $id || ! is_numeric( $id ) ) {
+			return true;
+		}
+
+		$entry = GP::$glossary_entry->get( (int) $id );
+
+		if ( ! $entry ) {
+			return $this->not_found_error(
+				'glossary_entry',
+				__( 'Invalid glossary entry ID.', 'glotpress' )
+			);
+		}
+
+		$glossary = GP::$glossary->get( (int) $entry->glossary_id );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary_entry',
+				__( 'Invalid glossary entry ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'approve', 'translation-set', (int) $glossary->translation_set_id );
+	}
+
+	/**
+	 * Adds an entry to a glossary.
+	 *
+	 * Reproduces the legacy add flow: the entry is validated against the model's rules, an
+	 * entry identical in term, translation and part of speech is refused, and the creator is
+	 * recorded as the last editor.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function create_item( $request ) {
+		$glossary = GP::$glossary->get( (int) $request->get_param( 'glossary_id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		$duplicate = GP::$glossary_entry->find_one(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => (string) $request->get_param( 'term' ),
+				'translation'    => (string) $request->get_param( 'translation' ),
+				'part_of_speech' => (string) $request->get_param( 'part_of_speech' ),
+			)
+		);
+
+		if ( $duplicate ) {
+			return new WP_Error(
+				'glotpress_duplicate_glossary_entry',
+				__( 'Identical glossary entry already exists.', 'glotpress' ),
+				array( 'status' => 409 )
+			);
+		}
+
+		$entry = GP::$glossary_entry->create_and_select(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => (string) $request->get_param( 'term' ),
+				'translation'    => (string) $request->get_param( 'translation' ),
+				'part_of_speech' => (string) $request->get_param( 'part_of_speech' ),
+				'comment'        => (string) $request->get_param( 'comment' ),
+				'last_edited_by' => get_current_user_id(),
+			)
+		);
+
+		if ( ! $entry || ! $entry->validate() ) {
+			if ( $entry ) {
+				$entry->delete();
+			}
+
+			return new WP_Error(
+				'glotpress_glossary_entry_storage_failed',
+				__( 'Error in creating glossary entry!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$response = rest_ensure_response( $this->prepare_item_for_response( $entry, $request ) );
+		$response->set_status( 201 );
+		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $entry->id ) );
+
+		return $response;
+	}
+
+	/**
+	 * Updates a glossary entry.
+	 *
+	 * Only the sent keys change; the entry stays in its glossary, like the legacy edit flow,
+	 * where a client-supplied glossary_id must not move it elsewhere.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function update_item( $request ) {
+		$entry = GP::$glossary_entry->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $entry ) {
+			return $this->not_found_error(
+				'glossary_entry',
+				__( 'Invalid glossary entry ID.', 'glotpress' )
+			);
+		}
+
+		foreach ( array( 'term', 'translation', 'part_of_speech', 'comment' ) as $field ) {
+			if ( null !== $request->get_param( $field ) ) {
+				$entry->$field = (string) $request->get_param( $field );
+			}
+		}
+
+		$entry->last_edited_by = get_current_user_id();
+
+		$saved = $entry->validate() ? $entry->save() : false;
+
+		if ( null === $saved || false === $saved ) {
+			return new WP_Error(
+				'glotpress_glossary_entry_storage_failed',
+				__( 'Error in saving glossary entry!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return rest_ensure_response( $this->prepare_item_for_response( $entry, $request ) );
+	}
+
+	/**
+	 * Deletes a glossary entry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function delete_item( $request ) {
+		$entry = GP::$glossary_entry->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $entry ) {
+			return $this->not_found_error(
+				'glossary_entry',
+				__( 'Invalid glossary entry ID.', 'glotpress' )
+			);
+		}
+
+		if ( ! $entry->delete() ) {
+			return new WP_Error(
+				'glotpress_glossary_entry_storage_failed',
+				__( 'Error in deleting glossary entry!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return new WP_REST_Response( null, 204 );
 	}
 
 	/**

@@ -422,7 +422,7 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 	 * Sad path: an unsupported method is a route error.
 	 */
 	public function test_unsupported_method_returns_rest_no_route() {
-		$response = $this->dispatch( 'POST', '/glossary-entries' );
+		$response = $this->dispatch( 'PUT', '/glossary-entries' );
 
 		$this->assertStatus( 404, $response );
 		$this->assertErrorCode( 'rest_no_route', $response );
@@ -440,5 +440,448 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'part_of_speech', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'glossary_id', $data['endpoints'][0]['args'] );
 		$this->assertArrayHasKey( 'extended', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Creates a validator for a set and makes them the current one.
+	 *
+	 * @param GP_Translation_Set $set The translation set.
+	 * @return int The user ID.
+	 */
+	private function act_as_validator( $set ) {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => $set->project_id,
+				'locale_slug' => $set->locale,
+				'set_slug'    => $set->slug,
+			)
+		);
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A validator adds an entry to a glossary.
+	 */
+	public function test_post_item_adds_an_entry() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'glossary',
+				'translation'    => 'Glossar',
+				'part_of_speech' => 'noun',
+				'comment'        => 'A note',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/glossary-entries/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $glossary->id, $data['glossary_id'] );
+		$this->assertSame( 'glossary', $data['term'] );
+		$this->assertSame( 'Glossar', $data['translation'] );
+		$this->assertSame( 'noun', $data['part_of_speech'] );
+		$this->assertSame( 'A note', $data['comment'] );
+
+		$stored = GP::$glossary_entry->get( $data['id'] );
+
+		$this->assertSame( get_current_user_id(), (int) $stored->last_edited_by );
+		$this->assertArrayNotHasKey( 'last_edited_by', $data );
+	}
+
+	/**
+	 * term and part_of_speech have defaults: translation and comment default to empty
+	 * strings, part_of_speech to noun.
+	 */
+	public function test_post_item_defaults() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'term',
+			)
+		)->get_data();
+
+		$this->assertSame( 'noun', $data['part_of_speech'] );
+		$this->assertSame( '', $data['translation'] );
+		$this->assertSame( '', $data['comment'] );
+	}
+
+	/**
+	 * Sad path: an identical entry in the same glossary is refused.
+	 */
+	public function test_post_item_rejects_identical_entries() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		GP::$glossary_entry->create(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'world',
+				'translation'    => 'Welt',
+				'part_of_speech' => 'noun',
+				'comment'        => '',
+				'last_edited_by' => 1,
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'world',
+				'translation'    => 'Welt',
+				'part_of_speech' => 'noun',
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_glossary_entry', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not add entries.
+	 */
+	public function test_post_item_requires_authentication() {
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => 1,
+				'term'        => 'term',
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: approving needs the approve right on the glossary's set.
+	 */
+	public function test_post_item_forbids_users_without_the_right() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'term',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_post_item_unknown_glossary_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => 999999,
+				'term'        => 'term',
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the required arguments must be sent.
+	 */
+	public function test_post_item_rejects_missing_arguments() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'POST', '/glossary-entries', array( 'term' => 'term' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * Sad path: an unknown part of speech is rejected.
+	 */
+	public function test_post_item_rejects_an_unknown_part_of_speech() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'term',
+				'part_of_speech' => 'banana',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: an empty or unprintable term is rejected.
+	 */
+	public function test_post_item_rejects_invalid_terms() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => '',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => "broken\x01term",
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * A PATCH changes only the sent keys.
+	 */
+	public function test_patch_item_updates_only_the_sent_keys() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry(
+			$glossary,
+			array(
+				'term'        => 'world',
+				'translation' => 'Welt',
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'PATCH',
+			'/glossary-entries/' . $entry->id,
+			array( 'translation' => 'Erde' )
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'world', $data['term'] );
+		$this->assertSame( 'Erde', $data['translation'] );
+
+		$stored = GP::$glossary_entry->get( $entry->id );
+
+		$this->assertSame( get_current_user_id(), (int) $stored->last_edited_by );
+	}
+
+	/**
+	 * The entry cannot be moved to another glossary.
+	 */
+	public function test_patch_item_keeps_the_entry_in_its_glossary() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		list( , , $other_glossary ) = $this->project_glossary( 'fr' );
+
+		$entry = $this->make_entry( $glossary );
+
+		$this->act_as_validator( $set );
+
+		// glossary_id is not even a PATCH argument; sending it changes nothing.
+		$data = $this->dispatch(
+			'PATCH',
+			'/glossary-entries/' . $entry->id,
+			array( 'glossary_id' => $other_glossary->id )
+		)->get_data();
+
+		$this->assertSame( $glossary->id, $data['glossary_id'] );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not edit.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/1', array( 'term' => 'x' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: editing needs the approve right on the entry's glossary's set.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry( $glossary );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/' . $entry->id, array( 'term' => 'x' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown entry is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/999999', array( 'term' => 'x' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown part of speech is rejected on update too.
+	 */
+	public function test_patch_item_rejects_an_unknown_part_of_speech() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry( $glossary );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'PATCH',
+			'/glossary-entries/' . $entry->id,
+			array( 'part_of_speech' => 'banana' )
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * A validator deletes an entry.
+	 */
+	public function test_delete_item_deletes_an_entry() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry( $glossary );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/glossary-entries/' . $entry->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$glossary_entry->get( $entry->id ) );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$response = $this->dispatch( 'DELETE', '/glossary-entries/1' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: deleting needs the approve right on the entry's glossary's set.
+	 */
+	public function test_delete_item_forbids_users_without_the_right() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$entry = $this->make_entry( $glossary );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'DELETE', '/glossary-entries/' . $entry->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown entry is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'DELETE', '/glossary-entries/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the write arguments.
+	 */
+	public function test_write_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/glossary-entries' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'POST', $methods );
+
+		foreach ( array( 'glossary_id', 'term', 'translation', 'part_of_speech', 'comment' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $methods['POST']['args'] );
+		}
+
+		$data = $this->dispatch( 'OPTIONS', '/glossary-entries/1' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'PATCH', $methods );
+		$this->assertArrayHasKey( 'term', $methods['PATCH']['args'] );
+		$this->assertArrayNotHasKey( 'glossary_id', $methods['PATCH']['args'] );
 	}
 }
