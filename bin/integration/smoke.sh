@@ -735,6 +735,57 @@ assert_status 401 "an anonymous discard is rejected"
 assert_error_code 'rest_forbidden' "error code is rest_forbidden"
 
 echo
+echo "POST/PATCH/DELETE /glossary-entries"
+request POST "${BASE}/glossary-entries" translator '{"glossary_id":1,"term":"planet","translation":"Planet","part_of_speech":"noun","comment":"A note"}'
+assert_status 201 "a validator adds an entry"
+assert_body '.term == "planet" and .translation == "Planet" and .part_of_speech == "noun" and .comment == "A note" and .glossary_id == 1' "the entry is stored"
+assert_body '(has("last_edited_by") or has("user_login") or has("user_display_name")) | not' "editor-only fields are not exposed"
+NEW_ENTRY_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/glossary-entries" translator '{"glossary_id":1,"term":"planet","translation":"Planet","part_of_speech":"noun"}'
+assert_status 409 "an identical entry is refused"
+assert_error_code 'glotpress_duplicate_glossary_entry' "error code is glotpress_duplicate_glossary_entry"
+
+request POST "${BASE}/glossary-entries" translator '{"glossary_id":1,"term":"planet","part_of_speech":"banana"}'
+assert_status 400 "an unknown part of speech is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/glossary-entries" translator '{"glossary_id":1,"term":"broken\u0001term"}'
+assert_status 400 "an unprintable term is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/glossary-entries" stranger '{"glossary_id":1,"term":"x","translation":"y"}'
+assert_status 403 "adding needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/glossary-entries" '' '{"glossary_id":1,"term":"x"}'
+assert_status 401 "an anonymous add is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PATCH "${BASE}/glossary-entries/${NEW_ENTRY_ID}" translator '{"translation":"Planet Erde"}'
+assert_status 200 "a validator changes the translation"
+assert_body '.term == "planet" and .translation == "Planet Erde"' "only the sent key changed"
+
+request PATCH "${BASE}/glossary-entries/1" stranger '{"term":"x"}'
+assert_status 403 "editing needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request PATCH "${BASE}/glossary-entries/999999" translator '{"term":"x"}'
+assert_status 404 "an unknown entry is a 404"
+assert_error_code 'glotpress_glossary_entry_not_found' "error code is glotpress_glossary_entry_not_found"
+
+request DELETE "${BASE}/glossary-entries/${NEW_ENTRY_ID}" translator
+assert_status 204 "a validator deletes an entry"
+
+request DELETE "${BASE}/glossary-entries/${NEW_ENTRY_ID}" translator
+assert_status 404 "the deleted entry is gone"
+assert_error_code 'glotpress_glossary_entry_not_found' "error code is glotpress_glossary_entry_not_found"
+
+request DELETE "${BASE}/glossary-entries/1" stranger
+assert_status 403 "deleting needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
