@@ -73,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 828 tests
+vendor/bin/phpunit                       # 850 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -307,3 +307,58 @@ The smoke suite caught a real bug in the integration fixtures: `bin/integration/
 created originals with `status => 'active'`, but GlotPress stores the sign in the status
 (`+active`, `-obsolete`). Every count query filters on `+active`, so the seeded project looked
 empty. The seed now uses `+active`; the counts endpoint is what surfaced it.
+
+### `GET /originals`, `GET /originals/{id}` (ORG-01, ORG-02)
+
+- **Purpose and consumer:** lets a client read the source strings of a project without the
+  translation rows, for tooling such as consistency checks or glossary scaffolding.
+- **Permission:** none, public, with a visibility rule for hidden strings (below).
+- **Arguments:** `project_id` is **required** and validated as a project; an unknown project is
+  a `404 glotpress_project_not_found` rather than an empty collection, because the argument is
+  the scope of the query and a typo should be visible. `status`, `priority[]` and `term` are
+  optional filters.
+- **Response fields:** `id`, `project_id`, `priority` (int), `context`, `plural`, `comment`
+  (string or null), `singular`, `date_added`, `status`, `references` (string[]).
+- **Status codes:** `200`; `400 rest_missing_callback_param`; `400
+  glotpress_invalid_pagination`; `400 rest_invalid_param`; `404 glotpress_project_not_found`;
+  `404 glotpress_original_not_found`; `404 rest_no_route`.
+- **Design note — status sign:** the database stores `+active`/`-obsolete`. A `+` in a query
+  string decodes to a space, so the API accepts and returns the sign-free `active`/`obsolete`
+  and translates at the boundary (`status_to_stored()`/`status_from_stored()`).
+- **Design note — hidden strings:** `priority = -2` means "hidden from translation".
+  `can_view()` and the collection's `WHERE` both gate on
+  `GP_Permission::current_user_can( 'write', 'project', project_id )`. A hidden original is
+  reported as a `404`, not a `403`, so an unauthorised caller cannot enumerate hidden IDs, and
+  the filtered total is what `X-WP-Total` reports.
+- **Design note — references:** stored as a whitespace separated string; the same split the
+  translation layer applies (`preg_split( '/\s+/', … )`) turns it into an array.
+- **Design note — term:** `term` is escaped with `$wpdb->esc_like()` and matched against
+  `singular`, `plural` and `context`, mirroring what the editor's search covers. It is not
+  matched against translations, which would leak other locales' strings.
+
+Test coverage map (`GP_Test_REST_Originals_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_originals` | happy path, project scoping |
+| `test_get_items_requires_project_id` | S4 |
+| `test_get_items_unknown_project_returns_not_found` | S7, project |
+| `test_get_items_filters_by_status` | `status` filter, both values |
+| `test_get_items_filters_by_priority` | `priority[]` filter |
+| `test_get_items_filters_by_term` | `term` across singular, plural, context |
+| `test_get_items_term_escapes_wildcards` | S5, LIKE escaping |
+| `test_get_items_hides_hidden_originals` | S2/S13, anonymous |
+| `test_get_items_shows_hidden_originals_to_writers` | S2 inverse, writer |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total` reflects the filter |
+| `test_get_items_rejects_invalid_status` | S5 |
+| `test_get_items_rejects_invalid_priority` | S5 |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_item_returns_the_original` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types, references split |
+| `test_get_item_hidden_returns_not_found_to_anonymous` | S13 |
+| `test_get_item_hidden_is_visible_to_writers` | S13 inverse |
+| `test_get_item_links` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |

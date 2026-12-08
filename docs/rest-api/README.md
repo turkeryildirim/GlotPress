@@ -525,3 +525,97 @@ The response also carries `self`, `collection` and `up` links; `up` points at th
 
 **Differences from the legacy `/api/` surface:** new — the legacy surface returned sets only
 nested inside a project response.
+
+### `GET /originals`
+
+Lists the source strings of a project.
+
+**Permission:** none, but hidden strings are only disclosed to users who can write to the
+project (see below).
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project_id` | integer | **required** | Project to list |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+| `status` | string | — | `active` or `obsolete` |
+| `priority` | integer[] | — | Any of `-2` hidden, `-1` low, `0` normal, `1` high |
+| `term` | string | — | Substring of the singular, plural or context |
+
+The collection is ordered by ID.
+
+> **Hidden strings.** Originals with priority `-2` are withheld from callers who cannot write
+> to the project. They are omitted from the collection — and from `X-WP-Total` — and
+> `GET /originals/{id}` answers `404` for them, so their existence is not disclosed.
+
+> **Difference from the legacy `/api/` surface:** the legacy API had no originals route.
+> Statuses are `active`/`obsolete` here; the database stores them as `+active`/`-obsolete`,
+> but a `+` in a query string would decode to a space, so the sign is not part of the
+> contract.
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/originals?project_id=1&per_page=2'
+```
+
+```json
+[
+  {
+    "id": 1,
+    "project_id": 1,
+    "context": null,
+    "singular": "Hello world",
+    "plural": null,
+    "references": ["src/greeting.php:12"],
+    "comment": null,
+    "status": "active",
+    "priority": 1,
+    "date_added": "2026-12-08 09:12:44"
+  }
+]
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | integer | Original ID |
+| `project_id` | integer | Project the original belongs to |
+| `context` | string\|null | Gettext context |
+| `singular` | string | Singular source string |
+| `plural` | string\|null | Plural source string |
+| `references` | string[] | Files and line numbers, split on whitespace |
+| `comment` | string\|null | Extracted comment |
+| `status` | string | `active` or `obsolete` |
+| `priority` | integer | `-2` hidden, `-1` low, `0` normal, `1` high |
+| `date_added` | string | Date the original was added |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_missing_callback_param` | `project_id` was not sent |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+
+### `GET /originals/{id}`
+
+Returns a single original. Hidden originals are a `404` for callers who cannot write to the
+project.
+
+**Permission:** none, subject to the hidden-string rule above.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden |
+
+The response carries `self`, `collection` and `up` links; `up` points at the project.
