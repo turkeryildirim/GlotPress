@@ -35,6 +35,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_forbidden` | 403 | Authenticated, but lacks the GlotPress permission |
 | `glotpress_invalid_pagination` | 400 | `page` and `offset` sent together |
 | `glotpress_invalid_format` | 400 | Unknown export format |
+| `glotpress_invalid_locale` | 400 | The `locale` filter names a locale that does not exist |
 | `glotpress_invalid_status` | 400 | Unknown translation status or invalid transition |
 | `glotpress_invalid_priority` | 400 | Priority outside `-2..1` |
 | `glotpress_cannot_create_locale_glossary` | 403 | Locale glossary creation not permitted |
@@ -72,7 +73,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 780 tests
+vendor/bin/phpunit                       # 807 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -176,3 +177,70 @@ Test coverage map (`GP_Test_REST_Locales_Controller`):
 No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
 
 
+
+### `GET /projects`, `GET /projects/{id}` (PRJ-01, PRJ-02)
+
+- **Purpose and consumer:** lets a client discover the project tree and read one project
+  without scraping the UI, and without the legacy endpoint's restriction to top level
+  projects.
+- **Permission:** none, public. `permission_callback` is `__return_true`.
+- **Arguments:** the standard pagination set plus `parent_project_id`, `path`, `locale`,
+  `search` and `active`. `path` is a filter rather than a path segment: numeric IDs are the
+  only addressable identifiers, which is why path-based lookups survive as a query argument.
+- **Response fields:** `id` (int), `name`, `slug`, `path`, `description`,
+  `source_url_template` (string), `parent_project_id` (int or null), `active` (bool).
+  `active` is exposed as a boolean even though the column is `0`/`1`; the legacy `/api/`
+  surface returns the raw integer.
+- **Status codes:** `200`; `400 glotpress_invalid_locale`; `400 glotpress_invalid_pagination`;
+  `400 rest_invalid_param`; `404 glotpress_project_not_found`; `404 rest_no_route`.
+- **Differences from legacy:** the legacy `/api/projects` returns top level projects only
+  (`GP_Project::top_level()`). This collection returns everything by default;
+  `parent_project_id=0` restores the legacy set. There was no legacy single-project route.
+- **Design note — ordering:** `ORDER BY path ASC, id ASC`. The legacy routes order by `name`
+  in some places and by `active DESC, id ASC` in others, neither of which is stable across a
+  full flat list; `path` is the natural ordering key and the ID tie breaker keeps pagination
+  deterministic.
+- **Design note — ID 0:** `GP_Project::get(0)` returns the internal locale glossary project.
+  Exposing it would let clients read a synthetic row and mutate real glossaries through a
+  project route, so `get_project()` treats anything below 1 as not found. The single route
+  therefore answers `404 glotpress_project_not_found` for `/projects/0`, not a project.
+- **Design note — search:** `search` is escaped with `$wpdb->esc_like()`, so a caller sending
+  `%` searches for a literal percent sign instead of matching every row.
+- **Design note — locale filter:** an unknown locale is a `400` rather than an empty
+  collection, so a typo is reported instead of looking like "this locale has no projects".
+  The filter is a subquery on `gp_translation_sets`, which is the same source the legacy
+  locales page uses.
+
+Test coverage map (`GP_Test_REST_Projects_Controller`):
+
+| Test | Case |
+| --- | --- |
+| `test_get_items_returns_all_projects` | happy path, children included |
+| `test_get_items_filters_by_top_level` | `parent_project_id=0` legacy behaviour |
+| `test_get_items_filters_by_parent_project_id` | `parent_project_id` filter |
+| `test_get_items_filters_by_path` | `path` filter |
+| `test_get_items_filters_by_locale` | `locale` filter |
+| `test_get_items_rejects_unknown_locale` | S5, unknown locale |
+| `test_get_items_filters_by_search` | `search` filter |
+| `test_get_items_search_escapes_wildcards` | S5, LIKE escaping |
+| `test_get_items_filters_by_active` | `active` filter, both values |
+| `test_get_items_are_ordered_by_path` | ordering contract |
+| `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_paginate` | happy path, `page` |
+| `test_get_items_respects_offset` | happy path, `offset` |
+| `test_get_items_rejects_page_and_offset_together` | S11 |
+| `test_get_items_rejects_per_page_above_maximum` | S10 |
+| `test_get_items_rejects_invalid_active` | S5 |
+| `test_get_items_rejects_negative_parent_project_id` | S5 |
+| `test_get_item_returns_the_project` | happy path, single item |
+| `test_get_item_returns_documented_fields` | happy path, field types |
+| `test_get_item_reports_the_parent` | happy path, `parent_project_id` and `up` |
+| `test_get_item_links_to_self` | happy path, `_links` |
+| `test_get_item_unknown_id_returns_not_found` | S7 |
+| `test_get_item_zero_id_returns_not_found` | S7, ID 0 |
+| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
+| `test_get_item_unknown_sub_route_returns_rest_no_route` | S8 |
+| `test_unsupported_method_returns_rest_no_route` | S8 |
+| `test_options_documents_the_schema` | discoverability, schema |
+
+No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.

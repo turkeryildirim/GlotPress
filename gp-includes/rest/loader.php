@@ -25,6 +25,7 @@ function gp_rest_get_controllers() {
 	return array(
 		'GP_REST_Formats_Controller',
 		'GP_REST_Locales_Controller',
+		'GP_REST_Projects_Controller',
 	);
 }
 
@@ -40,6 +41,7 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-controller.php';
 	require_once __DIR__ . '/class-gp-rest-formats-controller.php';
 	require_once __DIR__ . '/class-gp-rest-locales-controller.php';
+	require_once __DIR__ . '/class-gp-rest-projects-controller.php';
 
 	foreach ( gp_rest_get_controllers() as $controller_class ) {
 		$controller = new $controller_class();
