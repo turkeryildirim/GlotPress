@@ -8,10 +8,15 @@
  */
 
 /**
- * Handles the read-only translation endpoints.
+ * Handles the translation endpoints.
  *
  * Translations are always scoped to a translation set: without one the query would scan the
  * whole table, and no client needs a global translation feed.
+ *
+ * The write endpoints follow the legacy data model, which never edits a row's text: a
+ * submission always creates a new row, and history stays visible because approving supersedes
+ * the previous current row as `old`. `POST /translations` is the single-row submit flow and
+ * the import endpoints stay bulk-only.
  *
  * @since 4.2.0
  */
@@ -34,6 +39,27 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	const TERM_SCOPES = array( 'any', 'originals', 'translations', 'context', 'references', 'both' );
 
 	/**
+	 * The statuses a submission can be stored with.
+	 *
+	 * The legacy single-string submit flow only ever stores `waiting` suggestions, or
+	 * `current` when an approver submits one.
+	 *
+	 * @since 4.2.0
+	 * @var array
+	 */
+	const SUBMITTABLE_STATUSES = array( 'waiting', 'current' );
+
+	/**
+	 * The statuses an existing translation can be moved to.
+	 *
+	 * `old` is excluded: it marks superseded rows and is set by approving, never requested.
+	 *
+	 * @since 4.2.0
+	 * @var array
+	 */
+	const SETTABLE_STATUSES = array( 'current', 'waiting', 'rejected', 'fuzzy', 'changesrequested' );
+
+	/**
 	 * Registers the routes.
 	 *
 	 * @since 4.2.0
@@ -48,6 +74,12 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'callback'            => array( $this, 'get_items' ),
 					'permission_callback' => '__return_true',
 					'args'                => $this->get_collection_params(),
+				),
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'create_item' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_create_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
@@ -68,6 +100,12 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 							'required'    => true,
 						),
 					),
+				),
+				array(
+					'methods'             => 'PATCH',
+					'callback'            => array( $this, 'update_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
+					'args'                => $this->get_update_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
@@ -250,24 +288,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	public function get_item( $request ) {
 		$id = (int) $request->get_param( 'id' );
 
-		if ( $id < 1 ) {
-			return $this->not_found_error(
-				'translation',
-				__( 'Invalid translation ID.', 'glotpress' )
-			);
-		}
-
-		global $wpdb;
-
-		$row = $wpdb->get_row(
-			$wpdb->prepare(
-				"SELECT t.*, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added, o.project_id
-				FROM {$wpdb->gp_translations} AS t
-				INNER JOIN {$wpdb->gp_originals} AS o ON o.id = t.original_id
-				WHERE t.id = %d",
-				$id
-			)
-		);
+		$row = $this->get_translation_row( $id );
 
 		if ( ! $row || ! $this->can_view( $row ) ) {
 			return $this->not_found_error(
@@ -277,6 +298,480 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_row_for_response( $row, $request ) );
+	}
+
+	/**
+	 * Loads a translation row joined with its original.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $id Translation ID.
+	 * @return object|false The row, or false when it does not exist.
+	 */
+	protected function get_translation_row( $id ) {
+		global $wpdb;
+
+		if ( $id < 1 ) {
+			return false;
+		}
+
+		return $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT t.*, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added, o.project_id
+				FROM {$wpdb->gp_translations} AS t
+				INNER JOIN {$wpdb->gp_originals} AS o ON o.id = t.original_id
+				WHERE t.id = %d",
+				$id
+			)
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the submit endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_create_params() {
+		return array(
+			'original_id'        => array(
+				'description'       => __( 'ID of the original the translation belongs to.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'translation_set_id' => array(
+				'description'       => __( 'ID of the translation set the translation belongs to.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'translations'       => array(
+				'description'       => __( 'The plural forms of the translation, one per plural form of the locale. Untranslated forms are empty strings.', 'glotpress' ),
+				'type'              => 'array',
+				'items'             => array(
+					'type' => 'string',
+				),
+				'minItems'          => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'status'             => array(
+				'description'       => __( 'Status to store the translation with. `current` requires approval rights.', 'glotpress' ),
+				'type'              => 'string',
+				'enum'              => self::SUBMITTABLE_STATUSES,
+				'default'           => 'waiting',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the status endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_update_params() {
+		return array(
+			'id'           => array(
+				'description' => __( 'Unique identifier for the translation.', 'glotpress' ),
+				'type'        => 'integer',
+				'required'    => true,
+			),
+			'status'       => array(
+				'description'       => __( 'Status to move the translation to.', 'glotpress' ),
+				'type'              => 'string',
+				'enum'              => self::SETTABLE_STATUSES,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'translations' => array(
+				'description'       => __( 'Not supported. Changing the text is a new submission: use POST /translations.', 'glotpress' ),
+				'type'              => 'array',
+				'validate_callback' => array( $this, 'reject_translations_arg' ),
+			),
+		);
+	}
+
+	/**
+	 * Rejects the `translations` argument on the status endpoint.
+	 *
+	 * Text changes are new submissions in the legacy data model, never updates of a row, so
+	 * the argument is refused loudly instead of being ignored.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return WP_Error The error.
+	 */
+	public function reject_translations_arg() {
+		return new WP_Error(
+			'rest_invalid_param',
+			__( 'Changing the text is a new submission: use POST /translations.', 'glotpress' ),
+			array( 'status' => 400 )
+		);
+	}
+
+	/**
+	 * Checks whether the current user may submit a translation.
+	 *
+	 * Runs as the submit endpoint's `permission_callback`, so it sees the arguments before
+	 * they are validated and defers to the validation when they do not name a set: the
+	 * resulting `400 rest_invalid_param` is more helpful than a speculative 404.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_create_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$set_id = $request->get_param( 'translation_set_id' );
+
+		if ( null === $set_id || ! is_numeric( $set_id ) ) {
+			return true;
+		}
+
+		$set = GP::$translation_set->get( (int) $set_id );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		// The `status=current` approval gate is checked in the callback, where the original
+		// is known to belong to the set's project.
+		return $this->check_permission( 'edit', 'translation-set', (int) $set->id );
+	}
+
+	/**
+	 * Submits a translation.
+	 *
+	 * Reproduces the legacy single-string submit flow: warnings are recalculated and stored,
+	 * blocking errors reject the submission, identical current, waiting or fuzzy suggestions
+	 * of the same original are refused, declined content is not silently resubmitted, and
+	 * approving supersedes the previous current translation as `old`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function create_item( $request ) {
+		$set = GP::$translation_set->get( (int) $request->get_param( 'translation_set_id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		$original = GP::$original->get( (int) $request->get_param( 'original_id' ) );
+
+		if ( ! $original ) {
+			return $this->not_found_error(
+				'original',
+				__( 'Invalid original ID.', 'glotpress' )
+			);
+		}
+
+		if ( (int) $original->project_id !== (int) $set->project_id ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The original does not belong to the translation set\'s project.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$locale = GP_Locales::by_slug( $set->locale );
+
+		if ( ! $locale ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The translation set\'s locale is not a locale GlotPress knows.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		// Hidden originals stay hidden to callers who cannot write to the project.
+		if ( -2 === (int) $original->priority && ! GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id ) ) {
+			return $this->not_found_error(
+				'original',
+				__( 'Invalid original ID.', 'glotpress' )
+			);
+		}
+
+		$forms = array_values( (array) $request->get_param( 'translations' ) );
+		$forms = array_map( 'strval', $forms );
+
+		if ( '' === trim( implode( '', $forms ) ) ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'The translation must not be empty.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$status = (string) $request->get_param( 'status' );
+
+		if ( 'current' === $status ) {
+			$can_approve = GP::$permission->current_user_can( 'approve', 'translation-set', (int) $set->id )
+				|| GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id );
+
+			if ( ! $can_approve ) {
+				return $this->forbidden_error(
+					__( 'You are not allowed to approve translations in this set.', 'glotpress' )
+				);
+			}
+		}
+
+		$warnings = GP::$translation_warnings->check( $original->singular, $original->plural, $forms, $locale, $original );
+		$errors   = GP::$translation_errors->check( $original, $forms, $locale );
+
+		if ( $errors ) {
+			return $this->invalid_translation_error( array_unique( gp_array_flatten( (array) $errors ) ) );
+		}
+
+		// Identical current, waiting or fuzzy suggestions already exist.
+		$project = GP::$project->get( (int) $set->project_id );
+
+		// Like the editor, the forms are padded to the locale's plural count; `strval()`
+		// normalizes the padding against rows stored with empty strings instead of nulls.
+		$padded = array_map( 'strval', array_pad( $forms, (int) $locale->nplurals, null ) );
+
+		foreach ( GP::$translation->for_translation(
+			$project,
+			$set,
+			'no-limit',
+			array(
+				'original_id' => $original->id,
+				'status'      => 'current_or_waiting_or_fuzzy',
+			),
+			array()
+		) as $existing ) {
+			if ( array_map( 'strval', $existing->translations ) === $padded ) {
+				return new WP_Error(
+					'glotpress_duplicate_translation',
+					sprintf(
+						/* translators: %s: A translation status, like "waiting". */
+						__( 'Identical %s translation already exists.', 'glotpress' ),
+						$existing->translation_status
+					),
+					array( 'status' => 409 )
+				);
+			}
+		}
+
+		// A waiting submission may not resubmit content that was already declined.
+		if ( 'waiting' === $status ) {
+			$blocked_reason = $set->get_blocked_suggestion_reason( $original->id, $forms );
+
+			if ( $blocked_reason ) {
+				if ( 'changesrequested' === $blocked_reason && apply_filters( 'gp_enable_changesrequested_status', false ) ) {
+					$message = __( 'Identical translation with changes requested already exists.', 'glotpress' );
+				} else {
+					$message = __( 'Identical rejected translation already exists.', 'glotpress' );
+				}
+
+				return new WP_Error( 'glotpress_duplicate_translation', $message, array( 'status' => 409 ) );
+			}
+		}
+
+		$data = array(
+			'original_id'        => $original->id,
+			'translation_set_id' => $set->id,
+			'user_id'            => get_current_user_id(),
+			'warnings'           => $warnings,
+			'status'             => 'waiting',
+		);
+
+		// Reduce range by one since we're starting at 0, see GH#516.
+		foreach ( range( 0, GP::$translation->get_static( 'number_of_plural_translations' ) - 1 ) as $i ) {
+			if ( array_key_exists( $i, $forms ) ) {
+				$data[ "translation_{$i}" ] = $forms[ $i ];
+			}
+		}
+
+		$translation = GP::$translation->create( $data );
+
+		if ( ! $translation ) {
+			return $this->storage_failed_error();
+		}
+
+		if ( ! $translation->validate() ) {
+			$translation->delete();
+
+			return $this->invalid_translation_error( array() );
+		}
+
+		if ( ! $translation->set_status( $status ) ) {
+			if ( $translation->errors ) {
+				return $this->invalid_translation_error( array_unique( gp_array_flatten( (array) $translation->errors ) ) );
+			}
+
+			$translation->delete();
+
+			return $this->storage_failed_error();
+		}
+
+		$row = $this->get_translation_row( $translation->id );
+
+		$response = rest_ensure_response( $this->prepare_row_for_response( $row, $request ) );
+		$response->set_status( 201 );
+		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $translation->id ) );
+
+		return $response;
+	}
+
+	/**
+	 * Checks whether the current user may move a translation to the requested status.
+	 *
+	 * The gate is the legacy one: the author of a waiting suggestion may withdraw or re-flag
+	 * it without approval rights, while judging any translation — including approving or
+	 * requesting changes — requires the approve right, which validator permissions grant.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_update_permission( $request ) {
+		$status = $request->get_param( 'status' );
+
+		if ( null === $status || ! is_string( $status ) || ! in_array( $status, self::SETTABLE_STATUSES, true ) ) {
+			return true;
+		}
+
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
+
+		if ( ! $row || ! $this->can_view( $row ) ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		$requires_approval = in_array( $status, array( 'current', 'changesrequested' ), true );
+
+		// The author of a waiting suggestion may manage it — withdraw or re-flag it — but
+		// approving it or requesting changes still needs approval rights.
+		$own_waiting = get_current_user_id() === (int) $row->user_id && 'waiting' === $row->status;
+
+		if ( $own_waiting && ! $requires_approval ) {
+			return true;
+		}
+
+		if ( ! GP::$permission->current_user_can( 'approve', 'translation', (int) $row->id, array( 'translation' => $row ) ) ) {
+			return $this->forbidden_error();
+		}
+
+		return true;
+	}
+
+	/**
+	 * Moves a translation to another status.
+	 *
+	 * The transition itself is `GP_Translation::set_status()`, the exact code path the legacy
+	 * approve, reject and re-flag buttons use, so superseding, demotions to `old` and cache
+	 * cleaning behave identically.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function update_item( $request ) {
+		$translation = GP::$translation->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $translation ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		$status = (string) $request->get_param( 'status' );
+
+		// Re-checked here so the `gp_pre_can_set_translation_status` filter applies even when
+		// the permission callback already decided.
+		if ( ! $translation->can_set_status( $status ) ) {
+			return $this->forbidden_error();
+		}
+
+		if ( ! $translation->set_status( $status ) ) {
+			if ( $translation->errors ) {
+				return $this->invalid_translation_error( array_unique( gp_array_flatten( (array) $translation->errors ) ) );
+			}
+
+			return $this->storage_failed_error();
+		}
+
+		$row = $this->get_translation_row( $translation->id );
+
+		return rest_ensure_response( $this->prepare_row_for_response( $row, $request ) );
+	}
+
+	/**
+	 * Creates the error returned when a translation fails GlotPress's own checks.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string[] $messages The messages of the failed checks.
+	 * @return WP_Error The error.
+	 */
+	protected function invalid_translation_error( $messages ) {
+		$message = $messages ? reset( $messages ) : __( 'The translation failed validation.', 'glotpress' );
+
+		return new WP_Error(
+			'glotpress_invalid_translation',
+			$message,
+			array(
+				'status'   => 422,
+				'messages' => array_values( (array) $messages ),
+			)
+		);
+	}
+
+	/**
+	 * Creates the error returned when a translation could not be stored.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return WP_Error The error.
+	 */
+	protected function storage_failed_error() {
+		return new WP_Error(
+			'glotpress_translation_storage_failed',
+			__( 'Error in saving the translation!', 'glotpress' ),
+			array( 'status' => 500 )
+		);
 	}
 
 	/**

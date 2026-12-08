@@ -1335,3 +1335,132 @@ The response links to itself and to `GET /users/me`.
 The REST pair covers the three settings the translation editor consumes: per page, the
 default sort and the timezone. The settings page also offers a date format and 24-hour time;
 those stay UI-only for v1.
+
+### `POST /translations`
+
+Submits a translation for an original — a first translation or a new version of one. A
+submission never updates an existing row: every submission creates a new translation, so
+the history stays visible, and approving supersedes the previous current row as `old`.
+
+**Permission:** `edit` on the translation set — every logged-in user may suggest. Submitting
+with `status=current` additionally requires `approve` on the set or `write` on the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `original_id` | integer | — | **required**. The original being translated |
+| `translation_set_id` | integer | — | **required**. The set the translation belongs to |
+| `translations` | string[] | — | **required**. The plural forms, one per plural form of the locale; untranslated forms are empty strings |
+| `status` | string | `waiting` | `waiting`, or `current` when the caller may approve |
+
+This endpoint submits **one** translation. Importing a whole file is `POST
+/translation-sets/{id}/import` — single-row submissions and bulk imports are separate
+operations, exactly like the editor and the import screen are separate in the UI.
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/translations' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"original_id":1,"translation_set_id":1,"translations":["Hallo Welt"]}'
+```
+
+```json
+{
+  "id": 4,
+  "original_id": 1,
+  "translation_set_id": 1,
+  "user_id": 2,
+  "status": "waiting",
+  "translations": [ "Hallo Welt", null ],
+  "singular": "Hello world",
+  "…": "… the same fields as GET /translations/{id}"
+}
+```
+
+The response is `201` with a `Location` header pointing at the new translation, and its body
+has the same shape as `GET /translations/{id}`.
+
+**What the submission runs through**, like the editor's save:
+
+- the translation is validated against the original's placeholders and tags; blocking
+  failures reject the submission with `422 glotpress_invalid_translation`, the messages in
+  `data.messages`
+- non-blocking warnings are recalculated and stored on the row
+- an identical `current`, `waiting` or `fuzzy` translation of the same original is refused
+  with `409 glotpress_duplicate_translation`
+- a `waiting` submission identical to a `rejected` or `changesrequested` row of the same
+  original is refused the same way — declined content is not silently resubmitted
+- submitting `status=current` supersedes the original's previous current row, which becomes
+  `old` and stays in the history
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `201` | — | Success, `Location` points at the new translation |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | An argument is invalid, the original belongs to another project, or every form is empty |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `edit` right, or `status=current` without approval rights |
+| `404` | `glotpress_translation_set_not_found` | No set has that ID |
+| `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden from the caller |
+| `409` | `glotpress_duplicate_translation` | An identical translation already exists, or the content was declined |
+| `422` | `glotpress_invalid_translation` | The translation failed GlotPress's blocking checks |
+
+**Differences from the legacy `/api/` surface:** the legacy flow was the editor's form post,
+which also silently *approves* an identical existing waiting suggestion when its author
+re-saves it. The REST endpoint refuses identical rows with `409` instead; approving a
+suggestion is `PATCH /translations/{id}` with `status=current`.
+
+### `PATCH /translations/{id}`
+
+Moves a translation to another status. The transition itself is the same code path as the
+editor's approve, reject and re-flag buttons.
+
+**Permission:** the author of a `waiting` translation may withdraw or re-flag it without
+approval rights. Judging any translation — approving, requesting changes, rejecting or
+re-flagging someone else's — requires the `approve` right, which validator permissions
+grant.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `status` | string | — | **required**. One of `current`, `waiting`, `rejected`, `fuzzy`, `changesrequested` |
+
+`old` cannot be requested: it marks superseded rows and is set by approving. Sending
+`translations` is an error — changing the text is a new submission, so the endpoint points
+at `POST /translations` with `400 rest_invalid_param`.
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/translations/2' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"status":"current"}'
+```
+
+Approving (`status=current`) supersedes the original's previous current row, which becomes
+`old` and stays in the history; `user_last_modified` becomes the caller. Approving also
+re-runs the blocking checks: a row that fails them is answered with `422
+glotpress_invalid_translation` instead of becoming current.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_missing_callback_param` | `status` was not sent |
+| `400` | `rest_invalid_param` | The status is not one of the choices, or `translations` was sent |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the required right |
+| `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden from the caller |
+| `422` | `glotpress_invalid_translation` | Approving failed the blocking checks |
+
+**Differences from the legacy `/api/` surface:** the legacy flow posted a status change to the
+editor's HTML route. The REST version keeps the exact transition rules but addresses the
+translation by its global ID.
