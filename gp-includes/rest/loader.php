@@ -28,6 +28,7 @@ function gp_rest_get_controllers() {
 		'GP_REST_Projects_Controller',
 		'GP_REST_Translation_Sets_Controller',
 		'GP_REST_Originals_Controller',
+		'GP_REST_Translations_Controller',
 	);
 }
 
@@ -46,6 +47,7 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-projects-controller.php';
 	require_once __DIR__ . '/class-gp-rest-translation-sets-controller.php';
 	require_once __DIR__ . '/class-gp-rest-originals-controller.php';
+	require_once __DIR__ . '/class-gp-rest-translations-controller.php';
 
 	foreach ( gp_rest_get_controllers() as $controller_class ) {
 		$controller = new $controller_class();
