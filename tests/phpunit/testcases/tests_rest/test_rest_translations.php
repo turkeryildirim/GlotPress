@@ -1520,4 +1520,749 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'status', $methods['PATCH']['args'] );
 		$this->assertArrayHasKey( 'translations', $methods['PATCH']['args'] );
 	}
+
+	/**
+	 * A translation with warnings, as the editor would have stored it.
+	 *
+	 * @param GP_Translation_Set $set      The translation set.
+	 * @param GP_Original        $original The original.
+	 * @param array              $warnings Warnings keyed by form and warning key.
+	 * @param int|null           $user_id  Optional. The author.
+	 * @return GP_Translation The translation.
+	 */
+	private function warned_translation( $set, $original, $warnings, $user_id = null ) {
+		$args = array(
+			'status'   => 'waiting',
+			'warnings' => $warnings,
+		);
+
+		if ( null !== $user_id ) {
+			$args['user_id'] = $user_id;
+		}
+
+		return $this->translation_of( $set, $original, $args );
+	}
+
+	/**
+	 * The warnings with the key are discarded from every form.
+	 */
+	public function test_delete_warning_discards_the_warning() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array( 0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ) )
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertNull( $response->get_data()['warnings'] );
+		$this->assertNull( GP::$translation->get( $translation->id )->warnings );
+	}
+
+	/**
+	 * Only the requested key is discarded.
+	 */
+	public function test_delete_warning_discards_only_the_key() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array(
+				0 => array(
+					'placeholders' => 'Missing %s placeholder in translation.',
+					'length'       => 'Lengths do not match.',
+				),
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' )->get_data();
+
+		$this->assertArrayHasKey( 'length', $data['warnings'][0] );
+		$this->assertArrayNotHasKey( 'placeholders', $data['warnings'][0] );
+	}
+
+	/**
+	 * A key that appears on several forms is discarded everywhere.
+	 */
+	public function test_delete_warning_discards_the_key_from_every_form() {
+		list( $project, $set ) = $this->write_set( 'de' );
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'One %s',
+				'plural'     => '%s many',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array(
+				0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ),
+				1 => array( 'placeholders' => 'Missing %s placeholder in translation.' ),
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertNull( $response->get_data()['warnings'] );
+	}
+
+	/**
+	 * The legacy hook fires with the discarded warning.
+	 */
+	public function test_delete_warning_fires_the_hook() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array( 0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ) )
+		);
+
+		$captured = null;
+		add_action(
+			'gp_warning_discarded',
+			function ( ...$args ) use ( &$captured ) {
+				$captured = $args;
+			},
+			10,
+			5
+		);
+
+		$this->act_as_validator( $set );
+
+		$this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertNotNull( $captured );
+		$this->assertSame( (int) $set->project_id, (int) $captured['project_id'] );
+		$this->assertSame( (int) $translation->id, (int) $captured['translation'] );
+		$this->assertSame( 'placeholders', $captured['warning'] );
+	}
+
+	/**
+	 * The author of a waiting suggestion may discard its warnings.
+	 */
+	public function test_delete_warning_allows_the_author_of_a_waiting_suggestion() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$author = $this->factory->user->create();
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array( 0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ) ),
+			$author
+		);
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertStatus( 200, $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not discard warnings.
+	 */
+	public function test_delete_warning_requires_authentication() {
+		$response = $this->dispatch( 'DELETE', '/translations/1/warnings/placeholders' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: judging someone else's warnings needs the approve right.
+	 */
+	public function test_delete_warning_forbids_users_without_the_right() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array( 0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ) )
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: a key the translation does not have is a 404.
+	 */
+	public function test_delete_warning_unknown_key_returns_not_found() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->warned_translation(
+			$set,
+			$original,
+			array( 0 => array( 'placeholders' => 'Missing %s placeholder in translation.' ) )
+		);
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/length' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_warning_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown translation is a 404.
+	 */
+	public function test_delete_warning_unknown_translation_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'DELETE', '/translations/999999/warnings/placeholders' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+	}
+
+	/**
+	 * Sad path: only DELETE is supported on the warning route.
+	 */
+	public function test_delete_warning_unsupported_method_returns_rest_no_route() {
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'POST', '/translations/1/warnings/placeholders' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+	}
+
+	/**
+	 * A validator approves several suggestions in one batch.
+	 */
+	public function test_batch_approves_translations() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$one = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'translation_0' => 'Hallo Welt' ) );
+		$two = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'translation_0' => 'Moin Welt' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( $one->id, $two->id ),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( 'approve', $data['action'] );
+		$this->assertSame( (int) $set->id, $data['translation_set_id'] );
+
+		$this->assertSame( 'ok', $data['results'][0]['result'] );
+		$this->assertSame( 'current', $data['results'][0]['status'] );
+		$this->assertSame( $one->id, $data['results'][0]['id'] );
+
+		$this->assertSame( 'ok', $data['results'][1]['result'] );
+		$this->assertSame( 'current', GP::$translation->get( $two->id )->status );
+	}
+
+	/**
+	 * The batch accepts the editor's row IDs.
+	 */
+	public function test_batch_accepts_row_ids() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'fuzzy',
+				'ids'                => array( $original->id . '-' . $translation->id ),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'ok', $response->get_data()['results'][0]['result'] );
+		$this->assertSame( 'fuzzy', GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * Rejecting and requesting changes work through the batch.
+	 */
+	public function test_batch_rejects_and_requests_changes() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$one = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+		$two = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'reject',
+				'ids'                => array( $one->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'ok', $data['results'][0]['result'] );
+		$this->assertSame( 'rejected', GP::$translation->get( $one->id )->status );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'changesrequested',
+				'ids'                => array( $two->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'ok', $data['results'][0]['result'] );
+		$this->assertSame( 'changesrequested', GP::$translation->get( $two->id )->status );
+	}
+
+	/**
+	 * IDs of other sets are reported, not touched.
+	 */
+	public function test_batch_reports_out_of_scope_ids() {
+		list( , $set ) = $this->write_set();
+		list( $other_project, $other_set ) = $this->write_set( 'fr' );
+		$other_original = $this->factory->original->create(
+			array(
+				'project_id' => $other_project->id,
+				'singular'   => 'Bonjour',
+				'status'     => '+active',
+			)
+		);
+		$other = $this->translation_of( $other_set, $other_original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( $other->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'out_of_scope', $data['results'][0]['result'] );
+		$this->assertSame( 'waiting', GP::$translation->get( $other->id )->status );
+	}
+
+	/**
+	 * Translations of hidden originals stay out of scope for non-writers.
+	 */
+	public function test_batch_reports_hidden_translations_as_out_of_scope() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( $translation->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'out_of_scope', $data['results'][0]['result'] );
+	}
+
+	/**
+	 * Unknown and malformed IDs are reported per ID.
+	 */
+	public function test_batch_reports_unknown_and_invalid_ids() {
+		list( , $set ) = $this->write_set();
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( 999999, 'not-a-row-id' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'not_found', $data['results'][0]['result'] );
+		$this->assertSame( 'invalid', $data['results'][1]['result'] );
+	}
+
+	/**
+	 * An approval blocked by translation errors is refused, the rest still runs.
+	 */
+	public function test_batch_reports_refused_approvals() {
+		list( $project, $set ) = $this->write_set();
+
+		$broken_original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello %s',
+				'status'     => '+active',
+			)
+		);
+		$good_original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Goodbye world',
+				'status'     => '+active',
+			)
+		);
+
+		$broken = $this->translation_of(
+			$set,
+			$broken_original,
+			array(
+				'status'        => 'waiting',
+				'translation_0' => 'Hallo %1$s und %2$s',
+			)
+		);
+		$good = $this->translation_of( $set, $good_original, array( 'status' => 'waiting', 'translation_0' => 'Auf Wiedersehen' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( $broken->id, $good->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'refused', $data['results'][0]['result'] );
+		$this->assertSame( 'waiting', GP::$translation->get( $broken->id )->status );
+
+		$this->assertSame( 'ok', $data['results'][1]['result'] );
+		$this->assertSame( 'current', GP::$translation->get( $good->id )->status );
+	}
+
+	/**
+	 * copy-original copies an untranslated original into a current translation.
+	 */
+	public function test_batch_copy_original_copies_untranslated_originals() {
+		list( $project, $set ) = $this->write_set( 'de' );
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'copy-original',
+				'ids'                => array( $original->id . '-' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'copied', $data['results'][0]['result'] );
+		$this->assertSame( 'current', $data['results'][0]['status'] );
+
+		$translation = GP::$translation->get( $data['results'][0]['translation_id'] );
+
+		$this->assertSame( 'Hello world', $translation->translation_0 );
+		$this->assertSame( 'current', $translation->status );
+	}
+
+	/**
+	 * copy-original skips originals that already have a translation.
+	 */
+	public function test_batch_copy_original_skips_translated_originals() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->translation_of( $set, $original, array( 'status' => 'current' ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'copy-original',
+				'ids'                => array( $original->id . '-' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'skipped', $data['results'][0]['result'] );
+	}
+
+	/**
+	 * copy-original refuses to copy a translation that fails the blocking checks.
+	 */
+	public function test_batch_copy_original_reports_failed_copies() {
+		list( $project, $set ) = $this->write_set();
+
+		// The copy would carry the original's control character into the translation.
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello' . "\x01" . 'world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'copy-original',
+				'ids'                => array( $original->id . '-' ),
+			)
+		)->get_data();
+
+		$this->assertSame( 'failed', $data['results'][0]['result'] );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not batch.
+	 */
+	public function test_batch_requires_authentication() {
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => 1,
+				'action'             => 'approve',
+				'ids'                => array( 1 ),
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: the batch needs the approve right on the set.
+	 */
+	public function test_batch_forbids_users_without_the_right() {
+		list( , $set ) = $this->write_set();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( 1 ),
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_batch_unknown_set_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => 999999,
+				'action'             => 'approve',
+				'ids'                => array( 1 ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown action is rejected.
+	 */
+	public function test_batch_rejects_an_unknown_action() {
+		list( , $set ) = $this->write_set();
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'set-priority',
+				'ids'                => array( 1 ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: ids are required and may not be empty.
+	 */
+	public function test_batch_requires_ids() {
+		list( , $set ) = $this->write_set();
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array(),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * OPTIONS documents the batch arguments.
+	 */
+	public function test_batch_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/translations/batch' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'translation_set_id', 'action', 'ids' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
 }

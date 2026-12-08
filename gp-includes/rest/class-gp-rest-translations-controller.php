@@ -110,6 +110,45 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/batch',
+			array(
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'batch_items' ),
+					'permission_callback' => array( $this, 'check_batch_permission' ),
+					'args'                => $this->get_batch_params(),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/(?P<id>\d+)/warnings/(?P<key>[A-Za-z0-9_-]+)',
+			array(
+				array(
+					'methods'             => 'DELETE',
+					'callback'            => array( $this, 'discard_warning' ),
+					'permission_callback' => array( $this, 'check_warning_permission' ),
+					'args'                => array(
+						'id'  => array(
+							'description' => __( 'Unique identifier for the translation.', 'glotpress' ),
+							'type'        => 'integer',
+							'required'    => true,
+						),
+						'key' => array(
+							'description' => __( 'Key of the warnings to discard, present in every form of the translation.', 'glotpress' ),
+							'type'        => 'string',
+							'required'    => true,
+						),
+					),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
 	}
 
 	/**
@@ -730,6 +769,485 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 				return $this->invalid_translation_error( array_unique( gp_array_flatten( (array) $translation->errors ) ) );
 			}
 
+			return $this->storage_failed_error();
+		}
+
+		$row = $this->get_translation_row( $translation->id );
+
+		return rest_ensure_response( $this->prepare_row_for_response( $row, $request ) );
+	}
+
+	/**
+	 * Retrieves the arguments of the batch endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_batch_params() {
+		return array(
+			'translation_set_id' => array(
+				'description'       => __( 'Translation set the batch operates on. IDs outside it are reported and never touched.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'action'             => array(
+				'description'       => __( 'Bulk action to apply to every translation.', 'glotpress' ),
+				'type'              => 'string',
+				'enum'              => array( 'approve', 'reject', 'changesrequested', 'fuzzy', 'copy-original' ),
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'ids'                => array(
+				'description'       => __( 'Translation IDs, or the editor row IDs (`original_id-translation_id`, with an empty translation part for untranslated originals, which `copy-original` addresses).', 'glotpress' ),
+				'type'              => 'array',
+				'items'             => array(
+					'type' => array( 'integer', 'string' ),
+				),
+				'minItems'          => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Checks whether the current user may run a batch action on a set.
+	 *
+	 * Runs as the batch endpoint's `permission_callback` and defers to the validation when the
+	 * set argument is unusable.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_batch_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$set_id = $request->get_param( 'translation_set_id' );
+
+		if ( null === $set_id || ! is_numeric( $set_id ) ) {
+			return true;
+		}
+
+		$set = GP::$translation_set->get( (int) $set_id );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'approve', 'translation-set', (int) $set->id );
+	}
+
+	/**
+	 * Applies a bulk action to a set's translations, one result per ID.
+	 *
+	 * The actions are the legacy bulk route's: approving, rejecting, requesting changes and
+	 * flagging fuzzy all go through `GP_Translation::set_status()`, and `copy-original`
+	 * copies untranslated originals of the set into new translations, as the editor's copy
+	 * button does. The legacy route silently drops IDs outside the set; the REST version
+	 * reports every ID with its own result instead.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function batch_items( $request ) {
+		$set = GP::$translation_set->get( (int) $request->get_param( 'translation_set_id' ) );
+
+		if ( ! $set ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'Invalid translation set ID.', 'glotpress' )
+			);
+		}
+
+		$action = (string) $request->get_param( 'action' );
+
+		$results = array();
+		foreach ( (array) $request->get_param( 'ids' ) as $id ) {
+			$results[] = $this->batch_one( $set, $action, $id );
+		}
+
+		return rest_ensure_response(
+			array(
+				'action'             => $action,
+				'translation_set_id' => (int) $set->id,
+				'results'            => $results,
+			)
+		);
+	}
+
+	/**
+	 * Applies the batch action to one ID and builds its result entry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set    The translation set.
+	 * @param string             $action The bulk action.
+	 * @param int|string         $id     A translation ID, or an editor row ID.
+	 * @return array The result entry.
+	 */
+	protected function batch_one( $set, $action, $id ) {
+		$input          = (string) $id;
+		$translation_id = null;
+		$original_id    = null;
+
+		if ( is_int( $id ) || ctype_digit( (string) $id ) ) {
+			$translation_id = (int) $id;
+		} elseif ( preg_match( '/^(\d+)-(\d*)$/', $input, $matches ) ) {
+			$original_id    = (int) $matches[1];
+			$translation_id = '' === $matches[2] ? null : (int) $matches[2];
+		} else {
+			return array(
+				'input'  => $input,
+				'result' => 'invalid',
+			);
+		}
+
+		if ( 'copy-original' === $action ) {
+			return $this->batch_copy_original( $set, $input, $original_id, $translation_id );
+		}
+
+		$status_map = array(
+			'approve'          => 'current',
+			'reject'           => 'rejected',
+			'changesrequested' => 'changesrequested',
+			'fuzzy'            => 'fuzzy',
+		);
+
+		return $this->batch_set_status( $set, $status_map[ $action ], $input, $translation_id );
+	}
+
+	/**
+	 * Moves one translation of the set to a status and builds its result entry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set             The translation set.
+	 * @param string             $status          The target status.
+	 * @param string             $input           The echoed ID from the request.
+	 * @param int|null           $translation_id  The translation ID, or null when the input only
+	 *                                          named an original.
+	 * @return array The result entry.
+	 */
+	protected function batch_set_status( $set, $status, $input, $translation_id ) {
+		$entry = array(
+			'input'  => $input,
+			'id'     => $translation_id,
+			'result' => 'not_found',
+		);
+
+		if ( null === $translation_id ) {
+			return $entry;
+		}
+
+		$translation = GP::$translation->get( $translation_id );
+
+		if ( ! $translation ) {
+			return $entry;
+		}
+
+		$entry['row_id'] = (int) $translation->original_id . '-' . (int) $translation->id;
+
+		if ( ! $this->translation_is_in_set( $set, $translation ) ) {
+			$entry['result'] = 'out_of_scope';
+			return $entry;
+		}
+
+		if ( ! $translation->set_status( $status ) ) {
+			$entry['result'] = $translation->errors ? 'refused' : 'error';
+			return $entry;
+		}
+
+		$entry['result'] = 'ok';
+		$entry['status'] = $status;
+
+		return $entry;
+	}
+
+	/**
+	 * Copies one untranslated original of the set and builds its result entry.
+	 *
+	 * Like the editor's copy button: the first form gets the singular, the others the plural;
+	 * an original that already has a translation is skipped; a copy that cannot be approved
+	 * stays a suggestion.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set             The translation set.
+	 * @param string             $input           The echoed ID from the request.
+	 * @param int|null           $original_id    The original ID, or null when the input was a
+	 *                                          translation ID.
+	 * @param int|null           $translation_id The translation ID, or null.
+	 * @return array The result entry.
+	 */
+	protected function batch_copy_original( $set, $input, $original_id, $translation_id ) {
+		$entry = array(
+			'input'  => $input,
+			'result' => 'not_found',
+		);
+
+		if ( null === $original_id ) {
+			$translation = GP::$translation->get( $translation_id );
+
+			if ( ! $translation ) {
+				return $entry;
+			}
+
+			if ( ! $this->translation_is_in_set( $set, $translation ) ) {
+				$entry['result'] = 'out_of_scope';
+				return $entry;
+			}
+
+			$original_id = (int) $translation->original_id;
+		}
+
+		$original = GP::$original->get( $original_id );
+
+		if ( ! $original || '+active' !== $original->status ) {
+			return $entry;
+		}
+
+		$entry['row_id'] = (int) $original->id . '-';
+
+		if ( (int) $original->project_id !== (int) $set->project_id || ! $this->original_is_visible( $set, $original ) ) {
+			$entry['result'] = 'out_of_scope';
+			return $entry;
+		}
+
+		$translated = GP::$translation->find_many(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'status'             => array( 'current', 'waiting', 'fuzzy', 'changesrequested' ),
+			)
+		);
+
+		if ( $translated ) {
+			$entry['result'] = 'skipped';
+			return $entry;
+		}
+
+		$locale = GP_Locales::by_slug( $set->locale );
+
+		if ( ! $locale ) {
+			$entry['result'] = 'error';
+			return $entry;
+		}
+
+		// Like the copy button of the editor, the first form gets the singular and all others the plural.
+		$forms = array( $original->singular );
+		if ( null !== $original->plural ) {
+			$forms = array_pad( $forms, (int) $locale->nplurals, $original->plural );
+		}
+
+		if ( GP::$translation_errors->check( $original, $forms, $locale ) ) {
+			$entry['result'] = 'failed';
+			return $entry;
+		}
+
+		$data = array(
+			'original_id'        => $original->id,
+			'translation_set_id' => $set->id,
+			'user_id'            => get_current_user_id(),
+			'status'             => 'waiting',
+			'warnings'           => GP::$translation_warnings->check( $original->singular, $original->plural, $forms, $locale, $original ),
+		);
+
+		foreach ( $forms as $index => $form ) {
+			$data[ "translation_{$index}" ] = $form;
+		}
+
+		$translation = GP::$translation->create( $data );
+
+		if ( ! $translation || ! $translation->validate() ) {
+			if ( $translation ) {
+				$translation->delete();
+			}
+
+			$entry['result'] = 'failed';
+			return $entry;
+		}
+
+		// Like a translation saved in the editor, a copy that can't be approved stays a suggestion.
+		$translation->set_status( 'current' );
+
+		$entry['result']         = 'copied';
+		$entry['translation_id'] = (int) $translation->id;
+		$entry['status']         = (string) $translation->status;
+
+		return $entry;
+	}
+
+	/**
+	 * Checks whether a translation belongs to a set and its original is visible.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set         The translation set.
+	 * @param GP_Translation     $translation The translation.
+	 * @return bool Whether the batch may touch the translation.
+	 */
+	protected function translation_is_in_set( $set, $translation ) {
+		if ( (int) $translation->translation_set_id !== (int) $set->id ) {
+			return false;
+		}
+
+		$original = GP::$original->get( (int) $translation->original_id );
+
+		return $original && $this->original_is_visible( $set, $original );
+	}
+
+	/**
+	 * Checks whether an original is visible to the current caller.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set      The translation set the request is scoped to.
+	 * @param GP_Original        $original The original.
+	 * @return bool Whether the original is visible.
+	 */
+	protected function original_is_visible( $set, $original ) {
+		if ( -2 !== (int) $original->priority ) {
+			return true;
+		}
+
+		return GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id );
+	}
+
+	/**
+	 * Checks whether the current user may discard a translation's warnings.
+	 *
+	 * The gate is the legacy one: the author of a waiting suggestion may clear its warnings,
+	 * anyone else needs the approve right, which validator permissions grant.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_warning_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
+
+		if ( ! $row || ! $this->can_view( $row ) ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		// The author of a waiting suggestion may manage it, including its warnings.
+		$own_waiting = get_current_user_id() === (int) $row->user_id && 'waiting' === $row->status;
+
+		if ( $own_waiting ) {
+			return true;
+		}
+
+		if ( ! GP::$permission->current_user_can( 'approve', 'translation', (int) $row->id, array( 'translation' => $row ) ) ) {
+			return $this->forbidden_error();
+		}
+
+		return true;
+	}
+
+	/**
+	 * Discards the warnings with one key from every plural form of a translation.
+	 *
+	 * The editor discards a warning on one form at a time; the endpoint removes the key from
+	 * all of them, which is what a caller seeing the same warning on several forms wants.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function discard_warning( $request ) {
+		$translation = GP::$translation->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $translation ) {
+			return $this->not_found_error(
+				'translation',
+				__( 'Invalid translation ID.', 'glotpress' )
+			);
+		}
+
+		$key      = (string) $request->get_param( 'key' );
+		$warnings = is_array( $translation->warnings ) ? $translation->warnings : array();
+
+		$found = false;
+		foreach ( $warnings as $index => $form_warnings ) {
+			if ( is_array( $form_warnings ) && array_key_exists( $key, $form_warnings ) ) {
+				$found = true;
+				unset( $warnings[ $index ][ $key ] );
+
+				if ( empty( $warnings[ $index ] ) ) {
+					unset( $warnings[ $index ] );
+				}
+			}
+		}
+
+		if ( ! $found ) {
+			return $this->not_found_error(
+				'warning',
+				__( 'The requested warning could not be found.', 'glotpress' )
+			);
+		}
+
+		$set = GP::$translation_set->get( (int) $translation->translation_set_id );
+
+		$warning = array(
+			'project_id'      => $set ? (int) $set->project_id : 0,
+			'translation_set' => (int) $translation->translation_set_id,
+			'translation'     => (int) $translation->id,
+			'warning'         => $key,
+			'user'            => get_current_user_id(),
+		);
+
+		/**
+		 * Fires before a warning gets discarded.
+		 *
+		 * @since 1.0.0
+		 *
+		 * @param array $warning {
+		 *     @type string $project_id      ID of the project.
+		 *     @type string $translation_set ID of the translation set.
+		 *     @type string $translation     ID of the translation.
+		 *     @type string $warning         The warning key.
+		 *     @type int    $user            Current user's ID.
+		 * }
+		 */
+		do_action_ref_array( 'gp_warning_discarded', $warning );
+
+		$translation->warnings = $warnings;
+
+		$saved = $translation->save();
+
+		if ( false === $saved || null === $saved ) {
 			return $this->storage_failed_error();
 		}
 
