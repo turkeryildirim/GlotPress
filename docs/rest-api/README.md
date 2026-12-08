@@ -1244,3 +1244,94 @@ API.
 | `403` | `glotpress_forbidden` | Authenticated without the required right |
 | `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
 | `500` | `glotpress_meta_storage_failed` | The value could not be stored |
+
+### `GET /users/me`
+
+Returns the calling user's own profile data. Useful to turn a credential into a user ID
+before calling the other endpoints.
+
+**Permission:** the request must be authenticated — any WordPress login (cookie and nonce,
+Application Password, or an authentication plugin) works.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `401` | `rest_not_logged_in` | Not authenticated |
+
+**Fields**
+
+The same five fields as `GET /users/{id}`: `id`, `user_login`, `display_name`,
+`user_nicename`, `registered`. The email address and the roles are never returned. The
+response links to the canonical user item (`self`) and to the stats route.
+
+**Differences from the legacy `/api/` surface:** none — this endpoint is new. WordPress core
+has `/wp/v2/users/me`; this is its GlotPress-profile counterpart.
+
+### `GET /settings`, `PATCH /settings`
+
+Reads and updates the calling user's personal translation editor settings.
+
+**Permission:** the request must be authenticated. The settings belong to the user, so no
+GlotPress permission is involved.
+
+**PATCH arguments** — all optional; only the sent keys change:
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `per_page` | integer | — | Items per page in the translation editor, at least `1` |
+| `default_sort.by` | string | — | Field to sort by: `original_date_added`, `translation_date_added`, `translation_date_modified`, `original`, `translation`, `priority`, `references`, `length` or `random` |
+| `default_sort.how` | string | — | `asc` or `desc` |
+| `timezone` | string | — | A WordPress timezone like `Europe/Berlin`, or an offset like `UTC+5.5`. Empty, or the site timezone, follows the site |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/settings' \
+  -u application-password
+```
+
+```json
+{
+  "per_page": 15,
+  "default_sort": {
+    "by": "priority",
+    "how": "desc"
+  },
+  "timezone": "UTC+0"
+}
+```
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/settings' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"per_page":30,"default_sort":{"by":"translation","how":"asc"},"timezone":"Europe/Berlin"}'
+```
+
+**Fields**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `per_page` | integer | Items per page in the editor; `15` when the user never chose one |
+| `default_sort.by` | string | Field the editor sorts by |
+| `default_sort.how` | string | Sort direction |
+| `timezone` | string | The user's timezone, or the site's when the user follows the site |
+
+Only `GET` and `PATCH` are supported.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_invalid_param` | A value is out of range or not one of the choices |
+| `401` | `rest_not_logged_in` | Not authenticated |
+
+The response links to itself and to `GET /users/me`.
+
+**Differences from the legacy `/api/` surface:** the legacy settings were an HTML form only.
+The REST pair covers the three settings the translation editor consumes: per page, the
+default sort and the timezone. The settings page also offers a date format and 24-hour time;
+those stay UI-only for v1.
