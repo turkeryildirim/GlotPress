@@ -5,6 +5,9 @@
 # Run bin/integration/setup.sh first. Every check makes a real HTTP request, so this
 # exercises routing, authentication, permissions, serialisation and headers end to end.
 #
+# The write checks at the end mutate the seeded data, so a full green run requires freshly
+# seeded data: run bin/integration/setup.sh --reset first when the write checks have run.
+#
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -219,8 +222,8 @@ assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_lo
 request GET "${BASE}/translation-sets/1"
 assert_status 200 "a single set is returned"
 assert_body '.id == 1 and .project_id == 1 and .locale == "de"' "the set has the seeded values"
-assert_body '.current_count == 1 and .waiting_count == 1 and .fuzzy_count == 1 and .all_count == 3' "the counts match the seeded translations"
-assert_body '.untranslated_count == 0 and .percent_translated == 33' "every original is translated, a third of it currently"
+assert_body '.current_count == 1 and .waiting_count == 1 and .fuzzy_count == 1 and .all_count == 4' "the counts match the seeded originals"
+assert_body '.untranslated_count == 1 and .percent_translated == 25' "three of the four originals are translated, one currently"
 assert_body '.last_modified != null and (.last_modified | type) == "string"' "the set reports when it was last modified"
 
 request GET "${BASE}/translation-sets/999999"
@@ -231,8 +234,8 @@ echo
 echo "GET /originals"
 request GET "${BASE}/originals?project_id=1"
 assert_status 200 "originals are listed anonymously"
-assert_body 'type == "array" and length == 3' "returns the seeded originals"
-assert_body '[.[].id] == [1, 2, 3]' "items are ordered by id"
+assert_body 'type == "array" and length == 4' "returns the seeded originals"
+assert_body '[.[].id] == [1, 2, 3, 4]' "items are ordered by id"
 assert_body 'all(.[]; has("singular") and has("status") and has("priority") and has("references"))' "every item has the documented fields"
 assert_body 'all(.[]; .status == "active")' "statuses are returned without the storage sign"
 assert_body '.[] | select(.id == 1) | .singular == "Hello world" and .priority == 1' "the first original is high priority"
@@ -246,7 +249,7 @@ assert_status 404 "an unknown project is a 404"
 assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
 
 request GET "${BASE}/originals?project_id=1&status=active"
-assert_body 'length == 3' "status=active keeps every seeded original"
+assert_body 'length == 4' "status=active keeps every seeded original"
 
 request GET "${BASE}/originals?project_id=1&status=obsolete"
 assert_body 'length == 0' "status=obsolete matches nothing"
@@ -444,7 +447,7 @@ request GET "${BASE}/locales/de/projects"
 assert_status 200 "locale projects are listed anonymously"
 assert_body 'length == 1 and .[0].project.id == 1 and .[0].project.path == "integration" and .[0].project.active == true and .[0].project.parent_project_id == null' "the row carries the project"
 assert_body '.[0].set.id == 1 and .[0].set.slug == "default" and .[0].set.locale == "de"' "the row carries the set"
-assert_body '.[0].current_count == 1 and .[0].waiting_count == 1 and .[0].fuzzy_count == 1 and .[0].all_count == 3' "the counts match the seed"
+assert_body '.[0].current_count == 1 and .[0].waiting_count == 1 and .[0].fuzzy_count == 1 and .[0].all_count == 4' "the counts match the seed"
 assert_body '.[0]._links.up[0].href | endswith("/locales/de")' "rows link to the locale"
 
 request GET "${BASE}/locales/de/projects?set=missing"
@@ -564,6 +567,88 @@ assert_error_code 'rest_no_route' "error code is rest_no_route"
 # Restore the defaults so repeated runs of this script see the same starting state.
 request PATCH "${BASE}/settings" admin '{"per_page":15,"default_sort":{"by":"priority","how":"desc"},"timezone":""}'
 assert_status 200 "the defaults are restored"
+
+echo
+echo "POST /translations"
+request POST "${BASE}/translations" translator '{"original_id":1,"translation_set_id":1,"translations":["Moin Welt"]}'
+assert_status 201 "a logged-in user submits a translation"
+assert_body '.status == "waiting" and .translations[0] == "Moin Welt" and .user.id == 2 and .original_id == 1 and .translation_set_id == 1' "the suggestion is stored as waiting"
+assert_header 'Location' "$(jq -r '.id' "${BODY_FILE}" | sed "s|^|${SITE_URL}/wp-json/glotpress/v1/translations/|")" "Location points at the new translation"
+NEW_TRANSLATION_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/translations" stranger '{"original_id":3,"translation_set_id":1,"translations":["Vorschlag"]}'
+assert_status 201 "any logged-in user may suggest"
+STRANGER_TRANSLATION_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/translations" translator '{"original_id":4,"translation_set_id":1,"translations":["Hallo"]}'
+assert_status 201 "a warning does not block the submission"
+assert_body '.warnings[0].placeholders != null' "warnings are recalculated and stored"
+
+request POST "${BASE}/translations" translator '{"original_id":4,"translation_set_id":1,"translations":["Hallo %1$s und %2$s"]}'
+assert_status 422 "a translation with blocking errors is rejected"
+assert_error_code 'glotpress_invalid_translation' "error code is glotpress_invalid_translation"
+assert_body '.data.messages | type == "array" and length > 0' "the failed checks are reported"
+
+request POST "${BASE}/translations" translator '{"original_id":1,"translation_set_id":1,"translations":["Moin Welt"]}'
+assert_status 409 "an identical waiting suggestion is refused"
+assert_error_code 'glotpress_duplicate_translation' "error code is glotpress_duplicate_translation"
+
+request POST "${BASE}/translations" stranger '{"original_id":3,"translation_set_id":1,"translations":["Nope"],"status":"current"}'
+assert_status 403 "approving without the right is forbidden"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/translations" '' '{"original_id":3,"translation_set_id":1,"translations":["Nope"]}'
+assert_status 401 "an anonymous submission is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/translations" translator '{"original_id":999999,"translation_set_id":1,"translations":["Nope"]}'
+assert_status 404 "an unknown original is a 404"
+assert_error_code 'glotpress_original_not_found' "error code is glotpress_original_not_found"
+
+request POST "${BASE}/translations" translator '{"original_id":4,"translation_set_id":1,"translations":["Hallo %s"],"status":"current"}'
+assert_status 201 "a validator may submit straight to current"
+assert_body '.status == "current"' "the translation is current"
+
+echo
+echo "PATCH /translations/{id}"
+request PATCH "${BASE}/translations/${NEW_TRANSLATION_ID}" translator '{"status":"current"}'
+assert_status 200 "a validator approves the new version"
+assert_body '.status == "current" and .user_last_modified.id == 2' "the approval is recorded"
+
+request GET "${BASE}/translations/1"
+assert_status 200 "the previous current row is still readable"
+assert_body '.status == "old"' "the previous current row is preserved as old"
+
+request PATCH "${BASE}/translations/2" translator '{"status":"current"}'
+assert_status 200 "a validator approves the seeded waiting suggestion"
+
+request PATCH "${BASE}/translations/${STRANGER_TRANSLATION_ID}" stranger '{"status":"rejected"}'
+assert_status 200 "the author may withdraw their own suggestion"
+assert_body '.status == "rejected"' "the suggestion is withdrawn"
+
+request PATCH "${BASE}/translations/3" stranger '{"status":"rejected"}'
+assert_status 403 "judging someone else's translation needs the approve right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request PATCH "${BASE}/translations/3" '' '{"status":"rejected"}'
+assert_status 401 "an anonymous status change is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PATCH "${BASE}/translations/999999" translator '{"status":"rejected"}'
+assert_status 404 "an unknown translation is a 404"
+assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
+
+request PATCH "${BASE}/translations/2" translator
+assert_status 400 "the status argument is required"
+assert_error_code 'rest_missing_callback_param' "error code is rest_missing_callback_param"
+
+request PATCH "${BASE}/translations/2" translator '{"status":"old"}'
+assert_status 400 "old is not a requestable status"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PATCH "${BASE}/translations/2" translator '{"status":"rejected","translations":["Neu"]}'
+assert_status 400 "the translations argument points at the submit endpoint"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
 echo "Pagination errors"

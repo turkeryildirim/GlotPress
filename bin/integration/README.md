@@ -37,11 +37,14 @@ docker compose -f bin/integration/docker-compose.yml down
 | Project | `integration` — "Integration", active |
 | Child project | `integration/child` |
 | Translation set | `de`, slug `default` |
-| Originals | "Hello world" (priority high), "Goodbye world", "Settings" |
+| Originals | "Hello world" (priority high), "Goodbye world", "Settings", "Hello %s" (carries a placeholder, so warning and error validation can be exercised) |
 | Translations | one `current`, one `waiting`, one `fuzzy` |
 | Glossary | "Integration glossary" with one entry, `world` → `Welt` |
 
 The seed script is idempotent: running it twice does nothing the second time.
+
+The smoke tests' write checks mutate the seeded data, so a fully green run needs freshly
+seeded data: `bin/integration/setup.sh --reset` before `bin/integration/smoke.sh`.
 
 ## What the smoke tests cover
 

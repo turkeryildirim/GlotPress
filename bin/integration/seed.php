@@ -120,7 +120,9 @@ if ( ! $set ) {
 
 $original_ids = array();
 
-foreach ( array( 'Hello world', 'Goodbye world', 'Settings' ) as $index => $string ) {
+// The last original carries a placeholder, so the smoke tests can exercise warning and
+// error validation over HTTP.
+foreach ( array( 'Hello world', 'Goodbye world', 'Settings', 'Hello %s' ) as $index => $string ) {
 	$original = GP::$original->create(
 		array(
 			'project_id' => $project->id,
