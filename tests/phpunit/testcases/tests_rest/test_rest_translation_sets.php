@@ -385,7 +385,7 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 	 * Sad path: an unsupported method is a route error.
 	 */
 	public function test_unsupported_method_returns_rest_no_route() {
-		$response = $this->dispatch( 'POST', '/translation-sets' );
+		$response = $this->dispatch( 'PUT', '/translation-sets' );
 
 		$this->assertStatus( 404, $response );
 		$this->assertErrorCode( 'rest_no_route', $response );
@@ -402,5 +402,400 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'project_id', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'percent_translated', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'project_id', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Creates a user with the write right on the given projects and makes them the
+	 * current one.
+	 *
+	 * @param int[] $project_ids The projects the user may write to.
+	 * @return int The user ID.
+	 */
+	private function act_as_writer_of( $project_ids ) {
+		$user_id = $this->factory->user->create();
+
+		foreach ( (array) $project_ids as $project_id ) {
+			GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'write',
+					'object_type' => 'project',
+					'object_id'   => $project_id,
+				)
+			);
+		}
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A writer of the project creates a set.
+	 */
+	public function test_post_item_creates_a_set() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/translation-sets/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( (int) $project->id, $data['project_id'] );
+		$this->assertSame( 'de', $data['locale'] );
+		$this->assertSame( 'German', $data['name'] );
+		$this->assertSame( 'default', $data['slug'] );
+
+		$stored = GP::$translation_set->get( $data['id'] );
+
+		$this->assertSame( 'German', $stored->name );
+	}
+
+	/**
+	 * The sent name and slug are used instead of the defaults.
+	 */
+	public function test_post_item_honours_the_sent_name_and_slug() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'name'       => 'Deutsch (Sie)',
+				'slug'       => 'formal',
+			)
+		)->get_data();
+
+		$this->assertSame( 'Deutsch (Sie)', $data['name'] );
+		$this->assertSame( 'formal', $data['slug'] );
+	}
+
+	/**
+	 * Sad path: a project and locale can have only one set per slug.
+	 */
+	public function test_post_item_rejects_duplicate_sets() {
+		$project = $this->factory->project->create();
+		$this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'slug'       => 'default',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation_set', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not create sets.
+	 */
+	public function test_post_item_requires_authentication() {
+		$project = $this->factory->project->create();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: a validator of a set may not create sets in its project.
+	 */
+	public function test_post_item_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_post_item_unknown_project_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => 999999,
+				'locale'     => 'de',
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the locale must exist. Argument validation reports it in the
+	 * WordPress-standard shape, with the detail under `data.params`.
+	 */
+	public function test_post_item_rejects_unknown_locales() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets',
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'zzz',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertArrayHasKey( 'locale', $response->get_data()['data']['params'] );
+	}
+
+	/**
+	 * A PATCH changes only the sent keys.
+	 */
+	public function test_patch_item_updates_only_the_sent_keys() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'name'       => 'German',
+				'slug'       => 'default',
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$data = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'name' => 'Deutsch' ) )->get_data();
+
+		$this->assertSame( 'Deutsch', $data['name'] );
+		$this->assertSame( 'default', $data['slug'] );
+		$this->assertSame( 'de', $data['locale'] );
+	}
+
+	/**
+	 * Sad path: a slug collision within the project and locale is a 409.
+	 */
+	public function test_patch_item_rejects_slug_collisions() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'slug'       => 'default',
+			)
+		);
+		$this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+				'slug'       => 'formal',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'slug' => 'formal' ) );
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation_set', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not edit.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'name' => 'X' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: editing needs the write right on the set's project.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'name' => 'X' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/999999', array( 'name' => 'X' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Deleting a set takes its translations and glossary with it.
+	 */
+	public function test_delete_item_deletes_the_set_and_its_contents() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id, 'locale' => 'de' ) );
+
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'status'     => '+active',
+			)
+		);
+		$this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Hallo',
+			)
+		);
+		GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/translation-sets/' . $set->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$translation_set->get( $set->id ) );
+		$this->assertSame( array(), GP::$translation->find_many( array( 'translation_set_id' => $set->id ) ) );
+		$this->assertFalse( GP::$glossary->by_set_id( $set->id ) );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$response = $this->dispatch( 'DELETE', '/translation-sets/' . $set->id );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: deleting needs the delete right on the set's project.
+	 */
+	public function test_delete_item_forbids_users_without_the_right() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		// The write right does not include deleting.
+		$this->act_as_writer_of( array( $set->project_id ) );
+
+		$response = $this->dispatch( 'DELETE', '/translation-sets/' . $set->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/translation-sets/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Creates a GlotPress admin and makes them the current user.
+	 *
+	 * @return int The user ID.
+	 */
+	private function act_as_admin() {
+		$user_id = $this->factory->user->create_admin();
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * OPTIONS documents the write arguments.
+	 */
+	public function test_write_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/translation-sets' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'POST', $methods );
+		$this->assertArrayHasKey( 'project_id', $methods['POST']['args'] );
+		$this->assertArrayHasKey( 'locale', $methods['POST']['args'] );
+
+		$data = $this->dispatch( 'OPTIONS', '/translation-sets/1' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'PATCH', $methods );
+		$this->assertArrayHasKey( 'name', $methods['PATCH']['args'] );
+		$this->assertArrayNotHasKey( 'project_id', $methods['PATCH']['args'] );
 	}
 }
