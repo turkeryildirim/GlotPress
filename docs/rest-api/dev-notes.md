@@ -679,8 +679,18 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
   environment — it returns the namespace, every route with its arguments, and `_links`), so a
   separate namespace index endpoint would only duplicate the core index. The endpoint is not
   implemented and the route table stays one shorter than the original 59.
+- **TS-06 dropped:** `GET /translation-sets/{id}` already returns every count (`current`,
+  `waiting`, `fuzzy`, `changesrequested`, `untranslated`, `warnings`, `all`) plus
+  `percent_translated` and `last_modified`. A stats-only sub-route would repeat the same
+  numbers with no added value. Agreed with the product owner.
+- **PRJ-06 dropped:** the only non-redundant form — a project-wide aggregate over all of a
+  project's sets — was not wanted, and a per-set breakdown already exists as
+  `GET /translation-sets?project_id={id}`. Agreed with the product owner.
 - **Locale ordering** (`GET /locales`): sorts by `english_name`, slug as tiebreaker — the
   legacy page's order, made total so pagination is stable.
+
+With SYS-01, TS-06 and PRJ-06 dropped, the read API is 26 `GET` endpoints and the whole spec
+is 56 endpoints.
 
 ### `GET /meta`, `PUT /meta` (SYS-03, SYS-04)
 
