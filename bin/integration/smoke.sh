@@ -1015,6 +1015,47 @@ assert_status 404 "the glossary is gone"
 assert_error_code 'glotpress_glossary_not_found' "error code is glotpress_glossary_not_found"
 
 echo
+echo "PATCH /originals and POST /originals/batch"
+request PATCH "${BASE}/originals/2" admin '{"priority":1}'
+assert_status 200 "a writer raises an original's priority"
+assert_body '.id == 2 and .priority == 1' "the priority is changed"
+
+request PATCH "${BASE}/originals/2" translator '{"priority":0}'
+assert_status 403 "a validator may not write originals"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request PATCH "${BASE}/originals/2" '' '{"priority":0}'
+assert_status 401 "an anonymous edit is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request PATCH "${BASE}/originals/2" admin '{"priority":5}'
+assert_status 400 "an unknown priority is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PATCH "${BASE}/originals/999999" admin '{"priority":1}'
+assert_status 404 "an unknown original is a 404"
+assert_error_code 'glotpress_original_not_found' "error code is glotpress_original_not_found"
+
+request POST "${BASE}/originals/batch" admin '{"project_id":1,"ids":[1,2,3,4],"priority":0}'
+assert_status 200 "the batch is accepted"
+assert_body '.results | length == 4 and all(.[]; .result == "ok" and .priority == 0)' "every seeded original is updated"
+
+request POST "${BASE}/originals/batch" admin '{"project_id":1,"ids":[999999],"priority":1}'
+assert_body '.results[0].result == "not_found"' "an unknown ID is reported"
+
+request POST "${BASE}/originals/batch" admin '{"project_id":1,"ids":[1],"priority":5}'
+assert_status 400 "the batch rejects an unknown priority"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/originals/batch" translator '{"project_id":1,"ids":[1],"priority":1}'
+assert_status 403 "the batch needs the write right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request POST "${BASE}/originals/batch" '' '{"project_id":1,"ids":[1],"priority":1}'
+assert_status 401 "an anonymous batch is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
