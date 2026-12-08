@@ -821,8 +821,9 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		// The request's CSV text goes through a temp file, like the legacy import's upload;
-		// WP_Filesystem is not loaded for REST requests.
-		$file = wp_tempnam( 'glossary-import' );
+		// WP_Filesystem is not loaded for REST requests and wp_tempnam() is an admin-only
+		// helper, so the plain temp-file API is used.
+		$file = tempnam( get_temp_dir(), 'gp-glossary-import' );
 
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 		if ( ! $file || false === file_put_contents( $file, (string) $request->get_param( 'content' ) ) ) {
@@ -1012,11 +1013,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 				);
 			}
 
-			$url      = gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), array( 'glossary', '-export' ) );
+			$url      = home_url( gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), array( 'glossary', '-export' ) ) );
 			$filename = sprintf( '%s-%s-glossary.csv', str_replace( '/', '-', $project->path ), $set->locale );
 		} else {
 			// A locale glossary exports through the languages route.
-			$url      = gp_url( gp_url_join( 'languages', $set->locale, $set->slug, 'glossary', '-export' ) );
+			$url      = home_url( gp_url( gp_url_join( 'languages', $set->locale, $set->slug, 'glossary', '-export' ) ) );
 			$filename = sprintf( '%s-glossary.csv', $set->locale );
 		}
 

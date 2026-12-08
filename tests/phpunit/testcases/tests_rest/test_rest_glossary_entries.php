@@ -1253,7 +1253,8 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'csv', $data['format'] );
 		$this->assertSame( 'export-project-de-glossary.csv', $data['filename'] );
-		$this->assertStringEndsWith( '/projects/export-project/de/default/glossary/-export', $data['url'] );
+		// The trailing slash depends on the permalink structure, so accept both forms.
+		$this->assertMatchesRegularExpression( '#/projects/export-project/de/default/glossary/-export/?$#', $data['url'] );
 	}
 
 	/**
@@ -1272,7 +1273,7 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'csv', $data['format'] );
 		$this->assertSame( 'de-glossary.csv', $data['filename'] );
-		$this->assertStringEndsWith( '/languages/de/default/glossary/-export', $data['url'] );
+		$this->assertMatchesRegularExpression( '#/languages/de/default/glossary/-export/?$#', $data['url'] );
 	}
 
 	/**
