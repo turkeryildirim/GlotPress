@@ -49,6 +49,12 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 					'permission_callback' => '__return_true',
 					'args'                => $this->get_collection_params(),
 				),
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'create_item' ),
+					'permission_callback' => array( $this, 'check_create_permission' ),
+					'args'                => $this->get_create_params(),
+				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
 		);
@@ -61,6 +67,24 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
 					'permission_callback' => '__return_true',
+					'args'                => array(
+						'id' => array(
+							'description' => __( 'Unique identifier for the glossary.', 'glotpress' ),
+							'type'        => 'integer',
+							'required'    => true,
+						),
+					),
+				),
+				array(
+					'methods'             => 'PATCH',
+					'callback'            => array( $this, 'update_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
+					'args'                => $this->get_update_params(),
+				),
+				array(
+					'methods'             => 'DELETE',
+					'callback'            => array( $this, 'delete_item' ),
+					'permission_callback' => array( $this, 'check_delete_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the glossary.', 'glotpress' ),
@@ -263,6 +287,390 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
+	}
+
+	/**
+	 * Retrieves the arguments of the create endpoint.
+	 *
+	 * A glossary is created either for a named translation set, or as the locale glossary
+	 * of a locale — the second resolves or creates the virtual locale set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_create_params() {
+		return array(
+			'translation_set_id' => array(
+				'description'       => __( 'Translation set to create the glossary for. Required unless `locale` with `scope=locale` is used.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'locale'             => array(
+				'description'       => __( 'Locale to create the locale glossary of. Requires `scope=locale`.', 'glotpress' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => array( $this, 'validate_locale' ),
+			),
+			'scope'              => array(
+				'description'       => __( 'Must be `locale` when `locale` is used.', 'glotpress' ),
+				'type'              => 'string',
+				'enum'              => array( 'locale' ),
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'description'        => array(
+				'description'       => __( 'Description of the glossary.', 'glotpress' ),
+				'type'              => 'string',
+				'default'           => '',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the update endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_update_params() {
+		return array(
+			'id'          => array(
+				'description' => __( 'Unique identifier for the glossary.', 'glotpress' ),
+				'type'        => 'integer',
+				'required'    => true,
+			),
+			'description' => array(
+				'description'       => __( 'Description of the glossary.', 'glotpress' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Validates the locale argument: it must exist in the GlotPress locale registry.
+	 *
+	 * Core wraps the error into the WordPress-standard argument shape, with the detail under
+	 * `data.params`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $locale The locale slug.
+	 * @return true|WP_Error True when valid, an error otherwise.
+	 */
+	public function validate_locale( $locale ) {
+		if ( GP_Locales::by_slug( (string) $locale ) ) {
+			return true;
+		}
+
+		return new WP_Error(
+			'glotpress_invalid_locale',
+			__( 'The requested locale does not exist.', 'glotpress' ),
+			array( 'status' => 400 )
+		);
+	}
+
+	/**
+	 * Checks whether the current user may create a glossary.
+	 *
+	 * A set glossary needs the approve right on the set; the locale glossary needs the
+	 * validator right for the locale, which is what the legacy locale glossary creation
+	 * checks through `gp_can_create_locale_glossary()`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_create_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$set_id = $request->get_param( 'translation_set_id' );
+		$locale = $request->get_param( 'locale' );
+
+		// An unresolvable combination defers to the callback, which reports the 400.
+		if ( ( null === $set_id || ! is_numeric( $set_id ) ) && null === $locale ) {
+			return true;
+		}
+
+		if ( null !== $locale && null !== $set_id ) {
+			return true;
+		}
+
+		if ( null !== $set_id ) {
+			$set = GP::$translation_set->get( (int) $set_id );
+
+			if ( ! $set ) {
+				return $this->not_found_error(
+					'translation_set',
+					__( 'Invalid translation set ID.', 'glotpress' )
+				);
+			}
+
+			return $this->check_permission( 'approve', 'translation-set', (int) $set->id );
+		}
+
+		if ( ! gp_can_create_locale_glossary( (string) $locale, 'default' ) ) {
+			return new WP_Error(
+				'glotpress_cannot_create_locale_glossary',
+				__( 'You are not allowed to do that.', 'glotpress' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		return true;
+	}
+
+	/**
+	 * Checks whether the current user may edit a glossary.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_update_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'approve', 'translation-set', (int) $glossary->translation_set_id );
+	}
+
+	/**
+	 * Checks whether the current user may delete a glossary.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_delete_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'delete', 'translation-set', (int) $glossary->translation_set_id );
+	}
+
+	/**
+	 * Creates a glossary.
+	 *
+	 * Either for a named translation set, like the legacy add form, or as the locale
+	 * glossary of a locale, like the legacy locale glossary creation — which resolves or
+	 * creates the virtual locale set first.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function create_item( $request ) {
+		$set_id = $request->get_param( 'translation_set_id' );
+		$locale = $request->get_param( 'locale' );
+
+		if ( null !== $set_id && null !== $locale ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'Send either translation_set_id, or locale with scope=locale, not both.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		if ( null === $set_id && null === $locale ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'Either translation_set_id, or locale with scope=locale, is required.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		if ( null !== $set_id ) {
+			$set = GP::$translation_set->get( (int) $set_id );
+
+			if ( ! $set ) {
+				return $this->not_found_error(
+					'translation_set',
+					__( 'Invalid translation set ID.', 'glotpress' )
+				);
+			}
+		} else {
+			$locale_object = GP_Locales::by_slug( (string) $locale );
+
+			if ( ! $locale_object ) {
+				return new WP_Error(
+					'glotpress_invalid_locale',
+					__( 'The requested locale does not exist.', 'glotpress' ),
+					array( 'status' => 400 )
+				);
+			}
+
+			// The locale glossary lives on the virtual locale project (id 0).
+			$set = GP::$translation_set->by_project_id_slug_and_locale( 0, 'default', $locale_object->slug );
+
+			if ( ! $set ) {
+				$set = GP::$translation_set->create(
+					array(
+						'project_id' => 0,
+						'name'       => $locale_object->english_name,
+						'slug'       => 'default',
+						'locale'     => $locale_object->slug,
+					)
+				);
+			}
+
+			if ( ! $set ) {
+				return new WP_Error(
+					'glotpress_glossary_storage_failed',
+					__( 'Error in creating the locale glossary!', 'glotpress' ),
+					array( 'status' => 500 )
+				);
+			}
+		}
+
+		if ( GP::$glossary->by_set_id( $set->id ) ) {
+			return new WP_Error(
+				'glotpress_duplicate_glossary',
+				__( 'The glossary for this translation set already exists.', 'glotpress' ),
+				array( 'status' => 409 )
+			);
+		}
+
+		$glossary = GP::$glossary->create_and_select(
+			array(
+				'translation_set_id' => $set->id,
+				'description'        => (string) $request->get_param( 'description' ),
+			)
+		);
+
+		if ( ! $glossary ) {
+			return new WP_Error(
+				'glotpress_glossary_storage_failed',
+				__( 'Error in creating glossary!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$response = rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
+		$response->set_status( 201 );
+		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $glossary->id ) );
+
+		return $response;
+	}
+
+	/**
+	 * Updates a glossary's description.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function update_item( $request ) {
+		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		if ( null !== $request->get_param( 'description' ) ) {
+			$glossary->description = (string) $request->get_param( 'description' );
+		}
+
+		$saved = $glossary->validate() ? $glossary->save() : false;
+
+		if ( null === $saved || false === $saved ) {
+			return new WP_Error(
+				'glotpress_glossary_storage_failed',
+				__( 'Error in saving glossary!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
+	}
+
+	/**
+	 * Deletes a glossary, with its entries.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function delete_item( $request ) {
+		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
+
+		if ( ! $glossary ) {
+			return $this->not_found_error(
+				'glossary',
+				__( 'Invalid glossary ID.', 'glotpress' )
+			);
+		}
+
+		if ( ! $glossary->delete() ) {
+			return new WP_Error(
+				'glotpress_glossary_storage_failed',
+				__( 'Error deleting glossary!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return new WP_REST_Response( null, 204 );
+	}
+
+	/**
+	 * Fetches a glossary by ID.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $id The glossary ID.
+	 * @return GP_Glossary|false The glossary, or false when it does not exist.
+	 */
+	protected function get_glossary( $id ) {
+		return $id > 0 ? GP::$glossary->get( $id ) : false;
 	}
 
 	/**

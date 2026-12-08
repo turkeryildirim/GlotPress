@@ -378,7 +378,7 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 	 * Sad path: an unsupported method is a route error.
 	 */
 	public function test_unsupported_method_returns_rest_no_route() {
-		$response = $this->dispatch( 'POST', '/glossaries' );
+		$response = $this->dispatch( 'PUT', '/glossaries' );
 
 		$this->assertStatus( 404, $response );
 		$this->assertErrorCode( 'rest_no_route', $response );
@@ -395,5 +395,390 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'translation_set_id', $data['schema']['properties'] );
 		$this->assertArrayHasKey( 'scope', $data['endpoints'][0]['args'] );
 		$this->assertArrayHasKey( 'effective', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Creates a validator for a set and makes them the current one.
+	 *
+	 * @param GP_Translation_Set $set The translation set.
+	 * @return int The user ID.
+	 */
+	private function act_as_validator( $set ) {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => $set->project_id,
+				'locale_slug' => $set->locale,
+				'set_slug'    => $set->slug,
+			)
+		);
+
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * A validator creates a glossary for a set.
+	 */
+	public function test_post_item_creates_a_glossary() {
+		list( , $set ) = $this->project_set();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'translation_set_id' => $set->id,
+				'description'        => 'A new glossary.',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertStringEndsWith( '/glossaries/' . $response->get_data()['id'], $response->get_headers()['Location'] );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $set->id, $data['translation_set_id'] );
+		$this->assertSame( 'A new glossary.', $data['description'] );
+
+		$stored = GP::$glossary->get( $data['id'] );
+
+		$this->assertSame( 'A new glossary.', $stored->description );
+	}
+
+	/**
+	 * A validator of the locale creates the locale glossary, with its virtual set.
+	 */
+	public function test_post_item_creates_a_locale_glossary() {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => 0,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'locale' => 'de',
+				'scope'  => 'locale',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+
+		$data = $response->get_data();
+
+		// The virtual locale set was created for the glossary.
+		$set = GP::$translation_set->get( $data['translation_set_id'] );
+
+		$this->assertSame( 0, (int) $set->project_id );
+		$this->assertSame( 'de', $set->locale );
+		$this->assertSame( 'German', $set->name );
+	}
+
+	/**
+	 * A locale that already has a glossary answers 409.
+	 */
+	public function test_post_item_rejects_a_duplicate_locale_glossary() {
+		$user_id = $this->factory->user->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'approve',
+				'project_id'  => 0,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'locale' => 'de',
+				'scope'  => 'locale',
+			)
+		);
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'locale' => 'de',
+				'scope'  => 'locale',
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_glossary', $response );
+	}
+
+	/**
+	 * Sad path: the two creation modes cannot be combined.
+	 */
+	public function test_post_item_rejects_both_modes() {
+		list( , $set ) = $this->project_set();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'translation_set_id' => $set->id,
+				'locale'             => 'de',
+				'scope'              => 'locale',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: a scope without a locale makes no sense.
+	 */
+	public function test_post_item_rejects_a_scope_without_a_locale() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/glossaries', array( 'scope' => 'locale' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not create glossaries.
+	 */
+	public function test_post_item_requires_authentication() {
+		list( , $set ) = $this->project_set();
+
+		$response = $this->dispatch( 'POST', '/glossaries', array( 'translation_set_id' => $set->id ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: creating needs the approve right on the set.
+	 */
+	public function test_post_item_forbids_users_without_the_right() {
+		list( , $set ) = $this->project_set();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'POST', '/glossaries', array( 'translation_set_id' => $set->id ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: a validator of one project is not a validator of the locale.
+	 */
+	public function test_post_item_forbids_project_validators_from_locale_glossaries() {
+		list( , $set ) = $this->project_set();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossaries',
+			array(
+				'locale' => 'de',
+				'scope'  => 'locale',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_cannot_create_locale_glossary', $response );
+	}
+
+	/**
+	 * Sad path: an unknown set is a 404.
+	 */
+	public function test_post_item_unknown_set_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/glossaries', array( 'translation_set_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * A validator changes the description.
+	 */
+	public function test_patch_item_updates_the_description() {
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch( 'PATCH', '/glossaries/' . $glossary->id, array( 'description' => 'Updated.' ) )->get_data();
+
+		$this->assertSame( 'Updated.', $data['description'] );
+		$this->assertSame( 'Updated.', GP::$glossary->get( $glossary->id )->description );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not edit.
+	 */
+	public function test_patch_item_requires_authentication() {
+		$response = $this->dispatch( 'PATCH', '/glossaries/1', array( 'description' => 'X' ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: editing needs the approve right on the glossary's set.
+	 */
+	public function test_patch_item_forbids_users_without_the_right() {
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'PATCH', '/glossaries/' . $glossary->id, array( 'description' => 'X' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_patch_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/glossaries/999999', array( 'description' => 'X' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * Deleting a glossary takes its entries with it.
+	 */
+	public function test_delete_item_deletes_the_glossary_and_its_entries() {
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		GP::$glossary_entry->create(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'world',
+				'translation'    => 'Welt',
+				'part_of_speech' => 'noun',
+				'comment'        => '',
+				'last_edited_by' => 1,
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'DELETE', '/glossaries/' . $glossary->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertNull( $response->get_data() );
+		$this->assertFalse( GP::$glossary->get( $glossary->id ) );
+		$this->assertSame( array(), GP::$glossary_entry->by_glossary_id( $glossary->id ) );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not delete.
+	 */
+	public function test_delete_item_requires_authentication() {
+		$response = $this->dispatch( 'DELETE', '/glossaries/1' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: deleting needs the delete right on the glossary's set.
+	 */
+	public function test_delete_item_forbids_users_without_the_right() {
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		// The approve right does not include deleting.
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'DELETE', '/glossaries/' . $glossary->id );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_delete_item_unknown_id_returns_not_found() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'DELETE', '/glossaries/999999' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * Creates a GlotPress admin and makes them the current user.
+	 *
+	 * @return int The user ID.
+	 */
+	private function act_as_admin() {
+		$user_id = $this->factory->user->create_admin();
+		wp_set_current_user( $user_id );
+
+		return $user_id;
+	}
+
+	/**
+	 * OPTIONS documents the write arguments.
+	 */
+	public function test_write_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/glossaries' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'POST', $methods );
+		$this->assertArrayHasKey( 'translation_set_id', $methods['POST']['args'] );
+		$this->assertArrayHasKey( 'locale', $methods['POST']['args'] );
+		$this->assertArrayHasKey( 'scope', $methods['POST']['args'] );
+
+		$data = $this->dispatch( 'OPTIONS', '/glossaries/1' )->get_data();
+
+		$methods = array();
+		foreach ( $data['endpoints'] as $endpoint ) {
+			foreach ( $endpoint['methods'] as $method ) {
+				$methods[ $method ] = $endpoint;
+			}
+		}
+
+		$this->assertArrayHasKey( 'PATCH', $methods );
+		$this->assertArrayHasKey( 'description', $methods['PATCH']['args'] );
 	}
 }
