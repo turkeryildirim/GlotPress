@@ -884,4 +884,420 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'term', $methods['PATCH']['args'] );
 		$this->assertArrayNotHasKey( 'glossary_id', $methods['PATCH']['args'] );
 	}
+
+	/**
+	 * Builds CSV content for the glossary import.
+	 *
+	 * @param string $locale The locale the header row names.
+	 * @param array  $rows   Data rows; null writes a blank line.
+	 * @return string The CSV text.
+	 */
+	private function csv_content( $locale, $rows ) {
+		$file = $this->csv_file( $locale, $rows );
+
+		$content = file_get_contents( $file );
+		unlink( $file );
+
+		return $content;
+	}
+
+	/**
+	 * Builds a CSV file for the glossary import.
+	 *
+	 * @param string $locale The locale the header row names.
+	 * @param array  $rows   Data rows; null writes a blank line.
+	 * @return string The file path.
+	 */
+	private function csv_file( $locale, $rows ) {
+		$file = wp_tempnam( 'gp-test-glossary' );
+		$f    = fopen( $file, 'w' );
+
+		fputcsv( $f, array( 'en', $locale, 'pos', 'description' ), ',', '"', '' );
+
+		foreach ( $rows as $row ) {
+			if ( null === $row ) {
+				fwrite( $f, "\n" );
+			} else {
+				fputcsv( $f, $row, ',', '"', '' );
+			}
+		}
+
+		fclose( $f );
+
+		return $file;
+	}
+
+	/**
+	 * The import adds every valid row.
+	 */
+	public function test_import_items_adds_entries() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content(
+					$set->locale,
+					array(
+						array( 'house', 'Haus', 'noun', '' ),
+						array( 'glossary', 'Glossar', 'noun', 'A note' ),
+					)
+				),
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $glossary->id, $data['glossary_id'] );
+		$this->assertSame( 2, $data['imported'] );
+		$this->assertSame( 0, $data['invalid'] );
+		$this->assertSame( 0, $data['existing'] );
+		$this->assertSame( array(), $data['errors'] );
+
+		$entries = GP::$glossary_entry->by_glossary_id( $glossary->id );
+
+		$this->assertCount( 2, $entries );
+		$this->assertSame( get_current_user_id(), (int) $entries[0]->last_edited_by );
+	}
+
+	/**
+	 * The report counts invalid and existing rows and identifies the invalid ones.
+	 */
+	public function test_import_items_reports_invalid_and_existing_rows() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		GP::$glossary_entry->create(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'existing',
+				'translation'    => 'vorhanden',
+				'part_of_speech' => 'noun',
+				'comment'        => '',
+				'last_edited_by' => 1,
+			)
+		);
+
+		$data = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content(
+					$set->locale,
+					array(
+						array( 'house', 'Haus', 'noun', '' ),
+						array( 'existing', 'vorhanden', 'noun', '' ),
+						array( 'broken', 'kaputt', 'banana', '' ),
+						array( '', 'leer', 'noun', '' ),
+					)
+				),
+			)
+		)->get_data();
+
+		$this->assertSame( 1, $data['imported'] );
+		$this->assertSame( 1, $data['existing'] );
+		$this->assertSame( 2, $data['invalid'] );
+		$this->assertSame(
+			array(
+				array( 'term' => 'broken', 'row' => 4 ),
+				array( 'term' => null, 'row' => 5 ),
+			),
+			$data['errors']
+		);
+	}
+
+	/**
+	 * The import unescapes values the export prefixed against formulas.
+	 */
+	public function test_import_items_unescapes_formula_values() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content( $set->locale, array( array( "\t=danger", "\t+plus", 'noun', '' ) ) ),
+			)
+		);
+
+		$entries = GP::$glossary_entry->by_glossary_id( $glossary->id );
+
+		$this->assertSame( '=danger', $entries[0]->term );
+		$this->assertSame( '+plus', $entries[0]->translation );
+	}
+
+	/**
+	 * Blank lines are skipped and rows with extra columns are invalid.
+	 */
+	public function test_import_items_skips_blank_lines_and_reports_extra_columns() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content(
+					$set->locale,
+					array(
+						array( 'house', 'Haus', 'noun', '' ),
+						null,
+						array( 'wide', 'breit', 'noun', '', 'fifth column' ),
+					)
+				),
+			)
+		)->get_data();
+
+		$this->assertSame( 1, $data['imported'] );
+		$this->assertSame( 1, $data['invalid'] );
+		$this->assertSame( array( array( 'term' => 'wide', 'row' => 4 ) ), $data['errors'] );
+	}
+
+	/**
+	 * Sad path: the header row must name the glossary's locale.
+	 */
+	public function test_import_items_rejects_a_header_for_another_locale() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content( 'fr', array( array( 'maison', 'Haus', 'noun', '' ) ) ),
+			)
+		);
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_import_failed', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not import.
+	 */
+	public function test_import_items_requires_authentication() {
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => 1,
+				'content'     => 'en,de,pos,description',
+			)
+		);
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: importing needs the approve right.
+	 */
+	public function test_import_items_forbids_users_without_the_right() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => 'en,de,pos,description',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_import_items_unknown_glossary_returns_not_found() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => 999999,
+				'content'     => 'en,de,pos,description',
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the content argument is required.
+	 */
+	public function test_import_items_rejects_missing_content() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch( 'POST', '/glossary-entries/import', array( 'glossary_id' => 1 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_missing_callback_param', $response );
+	}
+
+	/**
+	 * The file import runs the same parser as the JSON import.
+	 */
+	public function test_import_items_from_file_uses_the_same_parser() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$file = $this->csv_file( $set->locale, array( array( 'house', 'Haus', 'noun', '' ) ) );
+
+		// The REST server reads the upload into the request's file parameters, which
+		// rest_do_request() does not populate from $_FILES.
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/glossary-entries/import-file' );
+		$request->set_param( 'glossary_id', $glossary->id );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'glossary.csv',
+					'type'     => 'text/csv',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => filesize( $file ),
+				),
+			)
+		);
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 1, $response->get_data()['imported'] );
+	}
+
+	/**
+	 * Sad path: the file import requires an uploaded file.
+	 */
+	public function test_import_items_from_file_requires_a_file() {
+		list( , , $glossary ) = $this->project_glossary();
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import-file',
+			array( 'glossary_id' => $glossary->id )
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * The export returns every entry of the glossary.
+	 */
+	public function test_export_items_returns_every_entry() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->make_entry( $glossary, array( 'term' => 'zulu' ) );
+		$this->make_entry( $glossary, array( 'term' => 'alpha' ) );
+
+		$response = $this->dispatch( 'GET', '/glossary-entries/export', array( 'glossary_id' => $glossary->id ) );
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertCount( 2, $data );
+		$this->assertSame( array( 'alpha', 'zulu' ), wp_list_pluck( $data, 'term' ) );
+
+		foreach ( array( 'term', 'translation', 'part_of_speech', 'comment', 'date_modified' ) as $field ) {
+			$this->assertArrayHasKey( $field, $data[0] );
+		}
+
+		$this->assertArrayNotHasKey( 'last_edited_by', $data[0] );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_export_items_unknown_glossary_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/glossary-entries/export', array( 'glossary_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * The export download URL of a project glossary is the legacy project route.
+	 */
+	public function test_export_file_item_returns_the_project_download_url() {
+		$project = $this->factory->project->create( array( 'name' => 'Export', 'slug' => 'export-project' ) );
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+
+		$data = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => $glossary->id ) )->get_data();
+
+		$this->assertSame( 'csv', $data['format'] );
+		$this->assertSame( 'export-project-de-glossary.csv', $data['filename'] );
+		$this->assertStringEndsWith( '/projects/export-project/de/default/glossary/-export', $data['url'] );
+	}
+
+	/**
+	 * The export download URL of a locale glossary is the legacy languages route.
+	 */
+	public function test_export_file_item_returns_the_locale_download_url() {
+		$locale_set = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'      => 'de',
+			)
+		);
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $locale_set->id ) );
+
+		$data = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => $glossary->id ) )->get_data();
+
+		$this->assertSame( 'csv', $data['format'] );
+		$this->assertSame( 'de-glossary.csv', $data['filename'] );
+		$this->assertStringEndsWith( '/languages/de/default/glossary/-export', $data['url'] );
+	}
+
+	/**
+	 * Sad path: an unknown glossary is a 404.
+	 */
+	public function test_export_file_item_unknown_glossary_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_glossary_not_found', $response );
+	}
+
+	/**
+	 * OPTIONS documents the import and export arguments.
+	 */
+	public function test_import_export_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/glossary-entries/import' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+		$this->assertArrayHasKey( 'glossary_id', $data['endpoints'][0]['args'] );
+		$this->assertArrayHasKey( 'content', $data['endpoints'][0]['args'] );
+
+		$data = $this->dispatch( 'OPTIONS', '/glossary-entries/export-file' )->get_data();
+
+		$this->assertSame( 'glotpress_glossary_entry_export_file', $data['schema']['title'] );
+		$this->assertArrayHasKey( 'glossary_id', $data['endpoints'][0]['args'] );
+	}
 }
