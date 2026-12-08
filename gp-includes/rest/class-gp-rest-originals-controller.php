@@ -58,6 +58,20 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 
 		register_rest_route(
 			$this->namespace,
+			'/' . $this->rest_base . '/batch',
+			array(
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'batch_items' ),
+					'permission_callback' => array( $this, 'check_batch_permission' ),
+					'args'                => $this->get_batch_params(),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
 				array(
@@ -71,6 +85,12 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 							'required'    => true,
 						),
 					),
+				),
+				array(
+					'methods'             => 'PATCH',
+					'callback'            => array( $this, 'update_item' ),
+					'permission_callback' => array( $this, 'check_update_permission' ),
+					'args'                => $this->get_update_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
@@ -199,6 +219,259 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $original, $request ) );
+	}
+
+	/**
+	 * Retrieves the arguments of the update endpoint.
+	 *
+	 * The original's text and status belong to imports; the editor manages the priority,
+	 * so that is the only writable field.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_update_params() {
+		return array(
+			'id'       => array(
+				'description' => __( 'Unique identifier for the original.', 'glotpress' ),
+				'type'        => 'integer',
+				'required'    => true,
+			),
+			'priority' => array(
+				'description'       => __( 'Priority of the original.', 'glotpress' ),
+				'type'              => 'integer',
+				'enum'              => $this->priority_values(),
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the arguments of the batch endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_batch_params() {
+		return array(
+			'project_id' => array(
+				'description'       => __( 'Project the batch operates on. Originals outside it are reported and never touched.', 'glotpress' ),
+				'type'              => 'integer',
+				'minimum'           => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'ids'        => array(
+				'description'       => __( 'IDs of the originals.', 'glotpress' ),
+				'type'              => 'array',
+				'items'             => array(
+					'type' => 'integer',
+				),
+				'minItems'          => 1,
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+			'priority'   => array(
+				'description'       => __( 'Priority to apply to every original.', 'glotpress' ),
+				'type'              => 'integer',
+				'enum'              => $this->priority_values(),
+				'required'          => true,
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
+		);
+	}
+
+	/**
+	 * Builds the priority enum from the model's priority list.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return int[] The priorities.
+	 */
+	protected function priority_values() {
+		return array_map( 'intval', array_keys( GP::$original->get_static( 'priorities' ) ) );
+	}
+
+	/**
+	 * Checks whether the current user may edit an original.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_update_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$original = $this->get_original( (int) $request->get_param( 'id' ) );
+
+		if ( ! $original || ! $this->can_view( $original ) ) {
+			return $this->not_found_error(
+				'original',
+				__( 'Invalid original ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'write', 'project', (int) $original->project_id );
+	}
+
+	/**
+	 * Checks whether the current user may run a batch on a project's originals.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_batch_permission( $request ) {
+		if ( ! is_user_logged_in() ) {
+			return new WP_Error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
+		}
+
+		$project_id = $request->get_param( 'project_id' );
+
+		if ( null === $project_id || ! is_numeric( $project_id ) ) {
+			return true;
+		}
+
+		if ( ! GP::$project->get( (int) $project_id ) ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		return $this->check_permission( 'write', 'project', (int) $project_id );
+	}
+
+	/**
+	 * Changes an original's priority.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function update_item( $request ) {
+		$original = $this->get_original( (int) $request->get_param( 'id' ) );
+
+		if ( ! $original ) {
+			return $this->not_found_error(
+				'original',
+				__( 'Invalid original ID.', 'glotpress' )
+			);
+		}
+
+		$original->priority = (int) $request->get_param( 'priority' );
+
+		$saved = $original->validate() ? $original->save() : false;
+
+		if ( null === $saved || false === $saved ) {
+			return new WP_Error(
+				'glotpress_original_storage_failed',
+				__( 'Error in saving original!', 'glotpress' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return rest_ensure_response( $this->prepare_item_for_response( $original, $request ) );
+	}
+
+	/**
+	 * Applies one priority to many originals of a project, one result per ID.
+	 *
+	 * The transition is the legacy bulk route's `_bulk_set_priority()`: the priority is
+	 * validated against the model's list, and every original of the named project is
+	 * updated on its own, so one failure does not stop the rest.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function batch_items( $request ) {
+		$project = GP::$project->get( (int) $request->get_param( 'project_id' ) );
+
+		if ( ! $project ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		$priority = (int) $request->get_param( 'priority' );
+
+		$results = array();
+		foreach ( (array) $request->get_param( 'ids' ) as $id ) {
+			$entry = array(
+				'input'  => (string) $id,
+				'id'     => (int) $id,
+				'result' => 'not_found',
+			);
+
+			$original = $this->get_original( (int) $id );
+
+			if ( ! $original ) {
+				$results[] = $entry;
+				continue;
+			}
+
+			if ( (int) $original->project_id !== (int) $project->id ) {
+				$entry['result'] = 'out_of_scope';
+				$results[]       = $entry;
+				continue;
+			}
+
+			$original->priority = $priority;
+
+			$saved = $original->validate() ? $original->save() : false;
+
+			if ( null === $saved || false === $saved ) {
+				$entry['result'] = 'error';
+			} else {
+				$entry['result']   = 'ok';
+				$entry['priority'] = $priority;
+			}
+
+			$results[] = $entry;
+		}
+
+		return rest_ensure_response(
+			array(
+				'project_id' => (int) $project->id,
+				'priority'   => $priority,
+				'results'    => $results,
+			)
+		);
+	}
+
+	/**
+	 * Fetches an original by ID.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $id The original ID.
+	 * @return GP_Original|false The original, or false when it does not exist.
+	 */
+	protected function get_original( $id ) {
+		return $id > 0 ? GP::$original->get( $id ) : false;
 	}
 
 	/**

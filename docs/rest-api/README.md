@@ -2219,3 +2219,97 @@ The response is `204` with no body.
 set page plus the locale glossary button on the languages page, which silently redirected
 when the glossary already existed. The REST pair keeps both flows and their gates and
 answers a duplicate with `409` instead.
+
+### `PATCH /originals/{id}`
+
+Changes an original's priority. The text and status belong to imports, so the priority is
+the only writable field.
+
+**Permission:** the `write` right on the original's project. Hidden originals are a `404`
+for callers without that right, as on the read endpoints.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `priority` | integer | — | **required**. `-2` hidden, `-1` low, `0` normal, `1` high |
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/originals/1' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"priority":1}'
+```
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `rest_missing_callback_param` | `priority` was not sent |
+| `400` | `rest_invalid_param` | The priority is not one of the choices |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right |
+| `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden from the caller |
+
+### `POST /originals/batch`
+
+Applies one priority to many originals of a project, one result per ID. This is the
+editor's bulk priority action.
+
+**Permission:** the `write` right on the project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project_id` | integer | — | **required**. Project the batch operates on. Originals outside it are reported and never touched |
+| `ids` | integer[] | — | **required**. IDs of the originals |
+| `priority` | integer | — | **required**. `-2` hidden, `-1` low, `0` normal, `1` high |
+
+**Example**
+
+```bash
+curl -X POST 'https://example.com/wp-json/glotpress/v1/originals/batch' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"project_id":1,"ids":[1,2,3],"priority":1}'
+```
+
+```json
+{
+  "project_id": 1,
+  "priority": 1,
+  "results": [
+    { "input": "1", "id": 1, "result": "ok", "priority": 1 },
+    { "input": "2", "id": 2, "result": "out_of_scope" },
+    { "input": "3", "id": 3, "result": "not_found" }
+  ]
+}
+```
+
+**Result codes**
+
+| Result | When |
+| --- | --- |
+| `ok` | The priority was applied |
+| `out_of_scope` | The original belongs to another project |
+| `not_found` | The ID names nothing |
+| `error` | The update failed |
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success; per-ID results in the body |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `400` | `rest_invalid_param` | `ids` is empty, or the priority is not one of the choices |
+| `401` | `rest_forbidden` | Not authenticated |
+| `403` | `glotpress_forbidden` | Authenticated without the `write` right |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+
+**Differences from the legacy `/api/` surface:** the legacy bulk action was the editor's
+form post with row IDs. The REST version keeps the priority transitions, takes plain
+original IDs, and reports every ID's outcome instead of only aggregate counts.
