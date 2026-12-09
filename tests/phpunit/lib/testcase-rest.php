@@ -46,8 +46,10 @@ class GP_UnitTestCase_REST extends GP_UnitTestCase {
 
 		global $wp_rest_server;
 
-		$this->server    = new WP_REST_Server();
-		$wp_rest_server  = $this->server;
+		// The spy server records the headers `WP_REST_Server::serve_request()` sends, so the
+		// wire-level contract tests can assert Content-Type and friends.
+		$this->server   = new Spy_REST_Server();
+		$wp_rest_server = $this->server;
 
 		do_action( 'rest_api_init' );
 	}
@@ -91,6 +93,55 @@ class GP_UnitTestCase_REST extends GP_UnitTestCase {
 	 */
 	protected function assertStatus( $expected, $response, $message = '' ) {
 		$this->assertSame( $expected, $response->get_status(), $message );
+	}
+
+	/**
+	 * Serves a request through the full server pipeline.
+	 *
+	 * `dispatch()` returns the response object, which carries the headers the endpoint set
+	 * but not the ones the server adds — `Content-Type` is only applied when a request is
+	 * served. This helper runs `WP_REST_Server::serve_request()`, the code a real HTTP
+	 * request goes through, on the spy server, and returns what went over the wire.
+	 *
+	 * Cookie authentication is not established in the test environment, so this is for the
+	 * public routes; authenticated routes assert their headers on the dispatched response
+	 * instead.
+	 *
+	 * @param string $method HTTP method.
+	 * @param string $route  Route relative to the namespace, e.g. `/projects`.
+	 * @param array  $query  Query parameters.
+	 * @return array The served result: `status`, `headers` and the JSON-decoded `body`.
+	 */
+	protected function serve( $method, $route, $query = array() ) {
+		$request_method = isset( $_SERVER['REQUEST_METHOD'] ) ? $_SERVER['REQUEST_METHOD'] : 'GET';
+		$existing_get   = isset( $_GET ) ? $_GET : array();
+
+		$_SERVER['REQUEST_METHOD'] = $method;
+		$_GET                      = $query;
+
+		$this->server->sent_headers = array();
+		$this->server->sent_body   = '';
+		$this->server->serve_request( '/' . GP_REST_NAMESPACE . $route );
+
+		$_SERVER['REQUEST_METHOD'] = $request_method;
+		$_GET                      = $existing_get;
+
+		return array(
+			'status'  => $this->server->status,
+			'headers' => $this->server->sent_headers,
+			'body'    => json_decode( $this->server->sent_body, true ),
+		);
+	}
+
+	/**
+	 * Asserts the served result has the JSON content type.
+	 *
+	 * @param array  $served  Result from `serve()`.
+	 * @param string $message Optional. Assertion message.
+	 */
+	protected function assertJsonContentType( $served, $message = '' ) {
+		$this->assertArrayHasKey( 'Content-Type', $served['headers'], $message );
+		$this->assertSame( 'application/json; charset=UTF-8', $served['headers']['Content-Type'], $message );
 	}
 
 	/**

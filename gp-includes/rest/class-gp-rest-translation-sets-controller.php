@@ -357,10 +357,9 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_invalid_locale',
-			__( 'The requested locale does not exist.', 'glotpress' ),
-			array( 'status' => 400 )
+			__( 'The requested locale does not exist.', 'glotpress' )
 		);
 	}
 
@@ -373,12 +372,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project_id = $request->get_param( 'project_id' );
@@ -408,12 +405,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$set = $this->get_set( (int) $request->get_param( 'id' ) );
@@ -437,12 +432,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_delete_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$set = $this->get_set( (int) $request->get_param( 'id' ) );
@@ -483,11 +476,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$name   = (string) $request->get_param( 'name' );
 
 		if ( GP::$translation_set->by_project_id_slug_and_locale( $project->id, $slug, $locale->slug ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_duplicate_translation_set',
-				__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' ),
-				array( 'status' => 409 )
+				__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
 			);
+
 		}
 
 		$set = GP::$translation_set->create_and_select(
@@ -500,11 +493,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		);
 
 		if ( ! $set ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_translation_set_storage_failed',
-				__( 'Error in creating translation set!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating translation set!', 'glotpress' )
 			);
+
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
@@ -589,12 +582,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_batch_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project_id = $request->get_param( 'project_id' );
@@ -638,19 +629,19 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$use_locales = null !== $request->get_param( 'locales' );
 
 		if ( $use_locales && null !== $request->get_param( 'sets' ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'Send either locales, or sets, not both.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'Send either locales, or sets, not both.', 'glotpress' )
 			);
+
 		}
 
 		if ( ! $use_locales && null === $request->get_param( 'sets' ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'Either locales, or sets, is required.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'Either locales, or sets, is required.', 'glotpress' )
 			);
+
 		}
 
 		$dry_run = (bool) $request->get_param( 'dry_run' );
@@ -787,11 +778,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			$duplicate = GP::$translation_set->by_project_id_slug_and_locale( (int) $set->project_id, (string) $slug, (string) $set->locale );
 
 			if ( $duplicate && (int) $duplicate->id !== (int) $set->id ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'glotpress_duplicate_translation_set',
-					__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' ),
-					array( 'status' => 409 )
+					__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
 				);
+
 			}
 		}
 
@@ -806,11 +797,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$saved = $set->validate() ? $set->save() : false;
 
 		if ( null === $saved || false === $saved ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_translation_set_storage_failed',
-				__( 'Error in updating translation set!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in updating translation set!', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
@@ -835,27 +826,14 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! $set->delete() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_translation_set_storage_failed',
-				__( 'Error deleting translation set!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error deleting translation set!', 'glotpress' )
 			);
+
 		}
 
 		return new WP_REST_Response( null, 204 );
-	}
-
-	/**
-	 * Retrieves the importable format keys.
-	 *
-	 * The PHP format is export-only, like the legacy import form's format list.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @return string[] The format keys.
-	 */
-	protected function import_format_keys() {
-		return array_values( array_diff( array_keys( GP::$formats ), array( 'php' ) ) );
 	}
 
 	/**
@@ -994,12 +972,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_import_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$id = $request->get_param( 'id' );
@@ -1072,11 +1048,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				unlink( $file );
 			}
 
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_translation_set_storage_failed',
-				__( 'Error in reading the file!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in reading the file!', 'glotpress' )
 			);
+
 		}
 
 		$report = $this->import_from_file( $set, $file, $format, $format_key, (string) $request->get_param( 'status' ) );
@@ -1115,11 +1091,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
 			! is_readable( $file['tmp_name'] )
 		) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded translations file.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The file argument is required and must be an uploaded translations file.', 'glotpress' )
 			);
+
 		}
 
 		// Without the format argument the format is resolved from the file's name, like the
@@ -1128,11 +1104,11 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$format     = gp_get_import_file_format( null === $format_arg ? '' : (string) $format_arg, isset( $file['name'] ) ? (string) $file['name'] : '' );
 
 		if ( ! $format ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_format',
-				__( 'No such format.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'No such format.', 'glotpress' )
 			);
+
 		}
 
 		$format_key = array_search( $format, GP::$formats, true );
@@ -1165,21 +1141,21 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$translations = $format->read_translations_from_file( $file, $project );
 
 		if ( ! $translations ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_import_failed',
-				__( 'Couldn\'t load translations from file!', 'glotpress' ),
-				array( 'status' => 422 )
+				__( 'Couldn\'t load translations from file!', 'glotpress' )
 			);
+
 		}
 
 		$imported = $set->import( $translations, $status );
 
 		if ( false === $imported ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_translation_set_storage_failed',
-				__( 'Error in importing translations!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in importing translations!', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response(
@@ -1279,22 +1255,22 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$locale = GP_Locales::by_slug( $set->locale );
 
 		if ( ! $locale ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_locale',
-				__( 'The requested locale does not exist.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The requested locale does not exist.', 'glotpress' )
 			);
+
 		}
 
 		$format_key = (string) $request->get_param( 'format' );
 		$format     = gp_array_get( GP::$formats, $format_key, null );
 
 		if ( ! $format ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_format',
-				__( 'No such format.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'No such format.', 'glotpress' )
 			);
+
 		}
 
 		/** This filter is documented in gp-includes/routes/translation.php. */
@@ -1308,13 +1284,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$url = home_url( gp_url_project_locale( $project->path, $set->locale, $set->slug . '/export-translations' ) );
 		$url = add_query_arg( 'format', rawurlencode( $format_key ), $url );
 
-		return rest_ensure_response(
-			array(
-				'url'      => $url,
-				'format'   => $format_key,
-				'filename' => $filename,
-			)
-		);
+		return $this->export_file_response( $url, $format_key, $filename );
 	}
 
 	/**
@@ -1413,21 +1383,6 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		}
 
 		return $where;
-	}
-
-	/**
-	 * Creates the error returned for an unknown locale filter.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @return WP_Error The error.
-	 */
-	protected function invalid_locale_error() {
-		return new WP_Error(
-			'glotpress_invalid_locale',
-			__( 'The requested locale does not exist.', 'glotpress' ),
-			array( 'status' => 400 )
-		);
 	}
 
 	/**

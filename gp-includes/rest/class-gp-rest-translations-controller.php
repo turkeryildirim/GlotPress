@@ -465,10 +465,9 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return WP_Error The error.
 	 */
 	public function reject_translations_arg() {
-		return new WP_Error(
+		return gp_rest_error(
 			'rest_invalid_param',
-			__( 'Changing the text is a new submission: use POST /translations.', 'glotpress' ),
-			array( 'status' => 400 )
+			__( 'Changing the text is a new submission: use POST /translations.', 'glotpress' )
 		);
 	}
 
@@ -485,12 +484,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$set_id = $request->get_param( 'translation_set_id' );
@@ -546,21 +543,21 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		}
 
 		if ( (int) $original->project_id !== (int) $set->project_id ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The original does not belong to the translation set\'s project.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The original does not belong to the translation set\'s project.', 'glotpress' )
 			);
+
 		}
 
 		$locale = GP_Locales::by_slug( $set->locale );
 
 		if ( ! $locale ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The translation set\'s locale is not a locale GlotPress knows.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The translation set\'s locale is not a locale GlotPress knows.', 'glotpress' )
 			);
+
 		}
 
 		// Hidden originals stay hidden to callers who cannot write to the project.
@@ -575,11 +572,11 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		$forms = array_map( 'strval', $forms );
 
 		if ( '' === trim( implode( '', $forms ) ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The translation must not be empty.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The translation must not be empty.', 'glotpress' )
 			);
+
 		}
 
 		$status = (string) $request->get_param( 'status' );
@@ -620,14 +617,13 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			array()
 		) as $existing ) {
 			if ( array_map( 'strval', $existing->translations ) === $padded ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'glotpress_duplicate_translation',
 					sprintf(
 						/* translators: %s: A translation status, like "waiting". */
 						__( 'Identical %s translation already exists.', 'glotpress' ),
 						$existing->translation_status
 					),
-					array( 'status' => 409 )
 				);
 			}
 		}
@@ -643,7 +639,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					$message = __( 'Identical rejected translation already exists.', 'glotpress' );
 				}
 
-				return new WP_Error( 'glotpress_duplicate_translation', $message, array( 'status' => 409 ) );
+				return gp_rest_error( 'glotpress_duplicate_translation', $message );
 			}
 		}
 
@@ -717,12 +713,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
@@ -808,12 +802,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_delete_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
@@ -914,12 +906,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_batch_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$set_id = $request->get_param( 'translation_set_id' );
@@ -1211,11 +1201,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return bool Whether the original is visible.
 	 */
 	protected function original_is_visible( $set, $original ) {
-		if ( -2 !== (int) $original->priority ) {
-			return true;
-		}
-
-		return GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id );
+		return $this->can_view_original( $original, (int) $set->project_id );
 	}
 
 	/**
@@ -1230,12 +1216,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_warning_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
@@ -1353,13 +1337,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	protected function invalid_translation_error( $messages ) {
 		$message = $messages ? reset( $messages ) : __( 'The translation failed validation.', 'glotpress' );
 
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_invalid_translation',
 			$message,
-			array(
-				'status'   => 422,
-				'messages' => array_values( (array) $messages ),
-			)
+			array( 'messages' => array_values( (array) $messages ) )
 		);
 	}
 
@@ -1371,10 +1352,9 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return WP_Error The error.
 	 */
 	protected function storage_failed_error() {
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_translation_storage_failed',
-			__( 'Error in saving the translation!', 'glotpress' ),
-			array( 'status' => 500 )
+			__( 'Error in saving the translation!', 'glotpress' )
 		);
 	}
 
@@ -1490,19 +1470,25 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return string[] Column names.
 	 */
 	protected function term_fields( $scope ) {
+		$translation_fields = array();
+
+		foreach ( range( 0, GP_Translation::$number_of_plural_translations - 1 ) as $index ) {
+			$translation_fields[] = 't.translation_' . $index;
+		}
+
 		switch ( $scope ) {
 			case 'originals':
 				return array( 'o.singular', 'o.plural' );
 			case 'translations':
-				return array( 't.translation_0', 't.translation_1' );
+				return $translation_fields;
 			case 'context':
 				return array( 'o.context' );
 			case 'references':
 				return array( 'o.references' );
 			case 'both':
-				return array( 'o.singular', 't.translation_0', 'o.plural', 't.translation_1' );
+				return array_merge( array( 'o.singular' ), $translation_fields, array( 'o.plural' ) );
 			default:
-				return array( 'o.singular', 't.translation_0', 'o.plural', 't.translation_1', 'o.context', 'o.references' );
+				return array_merge( array( 'o.singular' ), $translation_fields, array( 'o.plural', 'o.context', 'o.references' ) );
 		}
 	}
 
@@ -1643,13 +1629,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @param string|null $references The stored references.
 	 * @return string[] The references.
 	 */
-	protected function split_references( $references ) {
-		if ( null === $references || '' === trim( (string) $references ) ) {
-			return array();
-		}
 
-		return preg_split( '/\s+/', (string) $references, -1, PREG_SPLIT_NO_EMPTY );
-	}
 
 	/**
 	 * Retrieves the translation schema.

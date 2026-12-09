@@ -73,6 +73,30 @@ class GP_Test_REST_Locales_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$response = $this->dispatch( 'GET', '/locales', array( 'per_page' => 5, 'in_use' => false ) );
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/locales?', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'in_use', $link ); // The preserved filter.
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+
+		$last  = $this->dispatch( 'GET', '/locales', array( 'per_page' => 5, 'in_use' => false, 'page' => (int) $headers['X-WP-TotalPages'] ) );
+		$link  = $last->get_headers()['Link'];
+
+		$this->assertStringContainsString( 'rel="first"', $link );
+		$this->assertStringContainsString( 'rel="prev"', $link );
+		$this->assertStringNotContainsString( 'rel="next"', $link );
+	}
+
+	/**
 	 * in_use limits the collection to locales that have a translation set.
 	 */
 	public function test_get_items_in_use_only_returns_locales_with_sets() {

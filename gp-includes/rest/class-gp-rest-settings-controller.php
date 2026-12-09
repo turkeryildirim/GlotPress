@@ -238,11 +238,6 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 			rest_url( trailingslashit( $this->namespace ) . $this->rest_base )
 		);
 
-		$response->add_link(
-			'up',
-			rest_url( trailingslashit( $this->namespace ) . 'users/me' )
-		);
-
 		return $response;
 	}
 

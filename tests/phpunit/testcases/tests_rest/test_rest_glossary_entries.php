@@ -182,6 +182,35 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$this->make_entry( $glossary, array( 'term' => 'one' ) );
+		$this->make_entry( $glossary, array( 'term' => 'two' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'per_page'    => 1,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/glossary-entries?', $link );
+		$this->assertStringContainsString( 'glossary_id', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
 	 * Sad path: page and offset together are rejected.
 	 */
 	public function test_get_items_rejects_page_and_offset_together() {

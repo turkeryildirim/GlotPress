@@ -197,7 +197,9 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * Returns the nested route a pagination link points at.
 	 *
 	 * The locale projects collection lives under its locale, so the links must keep both the
-	 * locale slug and the `/projects` suffix.
+	 * locale slug and the `/projects` suffix. The locale collection itself is flat: its
+	 * links must not gain the suffix, so the request's own route decides which of the two
+	 * collections is being paginated.
 	 *
 	 * @since 4.2.0
 	 *
@@ -205,6 +207,10 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @return string The route, relative to the namespace.
 	 */
 	protected function get_pagination_route( WP_REST_Request $request ) {
+		if ( ! preg_match( '/\/projects$/', (string) $request->get_route() ) ) {
+			return $this->rest_base;
+		}
+
 		return $this->rest_base . '/' . rawurlencode( (string) $request->get_param( 'slug' ) ) . '/projects';
 	}
 
@@ -405,18 +411,6 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		);
 
 		return $response;
-	}
-
-	/**
-	 * Casts a value to a string, preserving null.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param mixed $value The value.
-	 * @return string|null The string, or null.
-	 */
-	protected function nullable_string( $value ) {
-		return null === $value ? null : (string) $value;
 	}
 
 	/**

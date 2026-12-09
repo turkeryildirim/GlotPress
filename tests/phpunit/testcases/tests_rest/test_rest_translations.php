@@ -203,6 +203,36 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * term searches every plural form, not just the first two.
+	 */
+	public function test_get_items_term_searches_all_plural_forms() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$wanted = $this->make_translation(
+			$set,
+			array(
+				'translation_0' => 'One file',
+				'translation_5' => 'Many files',
+			)
+		);
+		$this->make_translation( $set, array( 'translation_0' => 'One folder' ) );
+
+		foreach ( array( 'translations', 'both', 'any' ) as $scope ) {
+			$response = $this->dispatch(
+				'GET',
+				'/translations',
+				array(
+					'translation_set_id' => $set->id,
+					'term'               => 'many',
+					'term_scope'         => $scope,
+				)
+			);
+
+			$this->assertSame( array( $wanted->id ), $this->ids( $response ), $scope );
+		}
+	}
+
+	/**
 	 * Sad path: an unknown term scope is rejected.
 	 */
 	public function test_get_items_rejects_invalid_term_scope() {
@@ -337,6 +367,34 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * before_date_added only returns translations added after the given datetime.
+	 */
+	public function test_get_items_filters_by_before_date_added() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$wanted = $this->make_translation( $set );
+		$old    = $this->make_translation( $set );
+
+		global $wpdb;
+		$wpdb->update(
+			$wpdb->gp_translations,
+			array( 'date_added' => '2000-01-01 00:00:00' ),
+			array( 'id' => $old->id )
+		);
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'before_date_added'  => '2001-01-01 00:00:00',
+			)
+		);
+
+		$this->assertSame( array( $wanted->id ), $this->ids( $response ) );
+	}
+
+	/**
 	 * Hidden originals are omitted for callers without write access.
 	 */
 	public function test_get_items_hides_hidden_originals() {
@@ -392,6 +450,35 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		$this->assertSame( 3, (int) $headers['X-WP-Total'] );
 		$this->assertSame( 2, (int) $headers['X-WP-TotalPages'] );
 		$this->assertCount( 2, $response->get_data() );
+	}
+
+	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$this->make_translation( $set );
+		$this->make_translation( $set );
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'per_page'           => 1,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/translations?', $link );
+		$this->assertStringContainsString( 'translation_set_id', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
 	}
 
 	/**

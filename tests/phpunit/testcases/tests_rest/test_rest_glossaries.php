@@ -274,6 +274,31 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		list( , $set_one ) = $this->project_set();
+		list( , $set_two ) = $this->project_set();
+		GP::$glossary->create_and_select( array( 'translation_set_id' => $set_one->id ) );
+		GP::$glossary->create_and_select( array( 'translation_set_id' => $set_two->id ) );
+
+		$response = $this->dispatch( 'GET', '/glossaries', array( 'per_page' => 1, 'translation_set_id' => $set_one->id ) );
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 1, (int) $headers['X-WP-Total'] );
+		$this->assertArrayNotHasKey( 'Link', $headers ); // One page: no pagination links.
+
+		$response = $this->dispatch( 'GET', '/glossaries', array( 'per_page' => 1 ) );
+		$link     = $response->get_headers()['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/glossaries?', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
 	 * Sad path: page and offset together are rejected.
 	 */
 	public function test_get_items_rejects_page_and_offset_together() {

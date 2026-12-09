@@ -150,7 +150,9 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		$object = $this->load_object( $request );
 
 		if ( null === $object ) {
-			return $this->invalid_params_error();
+			return $this->invalid_param_error(
+				__( 'The object_type and object_id arguments do not identify a GlotPress object.', 'glotpress' )
+			);
 		}
 
 		if ( is_wp_error( $object ) ) {
@@ -180,7 +182,9 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		$object = $this->load_object( $request );
 
 		if ( null === $object ) {
-			return $this->invalid_params_error();
+			return $this->invalid_param_error(
+				__( 'The object_type and object_id arguments do not identify a GlotPress object.', 'glotpress' )
+			);
 		}
 
 		if ( is_wp_error( $object ) ) {
@@ -190,7 +194,7 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		$key = gp_sanitize_meta_key( (string) $request->get_param( 'key' ) );
 
 		if ( '' === $key ) {
-			return $this->invalid_params_error(
+			return $this->invalid_param_error(
 				__( 'The key must contain at least one letter, number or underscore.', 'glotpress' )
 			);
 		}
@@ -203,11 +207,11 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		);
 
 		if ( false === $result ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_meta_storage_failed',
-				__( 'The meta value could not be stored.', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'The meta value could not be stored.', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response(
@@ -336,7 +340,7 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		}
 
 		// The same check the original's own endpoint makes: writers see hidden strings.
-		if ( GP::$permission->current_user_can( 'write', 'project', (int) $hidden->project_id ) ) {
+		if ( $this->can_view_original( $hidden ) ) {
 			return true;
 		}
 
@@ -369,22 +373,6 @@ class GP_REST_Meta_Controller extends GP_REST_Controller {
 		}
 
 		return null;
-	}
-
-	/**
-	 * Creates an error for invalid arguments.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param string $message Optional. Human readable message.
-	 * @return WP_Error The error.
-	 */
-	protected function invalid_params_error( $message = '' ) {
-		if ( '' === $message ) {
-			$message = __( 'The object_type and object_id arguments do not identify a GlotPress object.', 'glotpress' );
-		}
-
-		return new WP_Error( 'rest_invalid_param', $message, array( 'status' => 400 ) );
 	}
 
 	/**

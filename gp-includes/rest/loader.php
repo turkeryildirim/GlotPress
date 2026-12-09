@@ -31,7 +31,6 @@ function gp_rest_get_controllers() {
 		'GP_REST_Translations_Controller',
 		'GP_REST_Glossaries_Controller',
 		'GP_REST_Glossary_Entries_Controller',
-		'GP_REST_Users_Controller',
 		'GP_REST_Meta_Controller',
 		'GP_REST_Settings_Controller',
 		'GP_REST_Permissions_Controller',
@@ -47,6 +46,7 @@ function gp_rest_get_controllers() {
  * @since 4.2.0
  */
 function gp_rest_load_controllers() {
+	require_once __DIR__ . '/rest-errors.php';
 	require_once __DIR__ . '/class-gp-rest-controller.php';
 	require_once __DIR__ . '/class-gp-rest-formats-controller.php';
 	require_once __DIR__ . '/class-gp-rest-locales-controller.php';
@@ -56,7 +56,6 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-translations-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossaries-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossary-entries-controller.php';
-	require_once __DIR__ . '/class-gp-rest-users-controller.php';
 	require_once __DIR__ . '/class-gp-rest-meta-controller.php';
 	require_once __DIR__ . '/class-gp-rest-settings-controller.php';
 	require_once __DIR__ . '/class-gp-rest-permissions-controller.php';
