@@ -2629,7 +2629,7 @@ curl 'https://example.com/wp-json/glotpress/v1/translation-sets/1/export-file?fo
 
 ```json
 {
-  "url": "https://example.com/glotpress/projects/integration/de/default/-export?format=mo",
+  "url": "https://example.com/glotpress/projects/integration/de/default/export-translations?format=mo",
   "format": "mo",
   "filename": "integration-de.mo"
 }
