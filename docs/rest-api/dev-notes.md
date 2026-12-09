@@ -130,7 +130,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1248 tests
+vendor/bin/phpunit                       # 1283 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -508,6 +508,71 @@ Test coverage map (`GP_Test_REST_Translations_Controller`):
 | `test_unsupported_method_returns_rest_no_route` | S8 |
 | `test_options_documents_the_schema` | discoverability, schema |
 
+### `GET /projects/{id}/strings` (TR-08)
+
+- **Purpose and consumer:** the editor's filter toolbar over REST, addressable at a project
+  instead of a single set. A client resolves a plugin once and walks every category —
+  `translated`, `untranslated`, `waiting`, `fuzzy`, `warnings`, `all` — across the whole
+  sub-project tree, or narrows to one set with `translation_set_id` after resolving the set
+  ids. The rows reuse the translation row shape, so a waiting row is approved with
+  `PATCH /translations/{id}` and an untranslated row submits with `POST /translations`
+  using the `original_id` and `translation_set_id` it carries.
+- **Permission:** none, public. Hidden strings are disclosed only to writers of the
+  **addressed** project — the one route segment the caller chose — which keeps one
+  permission check per request instead of one per sub-project.
+- **Arguments:** `locale` (required, validated against the registry), `set` (default
+  `default`), `translation_set_id` (optional narrowing; the set must be one of the tree's
+  sets for that locale and slug, otherwise `400 rest_invalid_param`), `filter` (enum frozen
+  to the toolbar's categories). The scoping is a query argument rather than a deep path
+  (`/projects/{id}/sub-projects/{sub}/translation-sets/{set}`) because the plan's convention
+  is "collections are flat, scoped by arguments" and WordPress core scopes sub-collections
+  the same way (`?parent=`); a sub-project is itself a project and is addressed directly.
+- **Response fields:** the `GET /translations/{id}` shape. An untranslated row has `null`
+  `id`, `status`, `user_id`, `row_id` and `date_added` — the serializer is null-aware for
+  exactly these fields, which the shared schema documents with nullable types.
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`
+  (unknown locale, unknown filter, a set outside the scope); `404 glotpress_project_not_found`;
+  `404 glotpress_translation_set_not_found` (no set of that locale+slug in the tree, or an
+  unknown `translation_set_id`).
+- **Design note — the categories are the toolbar's queries:** `translated`/`waiting`/`fuzzy`
+  are `t.status` filters; `warnings` is `warnings=yes` over every status but rejected/old,
+  which is exactly the link the toolbar builds; `untranslated` and `all` join from the
+  originals side with the `rejected`/`old` exclusion `GP_Translation::for_translation()`
+  uses, so an original whose only translations are rejected or old stays untranslated here
+  and in `GP_Translation_Set::untranslated_count()` — the two cannot disagree.
+- **Design note — two scoping bugs avoided:** the `untranslated`/`all` LEFT join must scope
+  `o.project_id` to the listed sets' projects — without it every original in the database
+  with no translation in those sets would read as untranslated of this project. And an
+  untranslated row names its set in `translation_set_id` (resolved from the original's own
+  project), because the join leaves the set column null.
+- **Design note — the export gap this closes:** the legacy route accepts
+  `filters[status]=untranslated`, but the REST export enum is `current_or_untranslated` plus
+  `GP_Translation::$statuses`, which has no `untranslated`. This endpoint provides the
+  category instead of widening the export enum, which stays faithful to the file formats.
+
+Test coverage map (`GP_Test_REST_Translations_Controller`, strings tests):
+
+| Test | Case |
+| `test_get_project_strings_spans_the_sub_projects` | happy path, tree span, per-row set id |
+| `test_get_project_strings_untranslated_rows` | happy path, null translation fields |
+| `test_get_project_strings_untranslated_ignores_rejected_and_old` | rejected/old exclusion |
+| `test_get_project_strings_filters_by_status` | `translated`, `waiting`, `fuzzy` |
+| `test_get_project_strings_filters_by_warnings` | `warnings` |
+| `test_get_project_strings_scoped_to_a_child_project` | sub-project addressing |
+| `test_get_project_strings_scoped_to_one_translation_set` | `translation_set_id` narrowing, both categories |
+| `test_get_project_strings_unknown_translation_set_returns_not_found` | S7 |
+| `test_get_project_strings_rejects_a_set_outside_the_scope` | S5, cross-scope negative, other-locale set |
+| `test_get_project_strings_hides_hidden_originals_from_strangers` | S13, addressed-project rule |
+| `test_get_project_strings_rows_are_actionable` | S22, PATCH a waiting row, POST an untranslated row |
+| `test_get_project_strings_sends_the_link_header` | RFC 5988 `Link`, filters preserved |
+| `test_get_project_strings_unknown_project_returns_not_found` | S7 |
+| `test_get_project_strings_unknown_locale_is_rejected` | S5 |
+| `test_get_project_strings_unknown_set_slug_returns_not_found` | S7 |
+| `test_get_project_strings_rejects_an_unknown_filter` | S5 |
+| `test_get_project_strings_rejects_page_and_offset_together` | S11 |
+| `test_get_project_strings_unsupported_method_returns_rest_no_route` | S8 |
+| `test_get_project_strings_options_document_the_arguments` | discoverability, enum |
+
 ### `GET /glossaries`, `GET /glossaries/{id}` (GLS-01, GLS-02)
 
 - **Purpose and consumer:** lets tooling read glossaries without the legacy
@@ -677,6 +742,63 @@ Test coverage map (`GP_Test_REST_Locales_Controller`, locale projects tests):
 
 No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
 
+### `GET /locales/{slug}/projects/progress` (LOC-04)
+
+- **Purpose and consumer:** the locale page's project cards as data — a whole plugin's
+  counts with its sub-projects' sets added together — plus the ordering the
+  translate.wordpress.org `?filter=percent-completed` view applies. One request answers
+  "the plugins with the most waiting strings" (`order_by=waiting`) and "the projects
+  between 50% and 99%, most complete first" (`order_by=percent&percent_min=50&percent_max=99`),
+  where a client otherwise pages the whole locale and re-sorts it itself.
+- **Permission:** none, public. The counts come from `GP_Translation_Set`'s count methods,
+  which already apply the hidden-original rule per caller, so the rollups do too.
+- **Arguments:** `set` (default `default`), `project_id` (optional scope: rows are the
+  active **children** of that project, the family listing; without it, the active
+  top-level projects), `order_by` (`percent`, `translated`, `untranslated`, `waiting`,
+  `fuzzy`, `warnings`), `order` (`desc` default), `percent_min`/`percent_max` (0–100
+  inclusive; a crossed band is a `400 rest_invalid_param`).
+- **Response fields:** the project object (the same eight fields as LOC-03's row), the
+  locale and set slug echoed, and the rolled-up `current`, `untranslated`, `waiting`,
+  `fuzzy`, `warnings`, `changesrequested`, `all` counts plus `percent_translated`.
+- **Status codes:** `200`; `400 glotpress_invalid_pagination`; `400 rest_invalid_param`;
+  `404 glotpress_locale_not_found`; `404 glotpress_project_not_found` (scope);
+  `404 glotpress_translation_set_not_found` (no set of that slug in the locale, the LOC-03
+  rule).
+- **Design note — the rollup is the locale page's:** the walk from each set's project up
+  to the row anchor (a direct child of the scope, or a top-level project) and the count
+  accumulation are `GP_Route_Locale::single()`'s group logic, with its orphan rule kept:
+  sets under an inactive ancestor are dropped, as the locale page drops orphan projects.
+  The scope project's own set is not one of its children and is skipped.
+- **Design note — LOC-03 stays flat, this rolls up:** the flat endpoint deliberately kept
+  one row per set because a rolled-up row would make row identity ambiguous. Here the row
+  set is fixed — one row per project — so the rollup cannot destabilise pagination; the
+  two endpoints answer different questions (per-set detail vs per-project progress).
+- **Design note — percent:** `floor(current / all * 100)` on the rolled-up sums, the same
+  formula `GP_Translation_Set::percent_translated()` uses per set. Rows tie-break by
+  `path`, so pages are stable whatever the ordering.
+
+Test coverage map (`GP_Test_REST_Locales_Controller`, progress tests):
+
+| Test | Case |
+| `test_get_locale_projects_progress_rolls_up_counts` | happy path, sub-project rollup, percent |
+| `test_get_locale_projects_progress_row_shape_and_links` | happy path, fields, `_links` |
+| `test_get_locale_projects_progress_orders_by_waiting` | `order_by` both directions |
+| `test_get_locale_projects_progress_orders_by_percent_by_default` | default ordering |
+| `test_get_locale_projects_progress_percent_band` | band inclusive, totals reflect it |
+| `test_get_locale_projects_progress_scopes_to_a_parent_project` | `project_id` scope, family's own set skipped |
+| `test_get_locale_projects_progress_omits_inactive_projects` | active filter, orphan rule |
+| `test_get_locale_projects_progress_counts_respect_hidden_originals` | S13, public vs writer counts |
+| `test_get_locale_projects_progress_sends_the_link_header` | RFC 5988 `Link`, scope and band preserved |
+| `test_get_locale_projects_progress_unknown_locale_returns_not_found` | S7, locale |
+| `test_get_locale_projects_progress_unknown_set_slug_returns_not_found` | S7, set |
+| `test_get_locale_projects_progress_unknown_scope_returns_not_found` | S7, scope project |
+| `test_get_locale_projects_progress_rejects_invalid_ordering` | S5, `order_by` and `order` |
+| `test_get_locale_projects_progress_rejects_a_crossed_band` | S5, band bounds and crossing |
+| `test_get_locale_projects_progress_rejects_page_and_offset_together` | S11 |
+| `test_get_locale_projects_progress_options_documents_the_schema` | discoverability, args, schema |
+
+No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
+
 ### Verified plan decisions (read phase close-out)
 
 - **SYS-01 dropped:** `/wp-json/glotpress/v1` auto-indexes (verified against the integration
@@ -699,8 +821,10 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
   legacy page's order, made total so pagination is stable.
 
 With SYS-01, TS-06 and PRJ-06 dropped and the three user endpoints removed (WordPress owns
-users; clients use `/wp/v2/users/me`), the read API is 23 `GET` endpoints and the whole spec
-is 54 endpoints.
+users; clients use `/wp/v2/users/me`), the read API was 23 `GET` endpoints. The wp-translator
+review then added two reads it needed — the project strings collection (TR-08) and the
+rolled-up, orderable project progress listing (LOC-04) — so the read API is 25 `GET`
+endpoints and the whole spec is 56 endpoints.
 
 ### `GET /meta`, `PUT /meta` (SYS-03, SYS-04)
 

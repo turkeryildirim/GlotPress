@@ -2576,4 +2576,497 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
 		}
 	}
+
+	/**
+	 * Creates a project with two sub-projects that each hold a set of the locale.
+	 *
+	 * @return array `[ plugin, dev set, stable set ]`.
+	 */
+	private function strings_project() {
+		$plugin = $this->factory->project->create(
+			array(
+				'name'   => 'Plugin',
+				'slug'   => 'plugin',
+				'active' => 1,
+			)
+		);
+
+		$sets = array();
+		foreach ( array( 'dev', 'stable' ) as $sub ) {
+			$sub_project = $this->factory->project->create(
+				array(
+					'name'              => $sub,
+					'slug'              => $sub,
+					'parent_project_id' => $plugin->id,
+					'active'            => 1,
+				)
+			);
+
+			$sets[ $sub ] = $this->factory->translation_set->create(
+				array(
+					'project_id' => $sub_project->id,
+					'locale'     => 'de',
+					'slug'       => 'default',
+				)
+			);
+		}
+
+		return array( $plugin, $sets['dev'], $sets['stable'] );
+	}
+
+	/**
+	 * Creates an original with a translation of the given status in the set.
+	 *
+	 * @param GP_Translation_Set $set    The set.
+	 * @param string             $status The translation status.
+	 * @param array              $args   Extra arguments for the original.
+	 * @return GP_Translation The translation.
+	 */
+	private function string_unit( $set, $status, $args = array() ) {
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $set->project_id,
+				'status'     => '+active',
+				'singular'   => 'Source ' . rand_str(),
+			) + $args
+		);
+
+		return $this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Eine Uebersetzung',
+				'status'             => $status,
+			)
+		);
+	}
+
+	/**
+	 * The strings collection spans the project's own set and its sub-projects' sets.
+	 */
+	public function test_get_project_strings_spans_the_sub_projects() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'current' );
+		$this->string_unit( $stable, 'current' );
+		$this->string_unit( $stable, 'waiting' );
+
+		// An original with no translation at all: its row is part of the `all` collection.
+		$this->factory->original->create( array( 'project_id' => $stable->project_id, 'status' => '+active' ) );
+
+		// Another locale's set never leaks in.
+		$this->string_unit( $this->factory->translation_set->create( array( 'project_id' => $plugin->id, 'locale' => 'fr' ) ), 'current' );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 4, (int) $response->get_headers()['X-WP-Total'] );
+
+		$set_ids = wp_list_pluck( $response->get_data(), 'translation_set_id' );
+
+		$this->assertContains( $dev->id, $set_ids );
+		$this->assertCount( 3, array_keys( $set_ids, $stable->id ) );
+
+		foreach ( $response->get_data() as $row ) {
+			$this->assertArrayHasKey( 'original_id', $row );
+			$this->assertArrayHasKey( 'singular', $row );
+		}
+	}
+
+	/**
+	 * An untranslated row carries the original and null translation fields.
+	 */
+	public function test_get_project_strings_untranslated_rows() {
+		list( $plugin, , $stable ) = $this->strings_project();
+
+		$original = $this->factory->original->create( array( 'project_id' => $stable->project_id, 'status' => '+active' ) );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'untranslated' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 1, $response->get_data() );
+
+		$row = $response->get_data()[0];
+
+		$this->assertSame( $original->id, $row['original_id'] );
+		$this->assertSame( $stable->id, $row['translation_set_id'] );
+		$this->assertNull( $row['id'] );
+		$this->assertNull( $row['status'] );
+		$this->assertNull( $row['user_id'] );
+		$this->assertNull( $row['row_id'] );
+		$this->assertNull( $row['date_added'] );
+		$this->assertContains( null, $row['translations'], 'Untranslated forms are null.' );
+	}
+
+	/**
+	 * A rejected or old translation does not make a string translated.
+	 */
+	public function test_get_project_strings_untranslated_ignores_rejected_and_old() {
+		list( $plugin, , $stable ) = $this->strings_project();
+
+		$this->string_unit( $stable, 'rejected' );
+		$this->string_unit( $stable, 'old' );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'untranslated' ) );
+
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertNull( $response->get_data()[0]['id'] );
+	}
+
+	/**
+	 * The translated, waiting and fuzzy filters list the rows of that status.
+	 */
+	public function test_get_project_strings_filters_by_status() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$current = $this->string_unit( $dev, 'current' );
+		$waiting = $this->string_unit( $stable, 'waiting' );
+		$fuzzy   = $this->string_unit( $stable, 'fuzzy' );
+
+		$translated = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'translated' ) );
+
+		$this->assertSame( array( $current->id ), $this->ids( $translated ) );
+
+		$waiting_rows = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'waiting' ) );
+
+		$this->assertSame( array( $waiting->id ), $this->ids( $waiting_rows ) );
+
+		$fuzzy_rows = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'fuzzy' ) );
+
+		$this->assertSame( array( $fuzzy->id ), $this->ids( $fuzzy_rows ) );
+	}
+
+	/**
+	 * The warnings filter lists the rows carrying warnings, like the editor's Warnings view.
+	 */
+	public function test_get_project_strings_filters_by_warnings() {
+		list( $plugin, , $stable ) = $this->strings_project();
+
+		$warned = $this->string_unit( $stable, 'current' );
+		$this->string_unit( $stable, 'waiting' );
+
+		global $wpdb;
+		$wpdb->update(
+			$wpdb->gp_translations,
+			array( 'warnings' => maybe_serialize( array( 'placeholder_mismatch' => 'Missing placeholder' ) ) ),
+			array( 'id' => $warned->id )
+		);
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'warnings' ) );
+
+		$this->assertSame( array( $warned->id ), $this->ids( $response ) );
+
+		$row = $response->get_data()[0];
+
+		$this->assertSame( 'current', $row['status'] );
+		$this->assertIsArray( $row['warnings'] );
+	}
+
+	/**
+	 * Addressing a sub-project narrows the collection to that sub-project's set.
+	 */
+	public function test_get_project_strings_scoped_to_a_child_project() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'current' );
+		$this->string_unit( $stable, 'current' );
+
+		$sub_project = GP::$project->get( $stable->project_id );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $sub_project->id . '/strings', array( 'locale' => 'de', 'filter' => 'translated' ) );
+
+		$this->assertSame( array( $stable->id ), wp_list_pluck( $response->get_data(), 'translation_set_id' ) );
+	}
+
+	/**
+	 * translation_set_id narrows the collection to the strings of that one set.
+	 */
+	public function test_get_project_strings_scoped_to_one_translation_set() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'current' );
+		$this->string_unit( $stable, 'current' );
+		$this->factory->original->create( array( 'project_id' => $stable->project_id, 'status' => '+active' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'             => 'de',
+				'filter'             => 'all',
+				'translation_set_id' => $dev->id,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( array( $dev->id ), wp_list_pluck( $response->get_data(), 'translation_set_id' ) );
+
+		// The narrowing works for the untranslated category too, and the row names the set.
+		$untranslated = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'             => 'de',
+				'filter'             => 'untranslated',
+				'translation_set_id' => $stable->id,
+			)
+		);
+
+		$this->assertSame( array( $stable->id ), wp_list_pluck( $untranslated->get_data(), 'translation_set_id' ) );
+	}
+
+	/**
+	 * Sad path: an unknown translation_set_id is a 404.
+	 */
+	public function test_get_project_strings_unknown_translation_set_returns_not_found() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'             => 'de',
+				'translation_set_id' => 999999,
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: a set outside the addressed project, or of another locale, is rejected.
+	 */
+	public function test_get_project_strings_rejects_a_set_outside_the_scope() {
+		list( $plugin, , $stable ) = $this->strings_project();
+
+		// A set of the same locale, but belonging to a project outside the tree.
+		list( $outside_project, $outside_set ) = $this->write_set();
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'             => 'de',
+				'translation_set_id' => $outside_set->id,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		// A set of the tree, but of another locale.
+		$french = $this->factory->translation_set->create( array( 'project_id' => $stable->project_id, 'locale' => 'fr', 'slug' => 'default' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'             => 'de',
+				'translation_set_id' => $french->id,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Hidden originals are only listed for writers of the addressed project.
+	 */
+	public function test_get_project_strings_hides_hidden_originals_from_strangers() {
+		list( $plugin, , $stable ) = $this->strings_project();
+
+		$this->string_unit( $stable, 'current' );
+		$hidden = $this->string_unit( $stable, 'current', array( 'priority' => -2 ) );
+
+		$anonymous = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'translated' ) );
+
+		$this->assertNotContains( $hidden->id, $this->ids( $anonymous ) );
+
+		$writer = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $writer,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $plugin->id,
+			)
+		);
+		wp_set_current_user( $writer );
+
+		$private = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'translated' ) );
+
+		$this->assertContains( $hidden->id, $this->ids( $private ) );
+	}
+
+	/**
+	 * The rows are actionable: a waiting row can be approved, an untranslated row submitted.
+	 */
+	public function test_get_project_strings_rows_are_actionable() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'waiting' );
+		$this->factory->original->create( array( 'project_id' => $stable->project_id, 'status' => '+active' ) );
+
+		// One user with the approve right on both sub-project sets.
+		$user_id = $this->factory->user->create();
+		foreach ( array( $dev, $stable ) as $set ) {
+			GP::$validator_permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'approve',
+					'project_id'  => $set->project_id,
+					'locale_slug' => $set->locale,
+					'set_slug'    => $set->slug,
+				)
+			);
+		}
+		wp_set_current_user( $user_id );
+
+		$waiting_row = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'waiting' ) )->get_data()[0];
+		$empty_row   = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'untranslated' ) )->get_data()[0];
+
+		$approved = $this->dispatch( 'PATCH', '/translations/' . $waiting_row['id'], array( 'status' => 'current' ) );
+
+		$this->assertStatus( 200, $approved );
+		$this->assertSame( 'current', $approved->get_data()['status'] );
+
+		$submitted = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $empty_row['original_id'],
+				'translation_set_id' => $empty_row['translation_set_id'],
+				'translations'       => array( 'Neu', 'Neu' ),
+				'status'             => 'current',
+			)
+		);
+
+		$this->assertStatus( 201, $submitted );
+	}
+
+	/**
+	 * The Link header keeps the project's path and the request's filters.
+	 */
+	public function test_get_project_strings_sends_the_link_header() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'waiting' );
+		$this->string_unit( $stable, 'waiting' );
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'   => 'de',
+				'filter'   => 'waiting',
+				'per_page' => 1,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/projects/' . $plugin->id . '/strings?', $link );
+		$this->assertStringContainsString( 'filter', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
+	 * Sad path: an unknown project is a 404.
+	 */
+	public function test_get_project_strings_unknown_project_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/projects/999999/strings', array( 'locale' => 'de' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown locale argument is rejected.
+	 */
+	public function test_get_project_strings_unknown_locale_is_rejected() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'zzz' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertArrayHasKey( 'locale', $response->get_data()['data']['params'] );
+	}
+
+	/**
+	 * Sad path: a set slug the project tree does not have is a 404.
+	 */
+	public function test_get_project_strings_unknown_set_slug_returns_not_found() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'set' => 'missing' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown filter value is rejected.
+	 */
+	public function test_get_project_strings_rejects_an_unknown_filter() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'everywhere' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: page and offset together are rejected.
+	 */
+	public function test_get_project_strings_rejects_page_and_offset_together() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale' => 'de',
+				'page'   => 1,
+				'offset' => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'glotpress_invalid_pagination', $response );
+	}
+
+	/**
+	 * Sad path: only GET is supported.
+	 */
+	public function test_get_project_strings_unsupported_method_returns_rest_no_route() {
+		list( $plugin, , ) = $this->strings_project();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'rest_no_route', $response );
+	}
+
+	/**
+	 * OPTIONS documents the strings arguments.
+	 */
+	public function test_get_project_strings_options_document_the_arguments() {
+		$data = $this->dispatch( 'OPTIONS', '/projects/1/strings' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'id', 'locale', 'set', 'filter', 'page', 'per_page', 'offset' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+
+		$this->assertSame( GP_REST_Translations_Controller::STRINGS_FILTERS, $data['endpoints'][0]['args']['filter']['enum'] );
+	}
 }

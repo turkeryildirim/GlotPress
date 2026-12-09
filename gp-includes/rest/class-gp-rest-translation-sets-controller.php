@@ -345,25 +345,6 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	}
 
 	/**
-	 * Validates the locale argument: it must exist in the GlotPress locale registry.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param string $locale The locale slug.
-	 * @return true|WP_Error True when valid, an error otherwise.
-	 */
-	public function validate_locale( $locale ) {
-		if ( GP_Locales::by_slug( (string) $locale ) ) {
-			return true;
-		}
-
-		return gp_rest_error(
-			'glotpress_invalid_locale',
-			__( 'The requested locale does not exist.', 'glotpress' )
-		);
-	}
-
-	/**
 	 * Checks whether the current user may create a translation set.
 	 *
 	 * @since 4.2.0

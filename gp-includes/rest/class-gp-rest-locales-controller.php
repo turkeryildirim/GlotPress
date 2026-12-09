@@ -20,6 +20,14 @@
 class GP_REST_Locales_Controller extends GP_REST_Controller {
 
 	/**
+	 * The counts the progress endpoint can order the collection by.
+	 *
+	 * @since 4.2.0
+	 * @var array
+	 */
+	const PROGRESS_COLUMNS = array( 'percent', 'translated', 'untranslated', 'waiting', 'fuzzy', 'warnings' );
+
+	/**
 	 * The base path of the resource.
 	 *
 	 * @since 4.2.0
@@ -64,6 +72,20 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 					),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/' . $this->rest_base . '/(?P<slug>[A-Za-z0-9_-]+)/projects/progress',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'get_locale_projects_progress' ),
+					'permission_callback' => '__return_true',
+					'args'                => $this->get_locale_projects_progress_params(),
+				),
+				'schema' => array( $this, 'get_locale_projects_progress_schema' ),
 			)
 		);
 
@@ -207,11 +229,17 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @return string The route, relative to the namespace.
 	 */
 	protected function get_pagination_route( WP_REST_Request $request ) {
-		if ( ! preg_match( '/\/projects$/', (string) $request->get_route() ) ) {
-			return $this->rest_base;
+		$route = (string) $request->get_route();
+
+		if ( preg_match( '/\/projects\/progress$/', $route ) ) {
+			return $this->rest_base . '/' . rawurlencode( (string) $request->get_param( 'slug' ) ) . '/projects/progress';
 		}
 
-		return $this->rest_base . '/' . rawurlencode( (string) $request->get_param( 'slug' ) ) . '/projects';
+		if ( preg_match( '/\/projects$/', $route ) ) {
+			return $this->rest_base . '/' . rawurlencode( (string) $request->get_param( 'slug' ) ) . '/projects';
+		}
+
+		return $this->rest_base;
 	}
 
 	/**
@@ -297,6 +325,362 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		$response = rest_ensure_response( $data );
 
 		return $this->add_pagination_headers( $response, $total, $pagination, $request );
+	}
+
+	/**
+	 * Retrieves the arguments of the locale projects progress endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_locale_projects_progress_params() {
+		$params = parent::get_collection_params();
+
+		$params['slug'] = array(
+			'description' => __( 'Slug of the locale.', 'glotpress' ),
+			'type'        => 'string',
+			'required'    => true,
+		);
+
+		$params['set'] = array(
+			'description'       => __( 'Slug of the translation set whose counts are rolled up for each project.', 'glotpress' ),
+			'type'              => 'string',
+			'default'           => 'default',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['project_id'] = array(
+			'description'       => __( 'Limit the collection to the active children of this project, e.g. the plugins of one family. Without it every active top-level project with a set in the locale is listed.', 'glotpress' ),
+			'type'              => 'integer',
+			'minimum'           => 1,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['order_by'] = array(
+			'description'       => __( 'Sort the collection by one of the rolled-up counts, or by the percent translated.', 'glotpress' ),
+			'type'              => 'string',
+			'enum'              => self::PROGRESS_COLUMNS,
+			'default'           => 'percent',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['order'] = array(
+			'description'       => __( 'Sort direction. `desc` lists the biggest values — the most untranslated, waiting or fuzzy strings — first.', 'glotpress' ),
+			'type'              => 'string',
+			'enum'              => array( 'asc', 'desc' ),
+			'default'           => 'desc',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['percent_min'] = array(
+			'description'       => __( 'Leave out projects whose percent translated is below this value, inclusive.', 'glotpress' ),
+			'type'              => 'integer',
+			'minimum'           => 0,
+			'maximum'           => 100,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['percent_max'] = array(
+			'description'       => __( 'Leave out projects whose percent translated is above this value, inclusive.', 'glotpress' ),
+			'type'              => 'integer',
+			'minimum'           => 0,
+			'maximum'           => 100,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		return $params;
+	}
+
+	/**
+	 * Lists the projects of a locale with rolled-up progress, orderable by count.
+	 *
+	 * One row per project — the children of the scoped `project_id`, or the active
+	 * top-level projects when no scope is sent — with the counts of its own translation
+	 * set and those of its sub-projects added together, the way a locale page's project
+	 * card reports a whole plugin. `order_by`/`order` rank the rows by any of the counts,
+	 * and the percent band narrows the collection, so a completion scan can ask for
+	 * `order_by=percent&order=desc&percent_min=50&percent_max=99` and page only the
+	 * projects it wants, instead of walking every project of the locale.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function get_locale_projects_progress( $request ) {
+		global $wpdb;
+
+		$pagination = $this->get_pagination( $request );
+		if ( is_wp_error( $pagination ) ) {
+			return $pagination;
+		}
+
+		$locale_slug = (string) $request->get_param( 'slug' );
+
+		if ( ! GP_Locales::by_slug( $locale_slug ) ) {
+			return $this->not_found_error(
+				'locale',
+				__( 'The requested locale could not be found.', 'glotpress' )
+			);
+		}
+
+		$set_slug = (string) $request->get_param( 'set' );
+
+		$scope_id = $request->get_param( 'project_id' );
+		$scope    = null === $scope_id ? null : GP::$project->get( (int) $scope_id );
+
+		if ( null !== $scope_id && ! $scope ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		$percent_min = $request->get_param( 'percent_min' );
+		$percent_max = $request->get_param( 'percent_max' );
+
+		if ( null !== $percent_min && null !== $percent_max && (int) $percent_min > (int) $percent_max ) {
+			return $this->invalid_param_error(
+				__( 'percent_min cannot be greater than percent_max.', 'glotpress' )
+			);
+		}
+
+		// Every set of the locale and set slug on an active project, like the locale page.
+		$sets = GP::$translation_set->many(
+			$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"SELECT ts.* FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id WHERE ts.locale = %s AND ts.slug = %s AND p.active = '1'",
+				$locale_slug,
+				$set_slug
+			)
+		);
+
+		if ( ! $sets ) {
+			return $this->not_found_error(
+				'translation_set',
+				__( 'No translation set with this slug exists for this locale.', 'glotpress' )
+			);
+		}
+
+		// Roll each set's counts into the row project it belongs to: the direct child of
+		// the scope, or the top-level project. GP_Route_Locale::single() does the same
+		// walk for the locale page's group totals; an inactive ancestor drops the set,
+		// the way the locale page drops orphan projects.
+		$projects = array();
+		$rows     = array();
+
+		foreach ( $sets as $set ) {
+			$project = $this->progress_project( (int) $set->project_id, $projects );
+
+			if ( ! $project ) {
+				continue;
+			}
+
+			// A set on the scope project itself is not one of its children.
+			if ( $scope && (int) $set->project_id === (int) $scope->id ) {
+				continue;
+			}
+
+			$anchor = $project;
+			$active = (bool) $project->active;
+
+			while ( true ) {
+				$parent_id = (int) $anchor->parent_project_id;
+
+				if ( $parent_id < 1 ) {
+					break;
+				}
+
+				if ( $scope && $parent_id === (int) $scope->id ) {
+					break;
+				}
+
+				$parent = $this->progress_project( $parent_id, $projects );
+
+				if ( ! $parent ) {
+					continue 2;
+				}
+
+				$active = $active && (bool) $parent->active;
+				$anchor = $parent;
+			}
+
+			// Sets outside the scope, and sets under an inactive ancestor, never land.
+			if ( $scope && (int) $anchor->parent_project_id !== (int) $scope->id ) {
+				continue;
+			}
+
+			if ( ! $active ) {
+				continue;
+			}
+
+			if ( ! isset( $rows[ (int) $anchor->id ] ) ) {
+				$rows[ (int) $anchor->id ] = array(
+					'project'                => $anchor,
+					'current_count'          => 0,
+					'waiting_count'          => 0,
+					'fuzzy_count'            => 0,
+					'warnings_count'         => 0,
+					'changesrequested_count' => 0,
+					'untranslated_count'     => 0,
+					'all_count'              => 0,
+				);
+			}
+
+			$row =& $rows[ (int) $anchor->id ];
+
+			$row['current_count']          += (int) $set->current_count();
+			$row['waiting_count']          += (int) $set->waiting_count();
+			$row['fuzzy_count']            += (int) $set->fuzzy_count();
+			$row['warnings_count']         += (int) $set->warnings_count();
+			$row['changesrequested_count'] += (int) $set->changesrequested_count();
+			$row['untranslated_count']     += (int) $set->untranslated_count();
+			$row['all_count']              += (int) $set->all_count();
+
+			unset( $row );
+		}
+
+		// The percent of the row, the same formula GP_Translation_Set::percent_translated()
+		// uses: the share of the rolled-up originals that are current, floored.
+		foreach ( $rows as &$row ) {
+			$row['percent_translated'] = $row['all_count'] > 0 ? (int) floor( 100 * $row['current_count'] / $row['all_count'] ) : 0;
+		}
+		unset( $row );
+
+		if ( null !== $percent_min || null !== $percent_max ) {
+			$rows = array_filter(
+				$rows,
+				function ( $row ) use ( $percent_min, $percent_max ) {
+					if ( null !== $percent_min && $row['percent_translated'] < (int) $percent_min ) {
+						return false;
+					}
+					if ( null !== $percent_max && $row['percent_translated'] > (int) $percent_max ) {
+						return false;
+					}
+					return true;
+				}
+			);
+		}
+
+		$columns = array(
+			'percent'      => 'percent_translated',
+			'translated'   => 'current_count',
+			'untranslated' => 'untranslated_count',
+			'waiting'      => 'waiting_count',
+			'fuzzy'        => 'fuzzy_count',
+			'warnings'     => 'warnings_count',
+		);
+
+		$sort_key = $columns[ (string) $request->get_param( 'order_by' ) ];
+		$order    = 'asc' === (string) $request->get_param( 'order' ) ? 1 : -1;
+
+		uasort(
+			$rows,
+			function ( $a, $b ) use ( $sort_key, $order ) {
+				if ( $a[ $sort_key ] !== $b[ $sort_key ] ) {
+					return ( $a[ $sort_key ] <=> $b[ $sort_key ] ) * $order;
+				}
+
+				return strcmp( (string) $a['project']->path, (string) $b['project']->path );
+			}
+		);
+
+		$total = count( $rows );
+		$items = array_slice( $rows, (int) $pagination['offset'], (int) $pagination['per_page'], true );
+
+		$data = array();
+		foreach ( $items as $row ) {
+			$data[] = $this->prepare_response_for_collection(
+				$this->prepare_progress_row_for_response( $row, $locale_slug, $set_slug, $request )
+			);
+		}
+
+		$response = rest_ensure_response( $data );
+
+		return $this->add_pagination_headers( $response, $total, $pagination, $request );
+	}
+
+	/**
+	 * Loads a project for the progress roll-up, memoised per request.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int   $project_id The project ID.
+	 * @param array $projects  Memo table the loaded projects are kept in, by ID.
+	 * @return GP_Project|false The project, or false when it does not exist.
+	 */
+	protected function progress_project( $project_id, &$projects ) {
+		$project_id = (int) $project_id;
+
+		if ( $project_id < 1 ) {
+			return false;
+		}
+
+		if ( ! isset( $projects[ $project_id ] ) ) {
+			$projects[ $project_id ] = GP::$project->get( $project_id );
+		}
+
+		return $projects[ $project_id ];
+	}
+
+	/**
+	 * Prepares one progress row for the response.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param array           $row         The rolled-up counts and the row's project.
+	 * @param string          $locale_slug The locale slug.
+	 * @param string          $set_slug    The set slug the counts were rolled up for.
+	 * @param WP_REST_Request $request     The request.
+	 * @return WP_REST_Response The response.
+	 */
+	protected function prepare_progress_row_for_response( $row, $locale_slug, $set_slug, $request ) {
+		$project   = $row['project'];
+		$parent_id = (int) $project->parent_project_id;
+
+		$data = array(
+			'project'                => array(
+				'id'                  => (int) $project->id,
+				'name'                => (string) $project->name,
+				'slug'                => (string) $project->slug,
+				'path'                => (string) $project->path,
+				'description'         => (string) $project->description,
+				'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
+				'source_url_template' => (string) $project->source_url_template,
+				'active'              => (bool) $project->active,
+			),
+			'locale'                 => (string) $locale_slug,
+			'set'                    => (string) $set_slug,
+			'current_count'          => (int) $row['current_count'],
+			'untranslated_count'     => (int) $row['untranslated_count'],
+			'waiting_count'          => (int) $row['waiting_count'],
+			'fuzzy_count'            => (int) $row['fuzzy_count'],
+			'warnings_count'         => (int) $row['warnings_count'],
+			'changesrequested_count' => (int) $row['changesrequested_count'],
+			'all_count'              => (int) $row['all_count'],
+			'percent_translated'     => (int) $row['percent_translated'],
+		);
+
+		$response = rest_ensure_response( $data );
+
+		$response->add_link(
+			'up',
+			rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . rawurlencode( (string) $locale_slug ) )
+		);
+
+		$response->add_link(
+			'project',
+			rest_url( trailingslashit( $this->namespace ) . 'projects/' . $data['project']['id'] )
+		);
+
+		return $response;
 	}
 
 	/**
@@ -641,6 +1025,106 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				) + $count,
 				'all_count'     => array(
 					'description' => __( 'Number of originals in the project.', 'glotpress' ),
+				) + $count,
+			),
+		);
+
+		return $this->add_additional_fields_schema( $schema );
+	}
+
+	/**
+	 * Retrieves the schema of a locale project progress row.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_locale_projects_progress_schema() {
+		$project = array(
+			'type'       => 'object',
+			'context'    => array( 'view' ),
+			'readonly'   => true,
+			'properties' => array(
+				'id'                => array(
+					'description' => __( 'Unique identifier for the project.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'name'              => array(
+					'description' => __( 'Name of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'slug'              => array(
+					'description' => __( 'Slug of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'path'              => array(
+					'description' => __( 'Path of the project.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'parent_project_id' => array(
+					'description' => __( 'ID of the parent project, or null for a top-level project.', 'glotpress' ),
+					'type'        => array( 'integer', 'null' ),
+				),
+				'active'            => array(
+					'description' => __( 'Whether the project is active.', 'glotpress' ),
+					'type'        => 'boolean',
+				),
+			),
+		);
+
+		$count = array(
+			'context'  => array( 'view' ),
+			'readonly' => true,
+			'type'     => 'integer',
+		);
+
+		$schema = array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_locale_project_progress',
+			'type'       => 'object',
+			'properties' => array(
+				'project'                => array(
+					'description' => __( 'The project the rolled-up counts belong to.', 'glotpress' ),
+					'type'        => 'object',
+					'context'     => array( 'view' ),
+					'readonly'    => true,
+					'properties'  => $project['properties'],
+				),
+				'locale'                 => array(
+					'description' => __( 'Slug of the locale the counts were rolled up for.', 'glotpress' ),
+					'type'        => 'string',
+					'context'     => array( 'view' ),
+					'readonly'    => true,
+				),
+				'set'                    => array(
+					'description' => __( 'Slug of the translation set the counts were rolled up for.', 'glotpress' ),
+					'type'        => 'string',
+					'context'     => array( 'view' ),
+					'readonly'    => true,
+				),
+				'current_count'          => array(
+					'description' => __( 'Number of current translations rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'untranslated_count'     => array(
+					'description' => __( 'Number of untranslated strings rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'waiting_count'          => array(
+					'description' => __( 'Number of waiting translations rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'fuzzy_count'            => array(
+					'description' => __( 'Number of fuzzy translations rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'warnings_count'         => array(
+					'description' => __( 'Number of translations with warnings rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'changesrequested_count' => array(
+					'description' => __( 'Number of changesrequested translations rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'all_count'              => array(
+					'description' => __( 'Number of originals rolled up from the project and its sub-projects.', 'glotpress' ),
+				) + $count,
+				'percent_translated'     => array(
+					'description' => __( 'Percent of the rolled-up originals that are current, floored like GP_Translation_Set::percent_translated().', 'glotpress' ),
 				) + $count,
 			),
 		);

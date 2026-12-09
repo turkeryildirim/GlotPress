@@ -60,6 +60,17 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	const SETTABLE_STATUSES = array( 'current', 'waiting', 'rejected', 'fuzzy', 'changesrequested' );
 
 	/**
+	 * The categories the project strings endpoint can list.
+	 *
+	 * The names mirror the editor's filter toolbar, and every value maps to the same
+	 * `GP_Translation::for_translation()` query the corresponding toolbar link produces.
+	 *
+	 * @since 4.2.0
+	 * @var array
+	 */
+	const STRINGS_FILTERS = array( 'all', 'translated', 'untranslated', 'waiting', 'fuzzy', 'warnings' );
+
+	/**
 	 * Registers the routes.
 	 *
 	 * @since 4.2.0
@@ -157,6 +168,20 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 							'required'    => true,
 						),
 					),
+				),
+				'schema' => array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this->namespace,
+			'/projects/(?P<id>\d+)/strings',
+			array(
+				array(
+					'methods'             => WP_REST_Server::READABLE,
+					'callback'            => array( $this, 'get_project_strings' ),
+					'permission_callback' => '__return_true',
+					'args'                => $this->get_project_strings_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
 			)
@@ -269,6 +294,263 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		);
 
 		return $params;
+	}
+
+	/**
+	 * Retrieves the arguments of the project strings endpoint.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The arguments.
+	 */
+	public function get_project_strings_params() {
+		// The base pagination arguments only: this collection is scoped by its own
+		// arguments, not by the set-scoped collection's filters.
+		$params = parent::get_collection_params();
+
+		$params['id'] = array(
+			'description' => __( 'Unique identifier for the project. The strings of its own translation set and those of its sub-projects are listed.', 'glotpress' ),
+			'type'        => 'integer',
+			'required'    => true,
+		);
+
+		$params['locale'] = array(
+			'description'       => __( 'Locale of the translation sets whose strings are listed.', 'glotpress' ),
+			'type'              => 'string',
+			'required'          => true,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => array( $this, 'validate_locale' ),
+		);
+
+		$params['set'] = array(
+			'description'       => __( 'Slug of the translation sets whose strings are listed.', 'glotpress' ),
+			'type'              => 'string',
+			'default'           => 'default',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['translation_set_id'] = array(
+			'description'       => __( 'Narrow the collection to the strings of this one translation set of the project, instead of every set the project tree holds for the locale and set slug.', 'glotpress' ),
+			'type'              => 'integer',
+			'minimum'           => 1,
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		$params['filter'] = array(
+			'description'       => __( 'Which strings the collection holds: `all`, or one of the editor filter toolbar\'s categories — `translated`, `untranslated`, `waiting`, `fuzzy` or `warnings`.', 'glotpress' ),
+			'type'              => 'string',
+			'enum'              => self::STRINGS_FILTERS,
+			'default'           => 'all',
+			'sanitize_callback' => 'rest_sanitize_request_arg',
+			'validate_callback' => 'rest_validate_request_arg',
+		);
+
+		return $params;
+	}
+
+	/**
+	 * Returns the strings of a project and its sub-projects, filtered by category.
+	 *
+	 * The categories are the editor's filter toolbar over REST: instead of addressing one
+	 * translation set, the caller addresses a project — a whole plugin, or one of its
+	 * sub-projects — and the collection spans every set the addressed project tree holds
+	 * for the locale and set slug. Each row carries its own `translation_set_id`, so a
+	 * client can tell the sets apart, and the row shape is the translation row shape:
+	 * a `waiting` row can be approved with `PATCH /translations/{id}`, an `untranslated`
+	 * row carries the `original_id` and `translation_set_id` a `POST /translations` needs.
+	 *
+	 * `untranslated` is what the toolbar's Untranslated filter shows: originals with no
+	 * translation that is not `rejected` or `old`, which is also what
+	 * `GP_Translation_Set::untranslated_count()` counts — the two endpoints cannot disagree.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	public function get_project_strings( $request ) {
+		global $wpdb;
+
+		$pagination = $this->get_pagination( $request );
+		if ( is_wp_error( $pagination ) ) {
+			return $pagination;
+		}
+
+		$project = GP::$project->get( (int) $request->get_param( 'id' ) );
+
+		if ( ! $project ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
+		}
+
+		$locale   = (string) $request->get_param( 'locale' );
+		$set_slug = (string) $request->get_param( 'set' );
+
+		// The addressed project plus its active sub-projects: together their sets make up
+		// the collection, the way a plugin's locale page lists each sub-project's set.
+		$project_ids = array_map(
+			'intval',
+			$wpdb->get_col(
+				$wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					"SELECT id FROM {$wpdb->gp_projects} WHERE id = %d OR ( path LIKE %s AND active = '1' )",
+					(int) $project->id,
+					$wpdb->esc_like( $project->path ) . '/%'
+				)
+			)
+		);
+
+		$requested_set_id = $request->get_param( 'translation_set_id' );
+
+		if ( null !== $requested_set_id ) {
+			// One set of the tree: the caller resolved the set once and filters per set.
+			$requested_set = GP::$translation_set->get( (int) $requested_set_id );
+
+			if ( ! $requested_set ) {
+				return $this->not_found_error(
+					'translation_set',
+					__( 'Invalid translation set ID.', 'glotpress' )
+				);
+			}
+
+			if (
+				! in_array( (int) $requested_set->project_id, $project_ids, true ) ||
+				(string) $requested_set->locale !== $locale ||
+				(string) $requested_set->slug !== $set_slug
+			) {
+				return $this->invalid_param_error(
+					__( 'The translation set does not belong to the addressed project, locale and set slug.', 'glotpress' )
+				);
+			}
+
+			$sets = array( $requested_set );
+		} else {
+			$set_id_placeholders = implode( ',', array_fill( 0, count( $project_ids ), '%d' ) );
+			$set_query_args      = array_merge( array( $locale, $set_slug ), $project_ids );
+
+			$sets = GP::$translation_set->many(
+				// phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The %d list is built dynamically in $set_id_placeholders.
+				$wpdb->prepare(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+					"SELECT * FROM {$wpdb->gp_translation_sets} WHERE locale = %s AND slug = %s AND project_id IN ( {$set_id_placeholders} )",
+					$set_query_args
+				)
+			);
+
+			if ( ! $sets ) {
+				return $this->not_found_error(
+					'translation_set',
+					__( 'No translation set with this slug exists for this project and locale.', 'glotpress' )
+				);
+			}
+		}
+
+		$set_ids = array_map( 'intval', wp_list_pluck( $sets, 'id' ) );
+		$in_sets = implode( ',', $set_ids );
+
+		// An untranslated row is an original of one of the sets' projects: without this
+		// scoping every original outside the listed sets would read as untranslated.
+		$set_project_ids = array_map( 'intval', array_unique( wp_list_pluck( $sets, 'project_id' ) ) );
+		$in_projects     = implode( ',', $set_project_ids );
+
+		$where = " AND o.status = '+active' AND o.project_id IN ( {$in_projects} )";
+
+		// Hidden originals are disclosed only to writers of the addressed project — the
+		// same rule the set-scoped collection applies, judged on the project the caller
+		// chose to address.
+		if ( ! GP::$permission->current_user_can( 'write', 'project', (int) $project->id ) ) {
+			$where .= ' AND o.priority > -2';
+		}
+
+		$filter = (string) $request->get_param( 'filter' );
+
+		if ( 'untranslated' === $filter || 'all' === $filter ) {
+			// The toolbar's Untranslated and All views join from the originals side, so an
+			// original with no translation keeps its row: the LEFT join skips `rejected`
+			// and `old`, exactly as GP_Translation::for_translation() does.
+			$join = "LEFT JOIN {$wpdb->gp_translations} AS t ON o.id = t.original_id AND t.translation_set_id IN ( {$in_sets} ) AND t.status NOT IN ( 'rejected', 'old' )";
+
+			if ( 'untranslated' === $filter ) {
+				$where .= ' AND t.translation_0 IS NULL';
+			} else {
+				$where .= " AND ( t.translation_0 IS NULL OR t.status IN ( 'current', 'waiting', 'fuzzy', 'changesrequested' ) )";
+			}
+		} else {
+			$join = "INNER JOIN {$wpdb->gp_translations} AS t ON o.id = t.original_id AND t.translation_set_id IN ( {$in_sets} )";
+
+			switch ( $filter ) {
+				case 'translated':
+					$where .= " AND t.status = 'current'";
+					break;
+				case 'waiting':
+					$where .= " AND t.status = 'waiting'";
+					break;
+				case 'fuzzy':
+					$where .= " AND t.status = 'fuzzy'";
+					break;
+				default: // 'warnings': the toolbar's Warnings view — every status but rejected/old, warnings present.
+					$where .= " AND t.status IN ( 'current', 'waiting', 'fuzzy', 'changesrequested' ) AND t.warnings IS NOT NULL AND t.warnings != ''";
+			}
+		}
+
+		$from  = "FROM {$wpdb->gp_originals} AS o {$join}";
+		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				// The `o.id AS original_id` alias follows `t.*`, so the original's own ID
+				// wins for every row — for an untranslated row `t.*` is entirely null.
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"SELECT t.*, o.id AS original_id, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added, o.project_id {$from} WHERE 1=1 {$where} ORDER BY o.id ASC, t.id ASC LIMIT %d OFFSET %d",
+				$pagination['per_page'],
+				$pagination['offset']
+			)
+		);
+
+		// An untranslated row carries no translation, so its set is not on the row: it is
+		// the set of the original's own project, which the listed sets identify.
+		$set_by_project = array();
+		foreach ( $sets as $set ) {
+			$set_by_project[ (int) $set->project_id ] = (int) $set->id;
+		}
+
+		$data = array();
+		foreach ( $rows as $row ) {
+			if ( null === $row->id && isset( $set_by_project[ (int) $row->project_id ] ) ) {
+				$row->translation_set_id = $set_by_project[ (int) $row->project_id ];
+			}
+
+			$data[] = $this->prepare_response_for_collection(
+				$this->prepare_row_for_response( $row, $request )
+			);
+		}
+
+		$response = rest_ensure_response( $data );
+
+		return $this->add_pagination_headers( $response, $total, $pagination, $request );
+	}
+
+	/**
+	 * Returns the route a pagination link points at.
+	 *
+	 * The project strings collection lives under its project, so the links keep the
+	 * project's path; every other route this controller serves is flat.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return string The route, relative to the namespace.
+	 */
+	protected function get_pagination_route( WP_REST_Request $request ) {
+		if ( preg_match( '/\/strings$/', (string) $request->get_route() ) ) {
+			return 'projects/' . (int) $request->get_param( 'id' ) . '/strings';
+		}
+
+		return $this->rest_base;
 	}
 
 	/**
@@ -1527,11 +1809,11 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		}
 
 		$data = array(
-			'id'                 => (int) $row->id,
+			'id'                 => null === $row->id ? null : (int) $row->id,
 			'original_id'        => (int) $row->original_id,
 			'translation_set_id' => (int) $row->translation_set_id,
 			'user_id'            => null === $row->user_id ? null : (int) $row->user_id,
-			'status'             => (string) $row->status,
+			'status'             => null === $row->status ? null : (string) $row->status,
 			'translations'       => $forms,
 			'singular'           => (string) $row->singular,
 			'plural'             => null === $row->plural ? null : (string) $row->plural,
@@ -1540,10 +1822,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			'extracted_comments' => null === $row->comment ? null : (string) $row->comment,
 			'priority'           => (int) $row->priority,
 			'original_status'    => '-obsolete' === $row->original_status ? 'obsolete' : 'active',
-			'date_added'         => (string) $row->date_added,
+			'date_added'         => null === $row->date_added ? null : (string) $row->date_added,
 			'date_modified'      => null === $row->date_modified ? null : (string) $row->date_modified,
 			'warnings'           => empty( $row->warnings ) ? null : maybe_unserialize( $row->warnings ),
-			'row_id'             => (int) $row->original_id . '-' . (int) $row->id,
+			'row_id'             => null === $row->id ? null : (int) $row->original_id . '-' . (int) $row->id,
 			'user'               => $this->user_summary( $row->user_id ),
 			'user_last_modified' => $this->user_summary( $row->user_id_last_modified ),
 			'flags'              => $this->flags( (int) $row->priority ),
@@ -1667,8 +1949,8 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			'type'       => 'object',
 			'properties' => array(
 				'id'                 => array(
-					'description' => __( 'Unique identifier for the translation.', 'glotpress' ),
-					'type'        => 'integer',
+					'description' => __( 'Unique identifier for the translation, or null for an untranslated string.', 'glotpress' ),
+					'type'        => array( 'integer', 'null' ),
 					'context'     => array( 'view' ),
 					'readonly'    => true,
 				),
@@ -1691,9 +1973,9 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'readonly'    => true,
 				),
 				'status'             => array(
-					'description' => __( 'Status of the translation.', 'glotpress' ),
-					'type'        => 'string',
-					'enum'        => GP_Translation::$statuses,
+					'description' => __( 'Status of the translation, or null for an untranslated string.', 'glotpress' ),
+					'type'        => array( 'string', 'null' ),
+					'enum'        => array_merge( GP_Translation::$statuses, array( null ) ),
 					'context'     => array( 'view' ),
 					'readonly'    => true,
 				),
@@ -1734,8 +2016,8 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'readonly'    => true,
 				),
 				'date_added'         => array(
-					'description' => __( 'Date the translation was added.', 'glotpress' ),
-					'type'        => 'string',
+					'description' => __( 'Date the translation was added, or null for an untranslated string.', 'glotpress' ),
+					'type'        => array( 'string', 'null' ),
 					'context'     => array( 'view' ),
 					'readonly'    => true,
 				),
@@ -1747,8 +2029,8 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'readonly'    => true,
 				),
 				'row_id'             => array(
-					'description' => __( 'Legacy editor identifier, original ID and translation ID. `id` is the canonical identifier.', 'glotpress' ),
-					'type'        => 'string',
+					'description' => __( 'Legacy editor identifier, original ID and translation ID, or null for an untranslated string. `id` is the canonical identifier.', 'glotpress' ),
+					'type'        => array( 'string', 'null' ),
 					'context'     => array( 'view' ),
 					'readonly'    => true,
 				),
