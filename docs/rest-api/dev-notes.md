@@ -130,7 +130,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1283 tests
+vendor/bin/phpunit                       # 1284 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
@@ -146,6 +146,29 @@ Two host quirks to be aware of:
 ## Endpoint notes
 
 Endpoints are documented here as they are implemented.
+
+### The OpenAPI contract (`openapi.yaml`)
+
+`docs/rest-api/openapi.yaml` is the machine-readable version of this document: OpenAPI
+3.0.3, every route, argument, request body, response schema, header and error code. It is
+generated, not hand-maintained:
+
+1. the live route index (`/wp-json/glotpress/v1`) supplies the routes, methods and
+   arguments — the same source `WP_REST_Server` dispatches against;
+2. each route's `OPTIONS` response supplies the item schemas, converted from the
+   draft-04 shape WordPress serves to OpenAPI 3 (`type: [x, null]` becomes
+   `nullable: true`; the `warnings` union becomes a `oneOf`; argument-level `required`
+   flags inside nested schemas are dropped);
+3. this README supplies the curated parts — each endpoint's summary and its status-code
+   table, which becomes the per-operation error responses with the `Error` schema.
+
+`GP_Test_REST_Contract::test_openapi_document_matches_the_registered_routes` is the drift
+guard: it walks the registered routes, converts the patterns to path templates with the
+same one-line regex the generator uses, and asserts the paths and methods sections of the
+document match exactly, in registration order, with one `operationId:` per (route, method)
+pair. Adding or removing a route without regenerating the document fails the suite.
+Regenerate with the generator against a running integration environment after every
+endpoint change.
 
 ### `GET /formats` (SYS-02)
 

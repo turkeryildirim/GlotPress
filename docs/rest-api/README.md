@@ -6,6 +6,9 @@ glossaries, locales and permissions over HTTP as JSON.
 - **Base URL:** `<site-url>/wp-json/glotpress/v1`
 - **Namespace:** `glotpress/v1`
 - **Content type:** `application/json`
+- **Machine-readable contract:** [`openapi.yaml`](openapi.yaml) — every route, argument,
+  schema, response and error code as an OpenAPI 3.0.3 document, kept in sync with the
+  registered routes by a contract test.
 
 > **Status:** in development. This document grows with the implementation; endpoints are
 > listed in the index only once they are implemented and tested.
