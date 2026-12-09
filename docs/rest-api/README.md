@@ -7,11 +7,7 @@ glossaries, locales and permissions over HTTP as JSON.
 - **Namespace:** `glotpress/v1`
 - **Content type:** `application/json`
 - **Machine-readable contract:** [`openapi.yaml`](openapi.yaml) — every route, argument,
-  schema, response and error code as an OpenAPI 3.0.3 document, kept in sync with the
-  registered routes by a contract test.
-
-> **Status:** in development. This document grows with the implementation; endpoints are
-> listed in the index only once they are implemented and tested.
+  schema, response and error code as an OpenAPI 3.0.3 document.
 
 ## Authentication
 
@@ -101,7 +97,9 @@ Errors use the WordPress error shape:
 }
 ```
 
-Error codes are stable. The full registry is in [dev-notes.md](dev-notes.md).
+Error codes are stable. Each endpoint's status table below names every code it can
+return; `openapi.yaml` carries the same codes per operation. Codes marked
+`glotpress_{type}_not_found` are per resource, e.g. `glotpress_project_not_found`.
 
 ## Endpoint index
 
@@ -2109,8 +2107,8 @@ project, which owns a tree.
 
 **Differences from the legacy `/api/` surface:** the legacy flows were the HTML forms on
 the set pages, which could also move a set between projects. The REST pair keeps the gates
-(write to create and edit, delete to delete) and pins the set to its project and locale, as
-the plan's argument list does. A duplicate slug is answered with `409` instead of surfacing
+(write to create and edit, delete to delete) and pins the set to its project and locale.
+A duplicate slug is answered with `409` instead of surfacing
 the database's unique key as a storage failure.
 
 ### `POST /glossaries`
