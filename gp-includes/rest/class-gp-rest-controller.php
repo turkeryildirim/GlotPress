@@ -334,6 +334,25 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 	}
 
 	/**
+	 * Validates a locale argument: it must exist in the GlotPress locale registry.
+	 *
+	 * Shared by every endpoint that takes a locale as an argument. Core wraps the error
+	 * into the WordPress-standard argument shape, with the detail under `data.params`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $locale The locale slug.
+	 * @return true|WP_Error True when valid, an error otherwise.
+	 */
+	public function validate_locale( $locale ) {
+		if ( GP_Locales::by_slug( (string) $locale ) ) {
+			return true;
+		}
+
+		return $this->invalid_locale_error();
+	}
+
+	/**
 	 * Returns the format keys the import endpoints accept.
 	 *
 	 * Every registered format can be imported except `php`, which is export-only, matching

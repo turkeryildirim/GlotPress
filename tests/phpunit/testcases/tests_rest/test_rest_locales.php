@@ -551,4 +551,407 @@ class GP_Test_REST_Locales_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'slug', $data['endpoints'][0]['args'] );
 		$this->assertArrayHasKey( 'set', $data['endpoints'][0]['args'] );
 	}
+
+	/**
+	 * Creates a family for the progress tests: one plugin under a parent, with two
+	 * sub-projects that each hold a set of the locale.
+	 *
+	 * @param string $name   Plugin name; used for the slug and path.
+	 * @param int    $parent Parent project ID.
+	 * @return array `[ plugin, dev_set, stable_set ]`.
+	 */
+	private function progress_plugin( $name, $parent = 0 ) {
+		$plugin = $this->factory->project->create(
+			array(
+				'name'               => $name,
+				'slug'               => $name,
+				'parent_project_id'  => $parent,
+				'active'             => 1,
+			)
+		);
+
+		$sets = array();
+		foreach ( array( 'dev', 'stable' ) as $sub ) {
+			$sub_project = $this->factory->project->create(
+				array(
+					'name'              => $sub,
+					'slug'              => $sub,
+					'parent_project_id' => $plugin->id,
+					'active'            => 1,
+				)
+			);
+
+			$sets[ $sub ] = $this->factory->translation_set->create(
+				array(
+					'project_id' => $sub_project->id,
+					'locale'     => 'de',
+					'slug'       => 'default',
+				)
+			);
+		}
+
+		return array( $plugin, $sets['dev'], $sets['stable'] );
+	}
+
+	/**
+	 * Creates an original with a translation in the given set and status.
+	 *
+	 * @param GP_Translation_Set $set    The set.
+	 * @param string             $status Translation status.
+	 * @param array              $args   Extra arguments.
+	 * @return GP_Translation The translation.
+	 */
+	private function progress_translation( $set, $status, $args = array() ) {
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $set->project_id,
+				'status'     => '+active',
+			) + ( isset( $args['original'] ) ? $args['original'] : array() )
+		);
+
+		return $this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translation_0'      => 'Uebersetzung',
+				'status'             => $status,
+			) + ( isset( $args['translation'] ) ? $args['translation'] : array() )
+		);
+	}
+
+	/**
+	 * The progress rows roll a plugin's sub-project sets into one row.
+	 */
+	public function test_get_locale_projects_progress_rolls_up_counts() {
+		list( , $dev, $stable ) = $this->progress_plugin( 'alpha' );
+
+		$this->progress_translation( $dev, 'current' );
+		$this->progress_translation( $dev, 'waiting' );
+		$this->progress_translation( $stable, 'current' );
+		$this->progress_translation( $stable, 'fuzzy' );
+
+		// An original without any translation, which is part of the rollup.
+		$this->factory->original->create( array( 'project_id' => $stable->project_id, 'status' => '+active' ) );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 1, $response->get_data() );
+
+		$row = $response->get_data()[0];
+
+		$this->assertSame( 'alpha', $row['project']['slug'] );
+		$this->assertSame( 'de', $row['locale'] );
+		$this->assertSame( 'default', $row['set'] );
+
+		$this->assertSame( 2, $row['current_count'] );
+		$this->assertSame( 1, $row['waiting_count'] );
+		$this->assertSame( 1, $row['fuzzy_count'] );
+		$this->assertSame( 1, $row['untranslated_count'] );
+		$this->assertSame( 5, $row['all_count'] );
+		$this->assertSame( 40, $row['percent_translated'] ); // floor( 2 / 5 * 100 ).
+	}
+
+	/**
+	 * A row answers the same fields for every column, and links to its project.
+	 */
+	public function test_get_locale_projects_progress_row_shape_and_links() {
+		list( $plugin, , ) = $this->progress_plugin( 'alpha' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$row   = $response->get_data()[0];
+		$links = $row['_links'];
+
+		$this->assertSame( $plugin->id, $row['project']['id'] );
+		$this->assertSame( 'alpha', $row['project']['path'] );
+
+		foreach ( array( 'current_count', 'untranslated_count', 'waiting_count', 'fuzzy_count', 'warnings_count', 'changesrequested_count', 'all_count', 'percent_translated' ) as $field ) {
+			$this->assertArrayHasKey( $field, $row );
+		}
+
+		$this->assertStringEndsWith( '/locales/de', $links['up'][0]['href'] );
+		$this->assertStringEndsWith( '/projects/' . $plugin->id, $links['project'][0]['href'] );
+	}
+
+	/**
+	 * order_by ranks the rows by the rolled-up count, either direction.
+	 */
+	public function test_get_locale_projects_progress_orders_by_waiting() {
+		list( , $busy_dev ) = $this->progress_plugin( 'alpha' );
+		list( , $calm_dev ) = $this->progress_plugin( 'beta' );
+
+		$this->progress_translation( $busy_dev, 'waiting' );
+		$this->progress_translation( $busy_dev, 'waiting' );
+		$this->progress_translation( $calm_dev, 'waiting' );
+
+		$most = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'order_by' => 'waiting' ) );
+
+		$this->assertSame( array( 'alpha', 'beta' ), wp_list_pluck( wp_list_pluck( $most->get_data(), 'project' ), 'path' ) );
+
+		$least = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'order_by' => 'waiting', 'order' => 'asc' ) );
+
+		$this->assertSame( array( 'beta', 'alpha' ), wp_list_pluck( wp_list_pluck( $least->get_data(), 'project' ), 'path' ) );
+	}
+
+	/**
+	 * The default ordering is the percent, most complete first.
+	 */
+	public function test_get_locale_projects_progress_orders_by_percent_by_default() {
+		list( , $half_dev ) = $this->progress_plugin( 'alpha' );
+		list( , $full_dev ) = $this->progress_plugin( 'beta' );
+
+		$this->progress_translation( $half_dev, 'current' );
+		$this->factory->original->create( array( 'project_id' => $half_dev->project_id, 'status' => '+active' ) );
+
+		$this->progress_translation( $full_dev, 'current' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertSame( array( 'beta', 'alpha' ), wp_list_pluck( wp_list_pluck( $response->get_data(), 'project' ), 'path' ) );
+		$this->assertSame( array( 100, 50 ), wp_list_pluck( $response->get_data(), 'percent_translated' ) );
+	}
+
+	/**
+	 * The percent band is inclusive and reflected in the totals.
+	 */
+	public function test_get_locale_projects_progress_percent_band() {
+		list( , $full_dev ) = $this->progress_plugin( 'alpha' );
+		list( , $half_dev ) = $this->progress_plugin( 'beta' );
+
+		$this->progress_translation( $full_dev, 'current' );
+		$this->progress_translation( $half_dev, 'current' );
+		$this->factory->original->create( array( 'project_id' => $half_dev->project_id, 'status' => '+active' ) );
+
+		// The half project only.
+		$between = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'percent_min' => 50, 'percent_max' => 99 ) );
+
+		$this->assertCount( 1, $between->get_data() );
+		$this->assertSame( 'beta', $between->get_data()[0]['project']['path'] );
+		$this->assertSame( 1, (int) $between->get_headers()['X-WP-Total'] );
+
+		// The band bounds are inclusive.
+		$at_bounds = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'percent_min' => 50, 'percent_max' => 100 ) );
+
+		$this->assertSame( 2, (int) $at_bounds->get_headers()['X-WP-Total'] );
+	}
+
+	/**
+	 * project_id scopes the collection to the active children of one project.
+	 */
+	public function test_get_locale_projects_progress_scopes_to_a_parent_project() {
+		$family = $this->factory->project->create( array( 'name' => 'Family', 'slug' => 'family', 'active' => 1 ) );
+
+		list( $inside, , ) = $this->progress_plugin( 'inside', $family->id );
+		$this->progress_plugin( 'outside' );
+
+		$this->factory->translation_set->create(
+			array(
+				'project_id' => $family->id,
+				'locale'     => 'de',
+				'slug'       => 'default',
+			)
+		);
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'project_id' => $family->id ) );
+
+		$this->assertCount( 1, $response->get_data() );
+
+		$row = $response->get_data()[0];
+
+		// The family's own set is not one of its children.
+		$this->assertSame( $inside->id, $row['project']['id'] );
+		$this->assertSame( 0, $row['all_count'] );
+	}
+
+	/**
+	 * Sets under inactive sub-projects, and inactive plugins, never reach a row.
+	 */
+	public function test_get_locale_projects_progress_omits_inactive_projects() {
+		$active = $this->factory->project->create( array( 'name' => 'Active', 'slug' => 'active', 'active' => 1 ) );
+		$this->factory->translation_set->create( array( 'project_id' => $active->id, 'locale' => 'de' ) );
+
+		$inactive = $this->factory->project->create( array( 'name' => 'Inactive', 'slug' => 'inactive', 'active' => 0 ) );
+		$this->factory->translation_set->create( array( 'project_id' => $inactive->id, 'locale' => 'de' ) );
+
+		// An active sub-project under an inactive parent: the locale page's orphan rule.
+		$orphan = $this->factory->project->create( array( 'name' => 'Orphan', 'slug' => 'orphan', 'parent_project_id' => $inactive->id, 'active' => 1 ) );
+		$this->factory->translation_set->create( array( 'project_id' => $orphan->id, 'locale' => 'de' ) );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertSame( array( 'active' ), wp_list_pluck( wp_list_pluck( $response->get_data(), 'project' ), 'slug' ) );
+	}
+
+	/**
+	 * The hidden-original rule applies to the rolled-up counts, like every other count.
+	 */
+	public function test_get_locale_projects_progress_counts_respect_hidden_originals() {
+		list( , $dev ) = $this->progress_plugin( 'alpha' );
+
+		$this->progress_translation( $dev, 'current' );
+		$this->progress_translation(
+			$dev,
+			'current',
+			array(
+				'original' => array(
+					'priority' => -2,
+				),
+			)
+		);
+
+		$public  = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+		$writer = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $writer,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => $dev->project_id,
+			)
+		);
+		wp_set_current_user( $writer );
+
+		$private = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertSame( 1, $public->get_data()[0]['current_count'] );
+		$this->assertSame( 1, $public->get_data()[0]['all_count'] );
+
+		$this->assertSame( 2, $private->get_data()[0]['current_count'] );
+		$this->assertSame( 2, $private->get_data()[0]['all_count'] );
+	}
+
+	/**
+	 * The Link header keeps the nested path, the scope and the band.
+	 */
+	public function test_get_locale_projects_progress_sends_the_link_header() {
+		$family = $this->factory->project->create( array( 'name' => 'Family', 'slug' => 'family', 'active' => 1 ) );
+
+		$this->progress_plugin( 'alpha', $family->id );
+		$this->progress_plugin( 'beta', $family->id );
+
+		$response = $this->dispatch(
+			'GET',
+			'/locales/de/projects/progress',
+			array(
+				'project_id'  => $family->id,
+				'per_page'    => 1,
+				'percent_min' => 0,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 2, (int) $headers['X-WP-Total'] );
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/locales/de/projects/progress?', $link );
+		$this->assertStringContainsString( 'project_id', $link );
+		$this->assertStringContainsString( 'percent_min', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
+	 * Sad path: an unknown locale is a 404.
+	 */
+	public function test_get_locale_projects_progress_unknown_locale_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/locales/zzz/projects/progress' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_locale_not_found', $response );
+	}
+
+	/**
+	 * Sad path: a set slug no project of the locale has is a 404.
+	 */
+	public function test_get_locale_projects_progress_unknown_set_slug_returns_not_found() {
+		$this->progress_plugin( 'alpha' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'set' => 'missing' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_set_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an unknown scope project is a 404.
+	 */
+	public function test_get_locale_projects_progress_unknown_scope_returns_not_found() {
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'project_id' => 999999 ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * Sad path: the ordering arguments are validated.
+	 */
+	public function test_get_locale_projects_progress_rejects_invalid_ordering() {
+		$this->progress_plugin( 'alpha' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'order_by' => 'name' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'order' => 'up' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: the band bounds are validated, and a crossed band is rejected.
+	 */
+	public function test_get_locale_projects_progress_rejects_a_crossed_band() {
+		$this->progress_plugin( 'alpha' );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'percent_min' => 90, 'percent_max' => 10 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'percent_min' => 101 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: page and offset together are rejected.
+	 */
+	public function test_get_locale_projects_progress_rejects_page_and_offset_together() {
+		$this->progress_plugin( 'alpha' );
+
+		$response = $this->dispatch(
+			'GET',
+			'/locales/de/projects/progress',
+			array(
+				'page'   => 1,
+				'offset' => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'glotpress_invalid_pagination', $response );
+	}
+
+	/**
+	 * OPTIONS documents the progress schema and its arguments.
+	 */
+	public function test_get_locale_projects_progress_options_documents_the_schema() {
+		$data = $this->dispatch( 'OPTIONS', '/locales/de/projects/progress' )->get_data();
+
+		$this->assertSame( GP_REST_NAMESPACE, $data['namespace'] );
+
+		foreach ( array( 'project', 'locale', 'set', 'current_count', 'untranslated_count', 'waiting_count', 'fuzzy_count', 'warnings_count', 'all_count', 'percent_translated' ) as $property ) {
+			$this->assertArrayHasKey( $property, $data['schema']['properties'] );
+		}
+
+		foreach ( array( 'slug', 'set', 'project_id', 'order_by', 'order', 'percent_min', 'percent_max' ) as $arg ) {
+			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
 }

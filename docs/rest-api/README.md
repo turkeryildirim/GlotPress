@@ -743,6 +743,78 @@ Returns a single translation with its original's data. Translations of hidden or
 
 The response carries `self`, `collection`, `up` (the translation set) and `original` links.
 
+### `GET /projects/{id}/strings`
+
+Returns the strings of a project — its own translation set and those of its sub-projects —
+for one locale and set slug, filtered by category. The categories are the editor's filter
+toolbar over REST: `translated`, `untranslated`, `waiting`, `fuzzy` and `warnings`, the same
+queries the toolbar links produce. Point the route at a whole plugin to span every
+sub-project's set, or at one sub-project to narrow to it; pass `translation_set_id` to
+narrow to a single set you resolved once.
+
+**Permission:** none. Hidden strings are only disclosed to callers who can write to the
+addressed project.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `locale` | string | — | **required**. Locale of the translation sets |
+| `set` | string | `default` | Slug of the translation sets |
+| `translation_set_id` | integer | — | Narrow the collection to the strings of this one set of the project |
+| `filter` | string | `all` | `all`, `translated`, `untranslated`, `waiting`, `fuzzy` or `warnings` |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/projects/2/strings?locale=de&filter=untranslated'
+```
+
+```json
+[
+  {
+    "id": null,
+    "original_id": 41,
+    "translation_set_id": 7,
+    "user_id": null,
+    "status": null,
+    "translations": [ null, null ],
+    "singular": "Hello world",
+    "…": "… the same fields as GET /translations/{id}"
+  }
+]
+```
+
+The rows are the `GET /translations/{id}` shape, so they are directly actionable: a
+`waiting` or `fuzzy` row can be approved with `PATCH /translations/{id}` using its `id`, and
+an `untranslated` row carries the `original_id` and `translation_set_id` a
+`POST /translations` submission needs. Each row names the set it belongs to in
+`translation_set_id`.
+
+`untranslated` is what the editor's Untranslated filter shows: originals with no translation
+that is not `rejected` or `old` — the same definition `GET /translation-sets/{id}`'s
+`untranslated_count` reports, so the collection and the counts cannot disagree. For an
+untranslated row the translation fields (`id`, `status`, `user_id`, `translations`,
+`row_id`, `date_added`) are `null`.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument is invalid, the `locale` is unknown, or `translation_set_id` names a set outside the addressed project, locale and set slug |
+| `404` | `glotpress_project_not_found` | No project has that ID |
+| `404` | `glotpress_translation_set_not_found` | No set of that locale and slug exists in the project tree, or no set has the given `translation_set_id` |
+
+**Differences from the legacy `/api/` surface:** the legacy filter toolbar only exists per
+translation set page; this endpoint is new. It spans a whole project tree in one collection
+and gives the Untranslated category a stable JSON contract — the legacy export's
+`filters[status]=untranslated` has no REST counterpart on the export endpoints.
+
 ### `GET /glossaries`
 
 Lists glossaries.
@@ -1002,6 +1074,85 @@ only as the locale HTML page, which nests sub projects under parents and adds th
 the parent's totals. The REST version returns flat rows without rollups. It also answers `404`
 whenever the locale has no set with the requested slug, including `default`, where the legacy
 page rendered an empty page.
+
+### `GET /locales/{slug}/projects/progress`
+
+Lists the projects of a locale **with rolled-up progress**: one row per project, its own
+counts and those of its sub-projects added together — the way a locale page's project card
+reports a whole plugin. The collection can be ordered by any of the counts and narrowed to
+a percent band, so "the plugins with the most waiting strings" and "the projects between
+50% and 99% translated, most complete first" are each one request.
+
+**Permission:** none. The endpoint is public, and the counts follow the hidden-string rule:
+callers who cannot write see the public counts.
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `set` | string | `default` | Slug of the translation sets whose counts are rolled up |
+| `project_id` | integer | — | Limit the collection to the active children of this project, e.g. the plugins of one family. Without it, every active top-level project of the locale is listed |
+| `order_by` | string | `percent` | `percent`, `translated`, `untranslated`, `waiting`, `fuzzy` or `warnings` |
+| `order` | string | `desc` | `desc` lists the biggest values first, `asc` the smallest |
+| `percent_min` | integer | — | Leave out projects below this percent, inclusive |
+| `percent_max` | integer | — | Leave out projects above this percent, inclusive |
+| `page` | integer | `1` | Page number |
+| `per_page` | integer | `10` | Items per page, maximum `100` |
+| `offset` | integer | — | Items to skip |
+
+**Example**
+
+```bash
+curl 'https://example.com/wp-json/glotpress/v1/locales/de/projects/progress?project_id=1&order_by=untranslated&order=desc&percent_min=50&percent_max=99'
+```
+
+```json
+[
+  {
+    "project": {
+      "id": 12,
+      "name": "A Plugin",
+      "slug": "a-plugin",
+      "path": "wp-plugins/a-plugin",
+      "description": "",
+      "parent_project_id": 1,
+      "source_url_template": "",
+      "active": true
+    },
+    "locale": "de",
+    "set": "default",
+    "current_count": 40,
+    "untranslated_count": 8,
+    "waiting_count": 0,
+    "fuzzy_count": 0,
+    "warnings_count": 0,
+    "changesrequested_count": 0,
+    "all_count": 48,
+    "percent_translated": 83
+  }
+]
+```
+
+`percent_translated` is the share of the rolled-up originals that are current, floored like
+`GET /translation-sets/{id}`'s `percent_translated`. Rows tie-break by project `path`, so
+pagination is stable. Sets of inactive projects, and sets under inactive ancestors, are not
+rolled up — the same projects the locale HTML page drops.
+
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
+| `400` | `rest_invalid_param` | An argument is invalid, out of range, or `percent_min` is greater than `percent_max` |
+| `404` | `glotpress_locale_not_found` | No locale has that slug |
+| `404` | `glotpress_project_not_found` | No project has the `project_id` given as scope |
+| `404` | `glotpress_translation_set_not_found` | The locale has no translation set with that `set` slug |
+
+**Differences from the legacy `/api/` surface:** none — this endpoint is new. The locale HTML
+page computes the same rollups for its project cards, and translate.wordpress.org's
+`?filter=percent-completed` view orders them by percent; the REST version makes both the
+rollups and the ordering a documented contract.
 
 ### `GET /meta`
 
