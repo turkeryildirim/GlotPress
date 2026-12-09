@@ -130,7 +130,7 @@ docker run -d --name gp-tests-mysql \
 export WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib
 bash tests/phpunit/bin/install-wp-tests.sh gp_tests root root 127.0.0.1:3307 latest
 
-vendor/bin/phpunit                       # 1255 tests
+vendor/bin/phpunit                       # 1248 tests
 vendor/bin/phpunit --group locales       # 501 tests
 ```
 
