@@ -466,6 +466,12 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		$update = array_diff_key( $this->get_create_params(), array( 'glossary_id' => '' ) );
 		unset( $update['term']['required'] );
 
+		// A PATCH changes only the sent keys. The create defaults would be injected by
+		// WordPress before the callback and silently overwrite the stored values.
+		foreach ( $update as $name => $param ) {
+			unset( $update[ $name ]['default'] );
+		}
+
 		return $params + $update;
 	}
 

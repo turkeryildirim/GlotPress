@@ -2462,8 +2462,8 @@ administrator.
 | --- | --- | --- | --- |
 | `user_id` | integer | — | **required**. User the permission is granted to |
 | `action` | string | — | **required**. One of `read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin` |
-| `object_type` | string | — | The object type. Omit for a permission that applies to everything |
-| `object_id` | string | — | The object ID. Omit for a permission that applies to everything |
+| `object_type` | string | — | The object type. Omit, together with `object_id`, for a permission that applies to everything |
+| `object_id` | string | — | The object ID. Omit, together with `object_type`, for a permission that applies to everything |
 
 **Example**
 
@@ -2483,7 +2483,7 @@ existing row is refused with `409`.
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the permission |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | The action is not one of the choices |
+| `400` | `rest_invalid_param` | The action is not one of the choices, or only one of `object_type`/`object_id` was sent |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the right for this grant |
 | `404` | `glotpress_user_not_found` | The grantee does not exist |

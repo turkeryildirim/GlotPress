@@ -480,6 +480,19 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			);
 		}
 
+		$object_type = $request->get_param( 'object_type' );
+		$object_id   = $request->get_param( 'object_id' );
+
+		// A permission either has both parts of an object reference or neither: an
+		// `object_type` without an `object_id` (or the reverse) matches nothing.
+		if ( ( null === $object_type ) !== ( null === $object_id ) ) {
+			return new WP_Error(
+				'rest_invalid_param',
+				__( 'object_type and object_id must be sent together.', 'glotpress' ),
+				array( 'status' => 400 )
+			);
+		}
+
 		$args = array(
 			'user_id' => $user_id,
 			'action'  => (string) $request->get_param( 'action' ),

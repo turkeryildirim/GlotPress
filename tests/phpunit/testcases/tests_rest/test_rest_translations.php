@@ -395,6 +395,36 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Pagination links preserve array filters instead of crashing.
+	 */
+	public function test_get_items_pagination_links_keep_array_filters() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->make_translation( $set );
+		}
+
+		$request = new WP_REST_Request( 'GET', '/' . GP_REST_NAMESPACE . '/translations' );
+		$request->set_query_params(
+			array(
+				'translation_set_id' => $set->id,
+				'priority'           => array( 0 ),
+				'per_page'           => 2,
+			)
+		);
+
+		$response = rest_do_request( $request );
+
+		$this->assertStatus( 200, $response );
+
+		$headers = $response->get_headers();
+
+		$this->assertArrayHasKey( 'Link', $headers );
+		$this->assertStringContainsString( 'page=2', $headers['Link'] );
+		$this->assertStringContainsString( 'priority%5B0%5D=0', $headers['Link'] );
+	}
+
+	/**
 	 * Sad path: page and offset together are rejected.
 	 */
 	public function test_get_items_rejects_page_and_offset_together() {
@@ -1122,6 +1152,42 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		$this->assertStatus( 422, $response );
 		$this->assertErrorCode( 'glotpress_invalid_translation', $response );
 		$this->assertNotEmpty( $response->get_data()['data']['messages'] );
+	}
+
+	/**
+	 * Sad path: a refused approval does not leave the new row behind.
+	 */
+	public function test_post_item_does_not_leave_a_row_when_approval_is_refused() {
+		list( $project, $set ) = $this->write_set();
+
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Hello',
+				'status'     => '+active',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		add_filter( 'gp_pre_can_set_translation_status', '__return_false' );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo' ),
+				'status'             => 'current',
+			)
+		);
+
+		remove_filter( 'gp_pre_can_set_translation_status', '__return_false' );
+
+		$this->assertStatus( 500, $response );
+		$this->assertErrorCode( 'glotpress_translation_storage_failed', $response );
+		$this->assertEmpty( GP::$translation->find_many( array( 'original_id' => $original->id ) ) );
 	}
 
 	/**

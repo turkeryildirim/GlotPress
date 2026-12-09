@@ -693,8 +693,10 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 		$entry = $this->make_entry(
 			$glossary,
 			array(
-				'term'        => 'world',
-				'translation' => 'Welt',
+				'term'           => 'world',
+				'translation'    => 'Welt',
+				'part_of_speech' => 'verb',
+				'comment'        => 'Keep this comment.',
 			)
 		);
 
@@ -712,9 +714,13 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'world', $data['term'] );
 		$this->assertSame( 'Erde', $data['translation'] );
+		$this->assertSame( 'verb', $data['part_of_speech'] );
+		$this->assertSame( 'Keep this comment.', $data['comment'] );
 
 		$stored = GP::$glossary_entry->get( $entry->id );
 
+		$this->assertSame( 'verb', $stored->part_of_speech );
+		$this->assertSame( 'Keep this comment.', $stored->comment );
 		$this->assertSame( get_current_user_id(), (int) $stored->last_edited_by );
 	}
 
