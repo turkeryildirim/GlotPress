@@ -12,7 +12,7 @@
  *
  * Every code the REST API can return is declared here with its HTTP status, so the error
  * vocabulary lives in one place instead of being repeated at each call site. Codes are
- * stable and part of the public contract; see `docs/rest-api/dev-notes.md`.
+ * stable and part of the public contract; see `docs/rest-api/README.md`.
  *
  * Resource-scoped `glotpress_{resource}_not_found` codes are resolved by pattern in
  * `gp_rest_error()` because the resource name is only known at call time.

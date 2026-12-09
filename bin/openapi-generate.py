@@ -496,7 +496,9 @@ for route, defn in discovery['routes'].items():
             args = endpoint['args']
             if isinstance(args, list):
                 args = {}
-            path_names = set(route_pattern.findall(route))
+            # In route-pattern order, deduplicated: parameter order must be stable
+            # across runs of the generator.
+            path_names = list(dict.fromkeys(route_pattern.findall(route)))
             op = {
                 'tags': [tag_for(template)],
                 'summary': first_sentence,
