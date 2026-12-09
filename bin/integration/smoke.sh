@@ -1147,6 +1147,168 @@ assert_status 404 "an unknown permission is a 404"
 assert_error_code 'glotpress_permission_not_found' "error code is glotpress_permission_not_found"
 
 echo
+echo "POST translation-set import/export"
+# The seeded validator has rights on project 1 and its children, so a fresh top-level project
+# gives a set the validator may not import into.
+request POST "${BASE}/projects" admin '{"name":"Rights Project"}'
+RIGHTS_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/translation-sets" admin '{"project_id":'"${RIGHTS_PROJECT_ID}"',"locale":"de"}'
+RIGHTS_SET_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+printf 'msgid "Hello world"\nmsgstr "Hallo Welt import"\n\nmsgid "Settings"\nmsgstr "Einstellungen import"\n' > "${TMP_DIR}/translations.po"
+TRANSLATIONS_PAYLOAD="$(jq -Rs '{format:"po",content:.,status:"waiting"}' "${TMP_DIR}/translations.po")"
+
+request POST "${BASE}/translation-sets/1/import" translator "${TRANSLATIONS_PAYLOAD}"
+assert_status 200 "a validator imports translations"
+assert_body '.translation_set_id == 1 and .format == "po" and .status == "waiting" and .imported == 2' "the import report counts both entries"
+
+request POST "${BASE}/translation-sets/1/import" admin "$(jq -Rs '{format:"po",content:.,status:"current"}' <<< 'msgid "Not in the project"
+msgstr "Nicht dabei"
+')"
+assert_status 200 "an admin imports as current"
+assert_body '.status == "current" and .imported == 0' "strings that match no original are reported as zero"
+
+request POST "${BASE}/translation-sets/1/import" translator '{"format":"po","content":"msgid \"Not in the project\"\nmsgstr \"Nicht dabei\"\n","status":"current"}'
+assert_status 200 "a set validator may import as current"
+assert_body '.status == "current" and .imported == 0' "the approver right covers current imports"
+
+request POST "${BASE}/translation-sets/${RIGHTS_SET_ID}/import" translator "$(jq -Rs '{format:"po",content:.,status:"current"}' <<< 'msgid "Anything"
+msgstr "Egal"
+')"
+assert_status 403 "importing needs a right on the set's project"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request DELETE "${BASE}/projects/${RIGHTS_PROJECT_ID}?force=true" admin
+assert_status 204 "the rights project is cleaned up"
+
+request POST "${BASE}/translation-sets/1/import" admin '{"format":"banana","content":"msgid \"\"\n"}'
+assert_status 400 "an unknown import format is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translation-sets/1/import" admin '{"format":"po","content":"this is not a PO file {\u0001\u0002"}'
+assert_status 422 "unparseable translations are a 422"
+assert_error_code 'glotpress_import_failed' "error code is glotpress_import_failed"
+
+request POST "${BASE}/translation-sets/1/import" admin '{"format":"po","content":"msgid \"\"\n","status":"fuzzy"}'
+assert_status 400 "only waiting and current are import statuses"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translation-sets/999999/import" admin '{"format":"po","content":"msgid \"\"\n"}'
+assert_status 404 "an unknown import set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request POST "${BASE}/translation-sets/1/import" '' '{"format":"po","content":"msgid \"\"\n"}'
+assert_status 401 "an anonymous import is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+printf 'msgid "Goodbye world"\nmsgstr "Auf Wiedersehen Welt import"\n' > "${TMP_DIR}/translations-file.po"
+BODY_FILE="${TMP_DIR}/translations-file-report.json"
+STATUS="$(curl -sS -X POST -o "${BODY_FILE}" -w '%{http_code}' -u "translator:$(cat "${STATE_DIR}/translator.password")" -F "file=@${TMP_DIR}/translations-file.po;type=text/x-po" "${BASE}/translation-sets/1/import-file")"
+if [[ "${STATUS}" == "200" ]]; then
+	pass "the multipart translations import succeeds (HTTP 200)"
+else
+	fail "the multipart translations import failed (HTTP ${STATUS})"
+fi
+assert_body '.format == "po" and .status == "waiting" and .imported == 1' "the file import uses the same parser"
+
+request POST "${BASE}/translation-sets/1/import-file" translator
+assert_status 400 "the translations file endpoint requires a file"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/translation-sets/1/export" admin
+assert_status 200 "the export returns the entries"
+assert_body 'type == "array" and length == 4' "the default export has every current string"
+assert_body 'all(.[]; has("context") and has("singular") and has("plural") and (.translations | type == "array" and length == 2))' "every entry has the export shape"
+assert_body '([.[] | select(.singular == "Hello world")][0].translations[0]) == "Moin Welt"' "the current translation is included"
+
+request GET "${BASE}/translation-sets/1/export?status=waiting" admin
+assert_body 'length == 3' "the status filter narrows the export to the imported suggestions"
+
+request GET "${BASE}/translation-sets/999999/export" admin
+assert_status 404 "an unknown export set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request GET "${BASE}/translation-sets/1/export-file?format=po" admin
+assert_status 200 "the export-file endpoint returns a download URL"
+assert_body '.format == "po" and .filename == "integration-de.po"' "the file name follows the format"
+assert_body '.url | test("/projects/integration/de/default/export-translations/?\\?format=po$")' "the URL points at the legacy download route"
+assert_body ".url | startswith(\"${SITE_URL}\")" "the URL is absolute"
+EXPORT_URL="$(jq -r '.url' "${BODY_FILE}")"
+
+EXPORT_STATUS="$(curl -sSL -o "${TMP_DIR}/export.po" -w '%{http_code}' "${EXPORT_URL}")"
+if [[ "${EXPORT_STATUS}" == "200" ]] && grep -q 'msgid "Hello world"' "${TMP_DIR}/export.po"; then
+	pass "the exported URL serves the PO file (HTTP 200)"
+else
+	fail "the exported URL did not serve the file (HTTP ${EXPORT_STATUS})"
+fi
+
+request GET "${BASE}/translation-sets/1/export-file?format=banana" admin
+assert_status 400 "an unknown export format is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/translation-sets/999999/export-file?format=po" admin
+assert_status 404 "an unknown export-file set is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+echo
+echo "POST project import-originals"
+request POST "${BASE}/projects" admin '{"name":"Originals Import"}'
+assert_status 201 "an admin creates a project for the originals import"
+ORIGINALS_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+printf 'msgid "Import one"\nmsgstr ""\n\nmsgid "Import two"\nmsgstr ""\n' > "${TMP_DIR}/originals.po"
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" admin "$(jq -Rs '{format:"po",content:.}' "${TMP_DIR}/originals.po")"
+assert_status 200 "a writer imports originals"
+assert_body '.project_id == '"${ORIGINALS_PROJECT_ID}"' and .format == "po" and .added == 2 and .updated == 0 and .fuzzied == 0 and .obsoleted == 0 and .errors == 0' "the report counts the new strings"
+
+printf '#: src/one.php:10\nmsgid "Import one"\nmsgstr ""\n\nmsgid "Import two"\nmsgstr ""\n' > "${TMP_DIR}/originals-update.po"
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" admin "$(jq -Rs '{format:"po",content:.}' "${TMP_DIR}/originals-update.po")"
+assert_status 200 "a re-import is accepted"
+assert_body '.added == 0 and .updated == 1 and .obsoleted == 0' "a changed string is updated, not added"
+
+printf '#: src/one.php:10\nmsgid "Import one"\nmsgstr ""\n' > "${TMP_DIR}/originals-obsolete.po"
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" admin "$(jq -Rs '{format:"po",content:.}' "${TMP_DIR}/originals-obsolete.po")"
+assert_body '.added == 0 and .updated == 0 and .obsoleted == 1' "a missing string is obsoleted"
+
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" admin '{"format":"banana","content":"msgid \"\"\n"}'
+assert_status 400 "an unknown originals format is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" admin '{"format":"po","content":"this is not a PO file {\u0001\u0002"}'
+assert_status 422 "unparseable originals are a 422"
+assert_error_code 'glotpress_import_failed' "error code is glotpress_import_failed"
+
+request POST "${BASE}/projects/999999/import-originals" admin '{"format":"po","content":"msgid \"\"\n"}'
+assert_status 404 "an unknown originals project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" '' '{"format":"po","content":"msgid \"\"\n"}'
+assert_status 401 "an anonymous originals import is rejected"
+assert_error_code 'rest_forbidden' "error code is rest_forbidden"
+
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals" translator '{"format":"po","content":"msgid \"\"\n"}'
+assert_status 403 "the originals import needs the write right"
+assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+printf 'msgid "Import three"\nmsgstr ""\n' > "${TMP_DIR}/originals-file.po"
+BODY_FILE="${TMP_DIR}/originals-file-report.json"
+STATUS="$(curl -sS -X POST -o "${BODY_FILE}" -w '%{http_code}' -u "admin:$(cat "${STATE_DIR}/admin.password")" -F "file=@${TMP_DIR}/originals-file.po;type=text/x-po" "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals-file")"
+if [[ "${STATUS}" == "200" ]]; then
+	pass "the multipart originals import succeeds (HTTP 200)"
+else
+	fail "the multipart originals import failed (HTTP ${STATUS})"
+fi
+assert_body '.format == "po" and .added == 1' "the file import uses the same parser"
+
+request POST "${BASE}/projects/${ORIGINALS_PROJECT_ID}/import-originals-file" admin
+assert_status 400 "the originals file endpoint requires a file"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request DELETE "${BASE}/projects/${ORIGINALS_PROJECT_ID}?force=true" admin
+assert_status 204 "the import project is cleaned up"
+
+echo
 echo "Pagination errors"
 request GET "${BASE}/formats?page=1&offset=1"
 assert_status 400 "page and offset together are rejected"
