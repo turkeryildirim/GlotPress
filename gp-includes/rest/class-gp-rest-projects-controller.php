@@ -506,13 +506,18 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return $this->project_not_found();
 		}
 
-		$new_parent_id = null !== $request->get_param( 'parent_project_id' ) ? (int) $request->get_param( 'parent_project_id' ) : null;
+		$params        = $request->get_params();
+		$has_parent    = array_key_exists( 'parent_project_id', $params );
+		$parent        = $has_parent ? $params['parent_project_id'] : null;
+		$new_parent_id = null !== $parent ? (int) $parent : null;
 
-		if ( null !== $new_parent_id && $new_parent_id !== (int) $project->parent_project_id ) {
+		$parent_changed = $has_parent && $new_parent_id !== (int) $project->parent_project_id;
+
+		if ( $parent_changed ) {
 			if ( $new_parent_id > 0 ) {
-				$parent = GP::$project->get( $new_parent_id );
+				$parent_project = GP::$project->get( $new_parent_id );
 
-				if ( ! $parent ) {
+				if ( ! $parent_project ) {
 					return $this->not_found_error(
 						'project',
 						__( 'Invalid project ID.', 'glotpress' )
@@ -534,9 +539,19 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		}
 
 		foreach ( array_keys( $this->get_content_params() ) as $field ) {
+			if ( 'parent_project_id' === $field ) {
+				continue;
+			}
+
 			if ( null !== $request->get_param( $field ) ) {
 				$project->$field = $request->get_param( $field );
 			}
+		}
+
+		// An explicit null detaches the project from its parent; an omitted argument leaves
+		// the stored parent untouched.
+		if ( $has_parent ) {
+			$project->parent_project_id = $new_parent_id;
 		}
 
 		// Save with no arguments runs GP_Project::after_save(), which recomputes the path.

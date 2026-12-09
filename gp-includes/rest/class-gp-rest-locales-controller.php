@@ -194,6 +194,21 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	}
 
 	/**
+	 * Returns the nested route a pagination link points at.
+	 *
+	 * The locale projects collection lives under its locale, so the links must keep both the
+	 * locale slug and the `/projects` suffix.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return string The route, relative to the namespace.
+	 */
+	protected function get_pagination_route( WP_REST_Request $request ) {
+		return $this->rest_base . '/' . rawurlencode( (string) $request->get_param( 'slug' ) ) . '/projects';
+	}
+
+	/**
 	 * Returns the active projects of a locale, with the counts of one of its translation sets.
 	 *
 	 * One row per active project that has a translation set in the locale with the requested

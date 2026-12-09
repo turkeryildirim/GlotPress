@@ -263,6 +263,51 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Sad path: an object type without an object ID is refused.
+	 */
+	public function test_post_item_rejects_an_object_type_without_an_object_id() {
+		$grantee = $this->factory->user->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: an object ID without an object type is refused.
+	 */
+	public function test_post_item_rejects_an_object_id_without_an_object_type() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'   => $grantee,
+				'action'    => 'write',
+				'object_id' => (string) $project->id,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
 	 * A project writer grants a validator permission for their project.
 	 */
 	public function test_post_item_grants_a_validator_permission_as_a_project_writer() {

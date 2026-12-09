@@ -668,6 +668,27 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * A project can be detached from its parent with an explicit null.
+	 */
+	public function test_patch_item_moves_a_project_to_the_top_level() {
+		$parent  = $this->factory->project->create( array( 'slug' => 'old-home' ) );
+		$project = $this->factory->project->create(
+			array(
+				'slug'              => 'mover',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'parent_project_id' => null ) )->get_data();
+
+		$this->assertNull( $data['parent_project_id'] );
+		$this->assertSame( 'mover', $data['path'] );
+		$this->assertNull( GP::$project->get( $project->id )->parent_project_id );
+	}
+
+	/**
 	 * Sad path: a project cannot be moved under itself.
 	 */
 	public function test_patch_item_rejects_moving_under_itself() {

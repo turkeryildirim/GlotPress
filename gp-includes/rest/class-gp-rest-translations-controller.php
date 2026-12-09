@@ -675,11 +675,16 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! $translation->set_status( $status ) ) {
-			if ( $translation->errors ) {
-				return $this->invalid_translation_error( array_unique( gp_array_flatten( (array) $translation->errors ) ) );
-			}
+			$errors = $translation->errors
+				? array_unique( gp_array_flatten( (array) $translation->errors ) )
+				: array();
 
+			// The row created by this request must not survive a refused status change.
 			$translation->delete();
+
+			if ( $errors ) {
+				return $this->invalid_translation_error( $errors );
+			}
 
 			return $this->storage_failed_error();
 		}

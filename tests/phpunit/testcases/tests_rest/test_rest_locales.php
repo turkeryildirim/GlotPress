@@ -437,6 +437,28 @@ class GP_Test_REST_Locales_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Pagination links keep the nested locale projects path.
+	 */
+	public function test_get_locale_projects_pagination_links_keep_the_nested_path() {
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->locale_project( 'de', 'default', array( 'name' => 'Project ' . $i, 'slug' => 'project-' . $i ) );
+		}
+
+		$request = new WP_REST_Request( 'GET', '/' . GP_REST_NAMESPACE . '/locales/de/projects' );
+		$request->set_query_params( array( 'per_page' => 2 ) );
+
+		$response = rest_do_request( $request );
+
+		$this->assertStatus( 200, $response );
+
+		$headers = $response->get_headers();
+
+		$this->assertArrayHasKey( 'Link', $headers );
+		$this->assertStringContainsString( '/locales/de/projects', $headers['Link'] );
+		$this->assertStringContainsString( 'page=2', $headers['Link'] );
+	}
+
+	/**
 	 * Rows link to the locale, the project and the translation set.
 	 */
 	public function test_get_locale_projects_links() {

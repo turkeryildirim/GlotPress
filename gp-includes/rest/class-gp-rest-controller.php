@@ -203,15 +203,30 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 	 * @return string The link.
 	 */
 	protected function build_pagination_link( WP_REST_Request $request, $page, $rel ) {
-		$url = rest_url( trailingslashit( $this->namespace ) . ltrim( $this->rest_base, '/' ) );
+		$url = rest_url( trailingslashit( $this->namespace ) . ltrim( $this->get_pagination_route( $request ), '/' ) );
 
 		$query_args = $request->get_query_params();
 		unset( $query_args['offset'] );
 		$query_args['page'] = $page;
 
-		$url = add_query_arg( array_map( 'rawurlencode', $query_args ), $url );
+		$url = add_query_arg( urlencode_deep( $query_args ), $url );
 
 		return sprintf( '<%s>; rel="%s"', $url, $rel );
+	}
+
+	/**
+	 * Returns the route a pagination link points at.
+	 *
+	 * Nested collections, whose path carries more than the base resource, override this so
+	 * the links keep their parent path. Query arguments are added by the caller.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return string The route, relative to the namespace.
+	 */
+	protected function get_pagination_route( WP_REST_Request $request ) {
+		return $this->rest_base;
 	}
 
 	/**
