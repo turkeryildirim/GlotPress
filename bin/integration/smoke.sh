@@ -341,6 +341,40 @@ assert_status 404 "an unknown translation is a 404"
 assert_error_code 'glotpress_translation_not_found' "error code is glotpress_translation_not_found"
 
 echo
+echo "GET /projects/{id}/strings"
+request GET "${BASE}/projects/1/strings?locale=de"
+assert_status 200 "the strings of the project are listed anonymously"
+assert_body 'type == "array" and length == 4' "the seeded translations and the untranslated string are listed"
+assert_body '[.[].status] == ["current", "waiting", "fuzzy", null]' "the rows are ordered by original, untranslated last"
+assert_body '.[3].id == null and .[3].original_id == 4 and .[3].translation_set_id == 1 and .[3].row_id == null' "an untranslated row carries the original and set, not a translation"
+assert_body '.[3].singular == "Hello %s"' "the untranslated original is returned"
+assert_body 'all(.[]; has("translation_set_id"))' "every row names the set it belongs to"
+
+request GET "${BASE}/projects/1/strings?locale=de&filter=translated"
+assert_body '[.[].status] == ["current"]' "filter=translated lists the current strings"
+
+request GET "${BASE}/projects/1/strings?locale=de&filter=waiting"
+assert_body '[.[].status] == ["waiting"]' "filter=waiting lists the waiting strings"
+
+request GET "${BASE}/projects/1/strings?locale=de&filter=untranslated"
+assert_body 'length == 1 and .[0].id == null and .[0].singular == "Hello %s"' "filter=untranslated lists the strings without a translation"
+
+request GET "${BASE}/projects/1/strings?locale=de&translation_set_id=1&filter=waiting"
+assert_body 'length == 1 and .[0].translation_set_id == 1' "translation_set_id narrows to one set"
+
+request GET "${BASE}/projects/1/strings?locale=zzz"
+assert_status 400 "an unknown locale argument is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/projects/1/strings?locale=de&set=missing"
+assert_status 404 "a set slug the project does not have is a 404"
+assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress_translation_set_not_found"
+
+request GET "${BASE}/projects/999999/strings?locale=de"
+assert_status 404 "an unknown project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
+
+echo
 echo "GET /glossaries"
 request GET "${BASE}/glossaries"
 assert_status 200 "glossaries are listed anonymously"
@@ -442,6 +476,36 @@ assert_error_code 'glotpress_translation_set_not_found' "error code is glotpress
 request GET "${BASE}/locales/zzz/projects"
 assert_status 404 "an unknown locale is a 404"
 assert_error_code 'glotpress_locale_not_found' "error code is glotpress_locale_not_found"
+
+echo
+echo "GET /locales/{slug}/projects/progress"
+request GET "${BASE}/locales/de/projects/progress"
+assert_status 200 "the progress rows are listed anonymously"
+assert_body 'length == 1 and .[0].project.id == 1 and .[0].project.path == "integration"' "one row per project with a set"
+assert_body '.[0].locale == "de" and .[0].set == "default"' "the locale and set slug are echoed"
+assert_body '.[0].current_count == 1 and .[0].waiting_count == 1 and .[0].fuzzy_count == 1 and .[0].untranslated_count == 1 and .[0].all_count == 4' "the counts are rolled up"
+assert_body '.[0].percent_translated == 25' "percent is floor(current / all * 100)"
+assert_body '.[0]._links.up[0].href | endswith("/locales/de")' "rows link to the locale"
+assert_body '.[0]._links.project[0].href | endswith("/projects/1")' "rows link to the project"
+
+request GET "${BASE}/locales/de/projects/progress?order_by=untranslated&order=desc"
+assert_status 200 "ordering by a count is accepted"
+assert_body 'length == 1 and .[0].project.id == 1' "the ordering contract holds"
+
+request GET "${BASE}/locales/de/projects/progress?percent_min=26"
+assert_status 200 "a band above the project's percent is accepted"
+assert_body 'length == 0' "the percent band filters server-side"
+
+request GET "${BASE}/locales/de/projects/progress?percent_min=25&percent_max=25"
+assert_body 'length == 1' "the band bounds are inclusive"
+
+request GET "${BASE}/locales/de/projects/progress?percent_min=90&percent_max=10"
+assert_status 400 "a crossed band is rejected"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request GET "${BASE}/locales/de/projects/progress?project_id=999999"
+assert_status 404 "an unknown scope project is a 404"
+assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
 
 echo
 echo "GET /meta"
