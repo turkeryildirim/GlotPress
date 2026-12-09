@@ -195,12 +195,10 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_list_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project_id = $request->get_param( 'project_id' );
@@ -237,12 +235,10 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		return $this->check_target_permission(
@@ -261,12 +257,10 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_delete_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$permission = $this->get_permission( (int) $request->get_param( 'id' ) );
@@ -486,11 +480,11 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 		// A permission either has both parts of an object reference or neither: an
 		// `object_type` without an `object_id` (or the reverse) matches nothing.
 		if ( ( null === $object_type ) !== ( null === $object_id ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'object_type and object_id must be sent together.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'object_type and object_id must be sent together.', 'glotpress' )
 			);
+
 		}
 
 		$args = array(
@@ -507,21 +501,21 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 		$duplicate = GP::$permission->find_one( $args );
 
 		if ( $duplicate ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_duplicate_permission',
-				__( 'The user already has this permission.', 'glotpress' ),
-				array( 'status' => 409 )
+				__( 'The user already has this permission.', 'glotpress' )
 			);
+
 		}
 
 		$permission = GP::$permission->create_and_select( $args );
 
 		if ( ! $permission ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_permission_storage_failed',
-				__( 'Error in creating permission!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating permission!', 'glotpress' )
 			);
+
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $permission, $request ) );
@@ -550,11 +544,11 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! $permission->delete() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_permission_storage_failed',
-				__( 'Error in deleting permission!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in deleting permission!', 'glotpress' )
 			);
+
 		}
 
 		return new WP_REST_Response( null, 204 );
@@ -596,13 +590,6 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			'self',
 			rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $data['id'] )
 		);
-
-		if ( $data['user_id'] ) {
-			$response->add_link(
-				'up',
-				rest_url( trailingslashit( $this->namespace ) . 'users/' . $data['user_id'] )
-			);
-		}
 
 		return $response;
 	}

@@ -210,6 +210,32 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$this->factory->project->create( array( 'name' => 'Alpha' ) );
+		$this->factory->project->create( array( 'name' => 'Beta' ) );
+		$this->factory->project->create( array( 'name' => 'Gamma' ) );
+
+		$response = $this->dispatch( 'GET', '/projects', array( 'per_page' => 1 ) );
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/projects?', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+		$this->assertStringNotContainsString( 'rel="first"', $link );
+
+		// A filter survives pagination: the links keep the search term.
+		$response = $this->dispatch( 'GET', '/projects', array( 'per_page' => 1, 'search' => 'a' ) );
+		$link     = $response->get_headers()['Link'];
+
+		$this->assertStringContainsString( 'search', $link );
+	}
+
+	/**
 	 * per_page limits the collection; the second page holds the rest.
 	 */
 	public function test_get_items_paginate() {
@@ -980,6 +1006,8 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 		$this->assertStatus( 201, $response );
 
 		$data = $response->get_data();
+
+		$this->assertStringEndsWith( '/projects/' . $data['id'], $response->get_headers()['Location'] );
 
 		$this->assertSame( 'Branch', $data['name'] );
 		$this->assertSame( 'branch', $data['path'] );

@@ -59,7 +59,7 @@ class GP_Test_REST_Settings_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
-	 * The response links to itself and to the current user.
+	 * The response links to itself.
 	 */
 	public function test_get_item_links() {
 		$this->act_as_user();
@@ -67,7 +67,6 @@ class GP_Test_REST_Settings_Controller extends GP_UnitTestCase_REST {
 		$links = $this->dispatch( 'GET', '/settings' )->get_links();
 
 		$this->assertStringEndsWith( '/settings', $links['self'][0]['href'] );
-		$this->assertStringEndsWith( '/users/me', $links['up'][0]['href'] );
 	}
 
 	/**

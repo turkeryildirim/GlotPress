@@ -9,13 +9,34 @@ Design notes for the `glotpress/v1` REST API. End-user documentation is in
 | --- | --- |
 | `glotpress.php` | Defines `GP_REST_NAMESPACE` |
 | `gp-includes/rest/loader.php` | Registers the `rest_api_init` hook; `require_once`s controllers inside the callback |
-| `gp-includes/rest/class-gp-rest-controller.php` | Base controller |
+| `gp-includes/rest/rest-errors.php` | The error-code registry and `gp_rest_error()`, the only error constructor |
+| `gp-includes/rest/class-gp-rest-controller.php` | Base controller: pagination, authorisation, the shared serialisation and error helpers |
 | `gp-includes/rest/class-gp-rest-*.php` | Per-resource controllers |
 
 Controllers are loaded **inside** the `rest_api_init` callback, never at plugin bootstrap.
 WordPress 4.7 introduced `WP_REST_Controller`; GlotPress supports 4.6, so loading a class
 that extends it at bootstrap time would be a fatal error on 4.6. Loading on `rest_api_init`
 is safe because that hook does not exist before 4.7.
+
+The base controller carries every concern more than one endpoint shares:
+
+- `gp_rest_error_registry()` / `gp_rest_error()` — the error vocabulary, with the HTTP
+  status defined centrally (see the registry section below).
+- `check_authenticated()` / `check_permission()` — the WordPress-authenticates,
+  GlotPress-authorises split; every `permission_callback` starts from these.
+- `can_view_original()` — the single hidden-original rule (`priority -2` is visible to
+  project writers only) used by the originals, translations, meta and locale-projects
+  endpoints, so visibility cannot drift between resources.
+- `split_references()`, `nullable_string()` — serialisation helpers the originals,
+  translations and locales responses share.
+- `add_pagination_headers()` / `get_pagination_route()` — `X-WP-Total`, `X-WP-TotalPages`
+  and the RFC 5988 `Link` header; nested collections override `get_pagination_route()`.
+- `without_param_defaults()` — strips the create-only argument defaults from a PATCH
+  argument list, so WordPress cannot inject a default for an unsent key and overwrite a
+  stored value.
+- `export_file_response()` — the `{ url, format, filename }` body both export-file
+  endpoints return.
+- `import_format_keys()` — the format list both import endpoints accept.
 
 ## Error code registry
 
@@ -30,7 +51,7 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 | `glotpress_glossary_not_found` | 404 | No glossary with that ID |
 | `glotpress_glossary_entry_not_found` | 404 | No glossary entry with that ID |
 | `glotpress_locale_not_found` | 404 | No locale with that slug |
-| `glotpress_user_not_found` | 404 | No user with that ID |
+| `glotpress_user_not_found` | 404 | No WordPress user with that ID, when creating a permission |
 | `glotpress_permission_not_found` | 404 | No permission with that ID |
 | `glotpress_forbidden` | 403 | Authenticated, but lacks the GlotPress permission |
 | `glotpress_invalid_pagination` | 400 | `page` and `offset` sent together |
@@ -61,11 +82,31 @@ Codes are stable and part of the public contract. `snake_case`, prefixed `glotpr
 WordPress core codes are reused, never redefined: `rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_invalid_json`, `rest_forbidden`.
 
+The registry is implemented in `gp-includes/rest/rest-errors.php`: `gp_rest_error_registry()`
+maps every code to its status, and `gp_rest_error( $code, $message, $data )` is the only
+constructor the controllers use. `status` is filled centrally instead of being repeated at
+each call site, and resource-scoped `glotpress_{resource}_not_found` codes resolve to `404`
+by naming convention. Adding a new error means adding it to the registry first.
+
 ## Test coverage policy
 
 Every endpoint has tests for its happy path and for every applicable row of the sad-path
 matrix. Each endpoint section below records which test covers which case, so coverage is
 checkable in review rather than asserted.
+
+The happy path is a wire-level contract, so the coverage extends past the body:
+
+- every collection asserts `X-WP-Total`, `X-WP-TotalPages` and the RFC 5988 `Link` header
+  (`test_get_items_sends_the_link_header` per collection, plus the nested-path test for
+  `/locales/{slug}/projects`), including that a `Link` URL keeps the request's filters;
+- every create asserts `201` and its `Location` header;
+- `GP_Test_REST_Contract` serves requests through `WP_REST_Server::serve_request()` on a
+  `Spy_REST_Server` — the code a real HTTP request runs — and asserts the JSON
+  `Content-Type`, the status and the pagination headers that go over the wire. The
+  content type is asserted there rather than per endpoint because the server applies it to
+  every response alike; the served body is also compared against the dispatched response so
+  the dispatch-level tests stay trustworthy as wire proxies;
+- every documented argument is exercised by at least one filter test per endpoint.
 
 Sad-path matrix (see the task plan for the full definitions): S1 anonymous → 401,
 S2 authenticated without permission → 403, S3 IDOR → 403, S4 missing required argument,
@@ -129,6 +170,7 @@ Test coverage map (`GP_Test_REST_Formats_Controller`):
 | `test_get_items_returns_documented_fields` | happy path, field types |
 | `test_get_items_maps_format_properties` | happy path, value mapping |
 | `test_get_items_sends_pagination_headers` | happy path, `X-WP-Total` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, backwards links on the last page |
 | `test_get_items_respects_per_page` | happy path, `per_page` |
 | `test_get_items_respects_offset` | happy path, `offset` |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
@@ -168,6 +210,12 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
   existing `$GLOBALS['gp_locales']`. `GP_UnitTestCase_REST::setUp()` therefore unsets the global
   and rebuilds the registry; without it every locale lookup silently returns nothing and the
   tests pass against an empty registry.
+- **Design note — pagination route:** the controller overrides
+  `get_pagination_route()` because the locale-projects collection is nested, and the override
+  must return the flat base for `/locales` itself. The contract test for the `Link` header
+  caught the first version pointing `/locales`' links at `/locales//projects` — a route that
+  does not exist. The request's own route (does it end in `/projects`?) decides which of the
+  two collections is being paginated.
 
 Test coverage map (`GP_Test_REST_Locales_Controller`):
 
@@ -177,6 +225,7 @@ Test coverage map (`GP_Test_REST_Locales_Controller`):
 | `test_get_items_defaults_to_ten_per_page` | happy path, default pagination |
 | `test_get_items_are_sorted_by_english_name` | happy path, ordering contract |
 | `test_get_items_paginate` | happy path, `page` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_in_use_only_returns_locales_with_sets` | happy path, `in_use=true` |
 | `test_get_items_in_use_defaults_to_false` | happy path, `in_use` default |
 | `test_get_items_rejects_invalid_in_use` | S5 |
@@ -242,6 +291,7 @@ Test coverage map (`GP_Test_REST_Projects_Controller`):
 | `test_get_items_filters_by_active` | `active` filter, both values |
 | `test_get_items_are_ordered_by_path` | ordering contract |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_paginate` | happy path, `page` |
 | `test_get_items_respects_offset` | happy path, `offset` |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
@@ -300,6 +350,7 @@ Test coverage map (`GP_Test_REST_Translation_Sets_Controller`):
 | `test_get_items_rejects_unknown_locale` | S5, unknown locale |
 | `test_get_items_are_ordered` | ordering contract |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_respects_offset` | happy path, `offset` |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_items_rejects_per_page_above_maximum` | S10 |
@@ -366,6 +417,7 @@ Test coverage map (`GP_Test_REST_Originals_Controller`):
 | `test_get_items_hides_hidden_originals` | S2/S13, anonymous |
 | `test_get_items_shows_hidden_originals_to_writers` | S2 inverse, writer |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total` reflects the filter |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_rejects_invalid_status` | S5 |
 | `test_get_items_rejects_invalid_priority` | S5 |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
@@ -409,7 +461,9 @@ Test coverage map (`GP_Test_REST_Originals_Controller`):
 - **Design note — term scopes:** `term_scope` accepts the same names as the editor
   (`any`, `originals`, `translations`, `context`, `references`, `both`), and `term_fields()`
   maps them to the same columns `for_translation()` searches, so filtering here and filtering
-  in the UI agree.
+  in the UI agree. The `translations`, `both` and `any` scopes search **every** plural
+  form, `translation_0` … `translation_5`, not just the first two — a term that only appears
+  in a later plural form is still found.
 - **Design note — hidden strings:** identical to originals. `can_view()` gates the item route
   and the collection's `WHERE` adds `o.priority > -2` for callers without `write` on the
   project, so a hidden string's translation is a `404` and never enters `X-WP-Total`.
@@ -440,6 +494,7 @@ Test coverage map (`GP_Test_REST_Translations_Controller`):
 | `test_get_items_hides_hidden_originals` | S13, anonymous |
 | `test_get_items_shows_hidden_originals_to_writers` | S13 inverse |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total` reflects the filter |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_item_returns_the_translation` | happy path, joined original |
 | `test_get_item_returns_documented_fields` | happy path, field types |
@@ -496,6 +551,7 @@ Test coverage map (`GP_Test_REST_Glossaries_Controller`):
 | `test_get_items_effective_is_empty_without_a_glossary` | `effective=true`, none |
 | `test_get_items_effective_requires_translation_set_id` | S4, conditional requirement |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_item_returns_the_glossary` | happy path, single item |
 | `test_get_item_returns_documented_fields` | happy path, field types |
@@ -550,6 +606,7 @@ Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`):
 | `test_get_items_returns_every_part_of_speech_for_a_term` | `term` with several parts of speech |
 | `test_get_items_are_ordered` | ordering contract |
 | `test_get_items_sends_pagination_headers` | `X-WP-Total`, `X-WP-TotalPages` |
+| `test_get_items_sends_the_link_header` | happy path, RFC 5988 `Link`, filters preserved |
 | `test_get_items_rejects_page_and_offset_together` | S11 |
 | `test_get_items_rejects_translation_set_id_without_extended` | S5, inconsistent scope |
 | `test_get_items_rejects_extended_without_translation_set_id` | S5, inconsistent scope |
@@ -564,74 +621,6 @@ Test coverage map (`GP_Test_REST_Glossary_Entries_Controller`):
 | `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
 | `test_unsupported_method_returns_rest_no_route` | S8 |
 | `test_options_documents_the_schema` | discoverability, schema |
-
-No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
-
-### `GET /users/{id}`, `GET /users/{id}/stats` (USR-02, USR-03)
-
-- **Purpose and consumer:** gives a client the public profile data and contribution
-  statistics the legacy profile page showed, keyed by numeric user ID.
-- **Permission:** none, public. Both `permission_callback`s are `__return_true`. The legacy
-  profile page was public too.
-- **Arguments:** `/users/{id}/stats` takes `months`, an integer between 1 and 24, default 2 —
-  the legacy page hard-coded the 2-month window; the REST version makes it explicit. The
-  bound is arbitrary but small enough to keep the query cheap.
-- **Response fields:** user = `id`, `user_login`, `display_name`, `user_nicename`,
-  `registered`. Stats = `months`, `locales[]`, `translation_sets[]`, `permissions[]`.
-- **Status codes:** `200`; `400 rest_invalid_param` (months out of range);
-  `404 glotpress_user_not_found`; `404 rest_no_route`.
-- **Design note — privacy:** the email address and the roles are never exposed. The legacy
-  public profile API returned neither, and a public endpoint has no business disclosing them.
-  `user_login` is public by design — the legacy profile URL is built from `user_nicename`,
-  which is derived from it.
-- **Design note — faithfulness to the profile queries:** `known_locales()` reproduces
-  `GP_Route_Profile::locales_known()` (all translations count, rejected included),
-  `recent_translation_sets()` reproduces `get_recent_translation_sets()` (2-month window,
-  `status != 'rejected'`, at most five sets, most recent first) with the window configurable,
-  and `approved_sets()` reproduces `get_permissions()` (approve permissions whose `object_id`
-  resolves to an existing set, validator-format only). One deliberate addition: ties in the
-  locale list are broken by slug so the ordering is deterministic.
-- **Design note — permissions listing:** validator permissions are stored with
-  `object_type = 'project|locale|set-slug'` and `object_id = 'project|locale|set'`, written by
-  the validators page via `GP_Validator_Permission`. Flat `translation-set` rows with a
-  numeric `object_id` — which `GP_Permission::user_can()` also honours — have no project
-  part to parse and are skipped, exactly as the legacy profile did. The permissions group of
-  the REST API (PRM-01) will expose every row.
-- **Design note — IDs over names:** the legacy payload dropped `project_id` and the set ID
-  from recent projects and forced clients to parse the `set_name` composite. The REST version
-  returns `id`, `project_id`, `name`, `slug` and `locale` per set, so a client can follow up
-  with `/translation-sets/{id}` and `/projects/{id}`.
-- **Design note — no user collection:** there is no `GET /users`. The legacy surface had
-  none, a WordPress site already exposes its own user list, and a GlotPress-specific
-  directory would be a user-harvesting surface.
-
-Test coverage map (`GP_Test_REST_Users_Controller`):
-
-| Test | Case |
-| --- | --- |
-| `test_get_item_returns_the_user` | happy path, single item |
-| `test_get_item_returns_documented_fields` | happy path, field types, no email or roles |
-| `test_get_item_links` | happy path, `_links` |
-| `test_get_item_unknown_id_returns_not_found` | S7 |
-| `test_get_item_zero_id_returns_not_found` | S7 |
-| `test_get_item_non_numeric_id_returns_rest_no_route` | S8 |
-| `test_get_stats_defaults_to_two_months` | happy path, `months` default, sections |
-| `test_get_stats_lists_known_locales` | happy path, locale summary |
-| `test_get_stats_known_locales_count_rejected_translations` | legacy-faithful rejected handling |
-| `test_get_stats_locales_with_equal_counts_are_ordered_by_slug` | ordering tiebreak |
-| `test_get_stats_lists_recent_translation_sets` | happy path, set summary, recency order |
-| `test_get_stats_excludes_rejected_translations_from_recent_sets` | rejected excluded |
-| `test_get_stats_respects_the_months_window` | `months` filter, in and out of window |
-| `test_get_stats_limits_recent_sets_to_five` | five-set limit |
-| `test_get_stats_lists_approved_sets` | happy path, permissions summary |
-| `test_get_stats_skips_permissions_without_a_set` | validator-format-only listing |
-| `test_get_stats_links` | happy path, `_links` |
-| `test_get_stats_unknown_user_returns_not_found` | S7 |
-| `test_get_stats_rejects_months_below_one` | S5 |
-| `test_get_stats_rejects_months_above_24` | S5 |
-| `test_get_stats_rejects_non_numeric_months` | S5 |
-| `test_unsupported_method_returns_rest_no_route` | S8 |
-| `test_options_documents_the_schema` | discoverability, schema, `months` arg |
 
 No auth rows apply: both endpoints are public, so S1/S2 do not exist for them.
 
@@ -694,6 +683,11 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
   environment — it returns the namespace, every route with its arguments, and `_links`), so a
   separate namespace index endpoint would only duplicate the core index. The endpoint is not
   implemented and the route table stays one shorter than the original 59.
+- **USR-01, USR-02, USR-03 dropped:** WordPress owns users. `/wp/v2/users/me` already turns a
+  credential into a user ID, and GlotPress has no user resource of its own to manage — the
+  legacy profile endpoints would only re-expose WordPress data. The users controller, its
+  routes, tests and documentation were removed; a client resolves `user_id` values through the
+  WordPress users API. The spec is 54 endpoints.
 - **TS-06 dropped:** `GET /translation-sets/{id}` already returns every count (`current`,
   `waiting`, `fuzzy`, `changesrequested`, `untranslated`, `warnings`, `all`) plus
   `percent_translated` and `last_modified`. A stats-only sub-route would repeat the same
@@ -704,8 +698,9 @@ No auth rows apply: the endpoint is public, so S1/S2 do not exist for it.
 - **Locale ordering** (`GET /locales`): sorts by `english_name`, slug as tiebreaker — the
   legacy page's order, made total so pagination is stable.
 
-With SYS-01, TS-06 and PRJ-06 dropped, the read API is 26 `GET` endpoints and the whole spec
-is 56 endpoints.
+With SYS-01, TS-06 and PRJ-06 dropped and the three user endpoints removed (WordPress owns
+users; clients use `/wp/v2/users/me`), the read API is 23 `GET` endpoints and the whole spec
+is 54 endpoints.
 
 ### `GET /meta`, `PUT /meta` (SYS-03, SYS-04)
 
@@ -747,6 +742,10 @@ is 56 endpoints.
 - **Design note — key sanitisation:** `gp_sanitize_meta_key()` strips everything but
   `[A-Za-z0-9_]`, and a key that sanitises to nothing (`'!!!'`) is rejected with `400
   rest_invalid_param` rather than stored under an empty key.
+- **Design note — meta is public:** the read endpoint has no per-key access control: for any
+  object the caller may read, every key is returned. This is the deliberate contract of the
+  existing `gp_meta` API, and both the README and the endpoint docs say so. Secrets do not
+  belong in meta; plugins that must store private data keep it outside this table.
 - **Design note — failure path:** `gp_update_meta()` returning `false` (the insert or update
   failed) surfaces as `500 glotpress_meta_storage_failed`, the only 5xx in the API so far.
 
@@ -782,23 +781,6 @@ Test coverage map (`GP_Test_REST_Meta_Controller`):
 | `test_unsupported_method_returns_rest_no_route` | S8, PUT-only |
 | `test_options_documents_the_schema` | discoverability, both endpoints' args |
 
-### `GET /users/me` (USR-01)
-
-- **Purpose and consumer:** turns a credential into a user ID — the first call an
-  Application-Password-driven client makes before hitting `/users/{id}/stats`,
-  `/settings` or a write endpoint.
-- **Permission:** authentication only; the unauthenticated answer is core's
-  `401 rest_not_logged_in` (the code and message WordPress uses for `/wp/v2/users/me`), not
-  the `401 rest_forbidden` of the GlotPress permission split, because there is no GlotPress
-  permission to check — the resource *is* the caller. The shared gate lives in
-  `GP_REST_Controller::check_authentication()` so the settings pair reuses it.
-- **Response fields:** identical to `GET /users/{id}`; `self` points at the canonical
-  `/users/{id}` item so a client caches one shape for both routes.
-- **Status codes:** `200`; `401 rest_not_logged_in`.
-- **Design note — route order:** `/users/me` is registered before `/users/(?P<id>\d+)`.
-  The regexes cannot match each other's paths, so the order is not load-bearing, but it
-  documents intent the way core's users controller does.
-
 ### `GET /settings`, `PATCH /settings` (USR-04, USR-05)
 
 - **Purpose and consumer:** the editor's per-user preferences over HTTP, so a client can
@@ -826,15 +808,10 @@ Test coverage map (`GP_Test_REST_Meta_Controller`):
 - **Design note — PATCH only:** the update route registers `PATCH` alone; `POST /settings`
   is a `404 rest_no_route`, consistent with the meta endpoint being `PUT`-only.
 
-Test coverage map (`GP_Test_REST_Users_Controller`, me tests; `GP_Test_REST_Settings_Controller`):
+Test coverage map (`GP_Test_REST_Settings_Controller`):
 
 | Test | Case |
 | --- | --- |
-| `test_get_me_returns_the_current_user` | happy path, no email |
-| `test_get_me_links` | happy path, `_links` |
-| `test_get_me_requires_authentication` | S1, authentication gate |
-| `test_get_me_unsupported_method_returns_rest_no_route` | S8 |
-| `test_get_me_options_documents_the_schema` | discoverability |
 | `test_get_item_returns_the_defaults` | happy path, effective defaults |
 | `test_get_item_returns_the_stored_settings` | happy path, stored values |
 | `test_get_item_links` | happy path, `_links` |
@@ -1461,7 +1438,8 @@ Test coverage map (`GP_Test_REST_Translation_Sets_Controller`, batch tests):
   `object_type`/`object_id` — null objects are the wildcard rows, which is how the global
   `admin` right is stored.
 - **Response fields:** `{ id, user_id, action, object_type, object_id }` with `object_*`
-  nullable; `up` links to the grantee.
+  nullable. There is no grantee link: the user endpoints were removed (WordPress owns
+  users), so a client resolves `user_id` through `/wp/v2/users/{id}`.
 - **Status codes:** `200`; `201`; `204`; `400 rest_missing_callback_param`; `400
   glotpress_invalid_pagination`; `400 rest_invalid_param`; `401 rest_forbidden`; `403
   glotpress_forbidden`; `404 glotpress_{user,project,translation_set,permission}_not_found`;

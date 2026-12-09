@@ -91,6 +91,34 @@ class GP_Test_REST_Formats_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$response = $this->dispatch( 'GET', '/formats', array( 'per_page' => 2 ) );
+		$headers  = $response->get_headers();
+
+		$this->assertGreaterThan( 2, (int) $headers['X-WP-TotalPages'] );
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/formats?', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+		$this->assertStringNotContainsString( 'rel="first"', $link );
+		$this->assertStringNotContainsString( 'rel="prev"', $link );
+
+		// The last page points backwards only.
+		$last  = $this->dispatch( 'GET', '/formats', array( 'per_page' => 2, 'page' => (int) $headers['X-WP-TotalPages'] ) );
+		$link  = $last->get_headers()['Link'];
+
+		$this->assertStringContainsString( 'page=1', $link );
+		$this->assertStringContainsString( 'rel="first"', $link );
+		$this->assertStringContainsString( 'rel="prev"', $link );
+		$this->assertStringNotContainsString( 'rel="next"', $link );
+	}
+
+	/**
 	 * per_page limits the number of returned items.
 	 */
 	public function test_get_items_respects_per_page() {

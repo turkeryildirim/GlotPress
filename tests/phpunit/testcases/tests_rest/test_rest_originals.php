@@ -268,6 +268,36 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$project = $this->factory->project->create();
+
+		for ( $i = 0; $i < 2; $i++ ) {
+			$this->factory->original->create( array( 'project_id' => $project->id ) );
+		}
+
+		$response = $this->dispatch(
+			'GET',
+			'/originals',
+			array(
+				'project_id' => $project->id,
+				'per_page'   => 1,
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/originals?', $link );
+		$this->assertStringContainsString( 'project_id', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
 	 * Sad path: an unknown status is rejected.
 	 */
 	public function test_get_items_rejects_invalid_status() {

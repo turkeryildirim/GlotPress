@@ -114,11 +114,11 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 		$query_params = $request->get_query_params();
 
 		if ( isset( $query_params['page'], $query_params['offset'] ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_pagination',
-				__( 'The page and offset parameters cannot be used together.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The page and offset parameters cannot be used together.', 'glotpress' )
 			);
+
 		}
 
 		$per_page = absint( $request->get_param( 'per_page' ) );
@@ -243,11 +243,153 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 			$message = __( 'The requested resource could not be found.', 'glotpress' );
 		}
 
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_' . $resource_name . '_not_found',
 			$message,
 			array( 'status' => 404 )
 		);
+	}
+
+	/**
+	 * Splits the whitespace separated references field into a list.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string|null $references The stored references.
+	 * @return string[] The references.
+	 */
+	protected function split_references( $references ) {
+		if ( null === $references || '' === trim( (string) $references ) ) {
+			return array();
+		}
+
+		return preg_split( '/\s+/', (string) $references, -1, PREG_SPLIT_NO_EMPTY );
+	}
+
+	/**
+	 * Casts a value to a string, preserving null.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param mixed $value The value.
+	 * @return string|null The string, or null.
+	 */
+	protected function nullable_string( $value ) {
+		return null === $value ? null : (string) $value;
+	}
+
+	/**
+	 * Checks whether the current user may see an original.
+	 *
+	 * Originals with priority `-2` are hidden; only users who may write to the project see
+	 * them. Every endpoint that serialises or filters originals and their translations uses
+	 * this one rule so visibility can never drift between resources.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Original $original   The original.
+	 * @param int|null    $project_id Optional. Project to check; defaults to the original's.
+	 * @return bool Whether the original is visible.
+	 */
+	protected function can_view_original( $original, $project_id = null ) {
+		if ( -2 !== (int) $original->priority ) {
+			return true;
+		}
+
+		if ( null === $project_id ) {
+			$project_id = (int) $original->project_id;
+		}
+
+		return GP::$permission->current_user_can( 'write', 'project', (int) $project_id );
+	}
+
+	/**
+	 * Creates an error for an unknown locale slug.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return WP_Error The error.
+	 */
+	protected function invalid_locale_error() {
+		return gp_rest_error(
+			'glotpress_invalid_locale',
+			__( 'The requested locale does not exist.', 'glotpress' )
+		);
+	}
+
+	/**
+	 * Creates an error for invalid request arguments.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $message Optional. Human readable message.
+	 * @return WP_Error The error.
+	 */
+	protected function invalid_param_error( $message = '' ) {
+		if ( '' === $message ) {
+			$message = __( 'Invalid parameter.', 'glotpress' );
+		}
+
+		return gp_rest_error( 'rest_invalid_param', $message );
+	}
+
+	/**
+	 * Returns the format keys the import endpoints accept.
+	 *
+	 * Every registered format can be imported except `php`, which is export-only, matching
+	 * the legacy import screens.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return string[] The format keys.
+	 */
+	protected function import_format_keys() {
+		return array_values( array_diff( array_keys( GP::$formats ), array( 'php' ) ) );
+	}
+
+	/**
+	 * Builds the `{ url, format, filename }` body the export-file endpoints return.
+	 *
+	 * Both export-file routes answer with the same three keys, so the shape is defined once.
+	 * The `url` always points at a legacy non-REST download route — that coupling is
+	 * documented in `docs/rest-api/README.md`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $url      The download URL.
+	 * @param string $format   The format key, or `csv` for glossaries.
+	 * @param string $filename The suggested filename.
+	 * @return WP_REST_Response The response.
+	 */
+	protected function export_file_response( $url, $format, $filename ) {
+		return rest_ensure_response(
+			array(
+				'url'      => $url,
+				'format'   => $format,
+				'filename' => $filename,
+			)
+		);
+	}
+
+	/**
+	 * Strips the create-only defaults from a PATCH argument list.
+	 *
+	 * WordPress injects an argument's `default` for every unsent key, which would silently
+	 * overwrite stored values on a partial update. Update endpoints therefore declare their
+	 * arguments without defaults, and any argument list reused from a create endpoint goes
+	 * through this helper first.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param array $params The create arguments.
+	 * @return array The arguments without defaults.
+	 */
+	protected function without_param_defaults( $params ) {
+		foreach ( $params as $name => $param ) {
+			unset( $params[ $name ]['default'] );
+		}
+
+		return $params;
 	}
 
 	/**
@@ -265,10 +407,9 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 			$message = __( 'You are not allowed to do that.', 'glotpress' );
 		}
 
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_forbidden',
-			$message,
-			array( 'status' => 403 )
+			$message
 		);
 	}
 
@@ -293,16 +434,38 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	protected function check_permission( $action, $object_type, $object_id = null ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		if ( ! GP::$permission->current_user_can( $action, $object_type, $object_id ) ) {
 			return $this->forbidden_error();
+		}
+
+		return true;
+	}
+
+	/**
+	 * Checks that the request is authenticated on a GlotPress-authorised route.
+	 *
+	 * Every `permission_callback` that checks a GlotPress right starts here, so the
+	 * unauthenticated answer is defined once: `401 rest_forbidden`, the same split
+	 * `check_permission()` documents. (Routes that are only about the caller — `/settings` —
+	 * use `check_authentication()` and its `rest_not_logged_in` convention instead.)
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return true|WP_Error True when authenticated, an error otherwise.
+	 */
+	protected function check_authenticated() {
+		if ( ! is_user_logged_in() ) {
+			return gp_rest_error(
+				'rest_forbidden',
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
+				array( 'status' => rest_authorization_required_code() )
+			);
 		}
 
 		return true;
@@ -322,7 +485,7 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 	 */
 	public function check_authentication() {
 		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_not_logged_in',
 				__( 'You are not currently logged in.', 'glotpress' ),
 				array( 'status' => rest_authorization_required_code() )

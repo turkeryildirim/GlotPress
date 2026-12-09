@@ -466,11 +466,9 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		$update = array_diff_key( $this->get_create_params(), array( 'glossary_id' => '' ) );
 		unset( $update['term']['required'] );
 
-		// A PATCH changes only the sent keys. The create defaults would be injected by
-		// WordPress before the callback and silently overwrite the stored values.
-		foreach ( $update as $name => $param ) {
-			unset( $update[ $name ]['default'] );
-		}
+		// A PATCH changes only the sent keys, so the create defaults are stripped: WordPress
+		// would inject them for unsent keys and silently overwrite the stored values.
+		$update = $this->without_param_defaults( $update );
 
 		return $params + $update;
 	}
@@ -489,19 +487,19 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 
 		// The model trims the term before validating it, so a blank term is empty there too.
 		if ( '' === trim( $term ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The term must not be empty.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The term must not be empty.', 'glotpress' )
 			);
+
 		}
 
 		if ( ! gp_is_ascii_string( $term ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The term must consist of printable characters.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The term must consist of printable characters.', 'glotpress' )
 			);
+
 		}
 
 		return true;
@@ -518,12 +516,10 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$glossary_id = $request->get_param( 'glossary_id' );
@@ -553,12 +549,10 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$id = $request->get_param( 'id' );
@@ -620,11 +614,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		);
 
 		if ( $duplicate ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_duplicate_glossary_entry',
-				__( 'Identical glossary entry already exists.', 'glotpress' ),
-				array( 'status' => 409 )
+				__( 'Identical glossary entry already exists.', 'glotpress' )
 			);
+
 		}
 
 		$entry = GP::$glossary_entry->create_and_select(
@@ -643,11 +637,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 				$entry->delete();
 			}
 
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_entry_storage_failed',
-				__( 'Error in creating glossary entry!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating glossary entry!', 'glotpress' )
 			);
+
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $entry, $request ) );
@@ -689,11 +683,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		$saved = $entry->validate() ? $entry->save() : false;
 
 		if ( null === $saved || false === $saved ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_entry_storage_failed',
-				__( 'Error in saving glossary entry!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in saving glossary entry!', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $entry, $request ) );
@@ -718,11 +712,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! $entry->delete() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_entry_storage_failed',
-				__( 'Error in deleting glossary entry!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in deleting glossary entry!', 'glotpress' )
 			);
+
 		}
 
 		return new WP_REST_Response( null, 204 );
@@ -838,11 +832,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 				unlink( $file );
 			}
 
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_entry_storage_failed',
-				__( 'Error in reading glossary entries!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in reading glossary entries!', 'glotpress' )
 			);
+
 		}
 
 		$report = $this->import_from_csv_file( $file, $glossary, $set );
@@ -890,11 +884,11 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
 			! is_readable( $file['tmp_name'] )
 		) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded CSV file.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The file argument is required and must be an uploaded CSV file.', 'glotpress' )
 			);
+
 		}
 
 		return $this->import_from_csv_file( $file['tmp_name'], $glossary, $set );
@@ -914,19 +908,19 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		$result = GP::$glossary_entry->import_entries_from_csv( $file, (int) $glossary->id, $set->locale, get_current_user_id() );
 
 		if ( null === $result ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_import_failed',
-				__( 'The CSV file could not be read.', 'glotpress' ),
-				array( 'status' => 422 )
+				__( 'The CSV file could not be read.', 'glotpress' )
 			);
+
 		}
 
 		if ( false === $result ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_import_failed',
-				__( 'Unexpected values in the CSV file header row.', 'glotpress' ),
-				array( 'status' => 422 )
+				__( 'Unexpected values in the CSV file header row.', 'glotpress' )
 			);
+
 		}
 
 		$errors = array();
@@ -1027,13 +1021,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			$filename = sprintf( '%s-glossary.csv', $set->locale );
 		}
 
-		return rest_ensure_response(
-			array(
-				'url'      => $url,
-				'format'   => 'csv',
-				'filename' => $filename,
-			)
-		);
+		return $this->export_file_response( $url, 'csv', $filename );
 	}
 
 	/**
@@ -1105,18 +1093,6 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 				),
 			)
 		);
-	}
-
-	/**
-	 * Creates an error for an argument combination that cannot be satisfied.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param string $message The message.
-	 * @return WP_Error The error.
-	 */
-	protected function invalid_param_error( $message ) {
-		return new WP_Error( 'rest_invalid_param', $message, array( 'status' => 400 ) );
 	}
 
 	/**

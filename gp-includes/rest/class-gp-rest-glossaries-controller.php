@@ -165,11 +165,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 		if ( $request->get_param( 'effective' ) ) {
 			if ( null === $set_id ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'rest_invalid_param',
-					__( 'The effective parameter requires a translation_set_id.', 'glotpress' ),
-					array( 'status' => 400 )
+					__( 'The effective parameter requires a translation_set_id.', 'glotpress' )
 				);
+
 			}
 
 			return $this->get_effective_glossary( (int) $set_id, $request );
@@ -370,10 +370,9 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		return new WP_Error(
+		return gp_rest_error(
 			'glotpress_invalid_locale',
-			__( 'The requested locale does not exist.', 'glotpress' ),
-			array( 'status' => 400 )
+			__( 'The requested locale does not exist.', 'glotpress' )
 		);
 	}
 
@@ -390,12 +389,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$set_id = $request->get_param( 'translation_set_id' );
@@ -424,11 +421,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! gp_can_create_locale_glossary( (string) $locale, 'default' ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_cannot_create_locale_glossary',
-				__( 'You are not allowed to do that.', 'glotpress' ),
-				array( 'status' => 403 )
+				__( 'You are not allowed to do that.', 'glotpress' )
 			);
+
 		}
 
 		return true;
@@ -443,12 +440,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
@@ -472,12 +467,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_delete_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$glossary = $this->get_glossary( (int) $request->get_param( 'id' ) );
@@ -509,19 +502,19 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		$locale = $request->get_param( 'locale' );
 
 		if ( null !== $set_id && null !== $locale ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'Send either translation_set_id, or locale with scope=locale, not both.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'Send either translation_set_id, or locale with scope=locale, not both.', 'glotpress' )
 			);
+
 		}
 
 		if ( null === $set_id && null === $locale ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'Either translation_set_id, or locale with scope=locale, is required.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'Either translation_set_id, or locale with scope=locale, is required.', 'glotpress' )
 			);
+
 		}
 
 		if ( null !== $set_id ) {
@@ -537,11 +530,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			$locale_object = GP_Locales::by_slug( (string) $locale );
 
 			if ( ! $locale_object ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'glotpress_invalid_locale',
-					__( 'The requested locale does not exist.', 'glotpress' ),
-					array( 'status' => 400 )
+					__( 'The requested locale does not exist.', 'glotpress' )
 				);
+
 			}
 
 			// The locale glossary lives on the virtual locale project (id 0).
@@ -559,20 +552,20 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			}
 
 			if ( ! $set ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'glotpress_glossary_storage_failed',
-					__( 'Error in creating the locale glossary!', 'glotpress' ),
-					array( 'status' => 500 )
+					__( 'Error in creating the locale glossary!', 'glotpress' )
 				);
+
 			}
 		}
 
 		if ( GP::$glossary->by_set_id( $set->id ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_duplicate_glossary',
-				__( 'The glossary for this translation set already exists.', 'glotpress' ),
-				array( 'status' => 409 )
+				__( 'The glossary for this translation set already exists.', 'glotpress' )
 			);
+
 		}
 
 		$glossary = GP::$glossary->create_and_select(
@@ -583,11 +576,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		);
 
 		if ( ! $glossary ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_storage_failed',
-				__( 'Error in creating glossary!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating glossary!', 'glotpress' )
 			);
+
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
@@ -622,11 +615,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		$saved = $glossary->validate() ? $glossary->save() : false;
 
 		if ( null === $saved || false === $saved ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_storage_failed',
-				__( 'Error in saving glossary!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in saving glossary!', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
@@ -651,11 +644,11 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		if ( ! $glossary->delete() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_glossary_storage_failed',
-				__( 'Error deleting glossary!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error deleting glossary!', 'glotpress' )
 			);
+
 		}
 
 		return new WP_REST_Response( null, 204 );
@@ -704,21 +697,6 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		return $where;
-	}
-
-	/**
-	 * Creates the error returned for an unknown locale filter.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @return WP_Error The error.
-	 */
-	protected function invalid_locale_error() {
-		return new WP_Error(
-			'glotpress_invalid_locale',
-			__( 'The requested locale does not exist.', 'glotpress' ),
-			array( 'status' => 400 )
-		);
 	}
 
 	/**

@@ -308,12 +308,10 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$original = $this->get_original( (int) $request->get_param( 'id' ) );
@@ -337,12 +335,10 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_batch_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project_id = $request->get_param( 'project_id' );
@@ -384,11 +380,11 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 		$saved = $original->validate() ? $original->save() : false;
 
 		if ( null === $saved || false === $saved ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_original_storage_failed',
-				__( 'Error in saving original!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in saving original!', 'glotpress' )
 			);
+
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $original, $request ) );
@@ -485,11 +481,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 	 * @return bool Whether it may be viewed.
 	 */
 	protected function can_view( $original ) {
-		if ( -2 !== (int) $original->priority ) {
-			return true;
-		}
-
-		return GP::$permission->current_user_can( 'write', 'project', (int) $original->project_id );
+		return $this->can_view_original( $original );
 	}
 
 	/**
@@ -596,34 +588,6 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 		);
 
 		return $response;
-	}
-
-	/**
-	 * Splits the whitespace separated references field into a list.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param string|null $references The stored references.
-	 * @return string[] The references.
-	 */
-	protected function split_references( $references ) {
-		if ( null === $references || '' === trim( (string) $references ) ) {
-			return array();
-		}
-
-		return preg_split( '/\s+/', (string) $references, -1, PREG_SPLIT_NO_EMPTY );
-	}
-
-	/**
-	 * Casts a value to a string, preserving null.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param mixed $value The value.
-	 * @return string|null The string, or null.
-	 */
-	protected function nullable_string( $value ) {
-		return null === $value ? null : (string) $value;
 	}
 
 	/**

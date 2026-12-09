@@ -118,6 +118,91 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$grantee = $this->factory->user->create();
+
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '1',
+			)
+		);
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'object_type' => 'project',
+				'object_id'   => '2',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'per_page' => 1, 'user_id' => $grantee ) );
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 2, (int) $headers['X-WP-Total'] );
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/permissions?', $link );
+		$this->assertStringContainsString( 'user_id', $link );
+		$this->assertStringContainsString( 'page=2', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
+	 * The object_type and object_id filters narrow the collection to one object's rows.
+	 */
+	public function test_get_items_filters_by_object_type_and_object_id() {
+		$grantee = $this->factory->user->create();
+
+		$wanted = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '5',
+			)
+		);
+
+		// A different object id, and a different object type, never leak in.
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '6',
+			)
+		);
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'project_id'  => 7,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$data = $this->dispatch( 'GET', '/permissions', array( 'object_type' => 'project', 'object_id' => '5' ) )->get_data();
+
+		$this->assertContains( (int) $wanted->id, wp_list_pluck( $data, 'id' ) );
+		foreach ( $data as $permission ) {
+			$this->assertSame( 'project', $permission['object_type'] );
+			$this->assertSame( '5', (string) $permission['object_id'] );
+		}
+	}
+
+	/**
 	 * The project filter returns the project's rows and its validator rows.
 	 */
 	public function test_get_items_project_filter_returns_the_projects_rows() {

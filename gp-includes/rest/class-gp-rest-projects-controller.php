@@ -191,11 +191,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		$locale = $request->get_param( 'locale' );
 		if ( null !== $locale && ! GP_Locales::by_slug( $locale ) ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_locale',
-				__( 'The requested locale does not exist.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The requested locale does not exist.', 'glotpress' )
 			);
+
 		}
 
 		$where = $this->build_where( $request );
@@ -381,12 +381,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_create_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$parent_id = $request->get_param( 'parent_project_id' );
@@ -419,12 +417,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project = $this->get_project( (int) $request->get_param( 'id' ) );
@@ -445,12 +441,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_delete_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project = $this->get_project( (int) $request->get_param( 'id' ) );
@@ -474,11 +468,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$project = GP::$project->create_and_select( $this->project_args( $request ) );
 
 		if ( ! $project ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_project_storage_failed',
-				__( 'Error in creating project!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating project!', 'glotpress' )
 			);
+
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $project, $request ) );
@@ -526,11 +520,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			}
 
 			if ( $project->is_self_or_ancestor_of( $new_parent_id ) ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'rest_invalid_param',
-					__( 'A project cannot be moved under itself or one of its sub-projects.', 'glotpress' ),
-					array( 'status' => 400 )
+					__( 'A project cannot be moved under itself or one of its sub-projects.', 'glotpress' )
 				);
+
 			}
 
 			if ( ! GP::$permission->current_user_can( 'write', 'project', $new_parent_id > 0 ? $new_parent_id : null ) ) {
@@ -558,11 +552,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$saved = $project->save();
 
 		if ( null === $saved || false === $saved ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_project_storage_failed',
-				__( 'Error in saving project!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in saving project!', 'glotpress' )
 			);
+
 		}
 
 		$project->reload();
@@ -593,23 +587,20 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			$counts = $this->deletion_blockers( $project );
 
 			if ( $counts['sub_projects'] || $counts['originals'] || $counts['translations'] ) {
-				return new WP_Error(
+				return gp_rest_error(
 					'glotpress_project_has_children',
 					__( 'The project has sub-projects, originals or translations. Send force=true to delete everything under it.', 'glotpress' ),
-					array(
-						'status' => 409,
-						'counts' => $counts,
-					)
+					array( 'counts' => $counts )
 				);
 			}
 		}
 
 		if ( ! $project->delete() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_project_storage_failed',
-				__( 'Error in deleting project!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in deleting project!', 'glotpress' )
 			);
+
 		}
 
 		return new WP_REST_Response( null, 204 );
@@ -736,12 +727,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_branch_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$project = $this->get_project( (int) $request->get_param( 'id' ) );
@@ -809,21 +798,21 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$new_project = new GP_Project( $data );
 
 		if ( ! $new_project->validate() ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_project',
-				__( 'The project failed validation.', 'glotpress' ),
-				array( 'status' => 422 )
+				__( 'The project failed validation.', 'glotpress' )
 			);
+
 		}
 
 		$created = GP::$project->create_and_select( $new_project );
 
 		if ( ! $created ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_project_storage_failed',
-				__( 'Error in creating project!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in creating project!', 'glotpress' )
 			);
+
 		}
 
 		$created->duplicate_project_contents_from( $project );
@@ -833,19 +822,6 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $created->id ) );
 
 		return $response;
-	}
-
-	/**
-	 * Retrieves the importable format keys.
-	 *
-	 * The PHP format is export-only, like the legacy import form's format list.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @return string[] The format keys.
-	 */
-	protected function import_format_keys() {
-		return array_values( array_diff( array_keys( GP::$formats ), array( 'php' ) ) );
 	}
 
 	/**
@@ -915,12 +891,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_import_permission( $request ) {
-		if ( ! is_user_logged_in() ) {
-			return new WP_Error(
-				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
-			);
+		$auth = $this->check_authenticated();
+
+		if ( is_wp_error( $auth ) ) {
+			return $auth;
 		}
 
 		$id = $request->get_param( 'id' );
@@ -971,11 +945,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 				unlink( $file );
 			}
 
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_project_storage_failed',
-				__( 'Error in reading the file!', 'glotpress' ),
-				array( 'status' => 500 )
+				__( 'Error in reading the file!', 'glotpress' )
 			);
+
 		}
 
 		$report = $this->run_originals_import( $project, $file, $format, $format_key );
@@ -1011,11 +985,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
 			! is_readable( $file['tmp_name'] )
 		) {
-			return new WP_Error(
+			return gp_rest_error(
 				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded originals file.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'The file argument is required and must be an uploaded originals file.', 'glotpress' )
 			);
+
 		}
 
 		// Without the format argument the format is resolved from the file's name, like the
@@ -1024,11 +998,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$format     = gp_get_import_file_format( null === $format_arg ? '' : (string) $format_arg, isset( $file['name'] ) ? (string) $file['name'] : '' );
 
 		if ( ! $format ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_invalid_format',
-				__( 'No such format.', 'glotpress' ),
-				array( 'status' => 400 )
+				__( 'No such format.', 'glotpress' )
 			);
+
 		}
 
 		return $this->run_originals_import( $project, $file['tmp_name'], $format, (string) array_search( $format, GP::$formats, true ) );
@@ -1049,11 +1023,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$translations = $format->read_originals_from_file( $file );
 
 		if ( ! $translations ) {
-			return new WP_Error(
+			return gp_rest_error(
 				'glotpress_import_failed',
-				__( 'Couldn\'t load translations from file!', 'glotpress' ),
-				array( 'status' => 422 )
+				__( 'Couldn\'t load translations from file!', 'glotpress' )
 			);
+
 		}
 
 		list( $added, $existing, $fuzzied, $obsoleted, $errors ) = GP::$original->import_for_project( $project, $translations );

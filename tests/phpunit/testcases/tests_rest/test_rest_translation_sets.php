@@ -170,6 +170,30 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * The collection paginates through the RFC 5988 Link header, and the links keep the
+	 * filters of the request.
+	 */
+	public function test_get_items_sends_the_link_header() {
+		$one = $this->factory->project->create();
+		$two = $this->factory->project->create();
+
+		$this->factory->translation_set->create( array( 'project_id' => $one->id, 'locale' => 'de' ) );
+		$this->factory->translation_set->create( array( 'project_id' => $two->id, 'locale' => 'de' ) );
+
+		$response = $this->dispatch( 'GET', '/translation-sets', array( 'per_page' => 1, 'locale' => 'de' ) );
+		$headers  = $response->get_headers();
+
+		$this->assertSame( 2, (int) $headers['X-WP-Total'] );
+
+		$link = $headers['Link'];
+
+		$this->assertStringContainsString( '/glotpress/v1/translation-sets?', $link );
+		$this->assertStringContainsString( 'locale', $link );
+		$this->assertStringContainsString( 'rel="next"', $link );
+		$this->assertStringContainsString( 'rel="last"', $link );
+	}
+
+	/**
 	 * offset skips items.
 	 */
 	public function test_get_items_respects_offset() {

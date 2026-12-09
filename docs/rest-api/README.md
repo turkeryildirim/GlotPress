@@ -1,7 +1,7 @@
 # GlotPress REST API
 
 The GlotPress REST API exposes projects, translation sets, translations, originals,
-glossaries, locales, users and permissions over HTTP as JSON.
+glossaries, locales and permissions over HTTP as JSON.
 
 - **Base URL:** `<site-url>/wp-json/glotpress/v1`
 - **Namespace:** `glotpress/v1`
@@ -919,154 +919,6 @@ through `/{project}/{locale}/{set}/glossary?extended=1`. That is now
 `translation_set_id` + `extended=true`; the project/locale/set path disappears because only
 numeric IDs are addressable.
 
-### `GET /users/{id}`
-
-Returns a user's public profile data.
-
-**Permission:** none. The endpoint is public, like the legacy profile page.
-
-**Status codes**
-
-| Status | Code | When |
-| --- | --- | --- |
-| `200` | — | Success |
-| `404` | `glotpress_user_not_found` | No user has that ID |
-| `404` | `rest_no_route` | The path does not match the route pattern |
-
-**Example**
-
-```bash
-curl https://example.com/wp-json/glotpress/v1/users/2
-```
-
-```json
-{
-  "id": 2,
-  "user_login": "translator",
-  "display_name": "Translator",
-  "user_nicename": "translator",
-  "registered": "2026-12-08 09:30:11"
-}
-```
-
-**Fields**
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `id` | integer | User ID |
-| `user_login` | string | Login name |
-| `display_name` | string | Display name |
-| `user_nicename` | string | URL-friendly name, used by the legacy profile URL |
-| `registered` | string | Registration date, in MySQL format |
-
-The email address and the roles are **never** returned. The response carries `self` and
-`stats` links.
-
-**Differences from the legacy `/api/` surface:** the legacy profile API keyed users by
-nicename (`/profiles/{user}`); here a user is addressed by numeric ID, consistent with every
-other collection.
-
-### `GET /users/{id}/stats`
-
-Returns a user's public contribution statistics: the locales they have contributed to, the
-translation sets they have worked on recently, and the sets they may approve.
-
-**Permission:** none. The endpoint is public, like the legacy profile page.
-
-**Arguments**
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `months` | integer | `2` | How many months back the recent sets reach, between `1` and `24` |
-
-**Example**
-
-```bash
-curl https://example.com/wp-json/glotpress/v1/users/2/stats?months=12
-```
-
-```json
-{
-  "months": 12,
-  "locales": [
-    {
-      "locale": "de",
-      "english_name": "German",
-      "native_name": "Deutsch",
-      "count": 2
-    }
-  ],
-  "translation_sets": [
-    {
-      "id": 1,
-      "project_id": 1,
-      "name": "German",
-      "slug": "default",
-      "locale": "de",
-      "english_name": "German",
-      "last_modified": "2026-12-08 09:31:02",
-      "count": 2
-    }
-  ],
-  "permissions": [
-    {
-      "id": 1,
-      "project_id": 1,
-      "name": "German",
-      "slug": "default",
-      "locale": "de",
-      "english_name": "German"
-    }
-  ]
-}
-```
-
-**Fields**
-
-`locales[]` is ordered by contribution count, then by locale slug. `translation_sets[]` holds
-at most five sets, most recently touched first. `permissions[]` lists the sets the user may
-approve, as appointed on a project's validators page.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `months` | integer | The window actually used |
-| `locales[].locale` | string | Locale slug |
-| `locales[].english_name` | string | English name of the locale |
-| `locales[].native_name` | string | Native name of the locale |
-| `locales[].count` | integer | Translations by the user in that locale |
-| `translation_sets[].id` | integer | Translation set ID |
-| `translation_sets[].project_id` | integer | Project the set belongs to |
-| `translation_sets[].name` | string | Name of the set |
-| `translation_sets[].slug` | string | Slug of the set |
-| `translation_sets[].locale` | string | Locale of the set |
-| `translation_sets[].english_name` | string | English name of the locale |
-| `translation_sets[].last_modified` | string | Date of the user's latest translation there |
-| `translation_sets[].count` | integer | Non-rejected translations by the user in that set |
-| `permissions[].id` | integer | Translation set ID |
-| `permissions[].project_id` | integer | Project the set belongs to |
-| `permissions[].name` | string | Name of the set |
-| `permissions[].slug` | string | Slug of the set |
-| `permissions[].locale` | string | Locale of the set |
-| `permissions[].english_name` | string | English name of the locale |
-
-**Status codes**
-
-| Status | Code | When |
-| --- | --- | --- |
-| `200` | — | Success |
-| `400` | `rest_invalid_param` | `months` is not an integer between `1` and `24` |
-| `404` | `glotpress_user_not_found` | No user has that ID |
-
-The response carries `self` and `up` (the user) links.
-
-**Differences from the legacy `/api/` surface:** the legacy profile payload stripped
-`project_id` and the set ID from the recent projects, forcing clients to parse the set name.
-The REST version returns both so a client can follow up with
-`/translation-sets/{id}` and `/projects/{id}`, and exposes `_links` instead. The legacy
-profile also showed the permissions as a list of set names; here each entry is identified by
-IDs. `translation_sets[].name` is the set's own name, not the legacy `set_name` composite of
-project path and locale.
-
 ### `GET /locales/{slug}/projects`
 
 Lists the active projects of a locale, with the translation counts of one of its translation
@@ -1160,6 +1012,10 @@ over HTTP.
 **Permission:** none for public objects. The meta of a hidden original, or of a translation of
 one, is a `404` for callers who cannot write to the project.
 
+> **Meta is public.** For any object a caller is allowed to read, `GET /meta` returns every
+> key. Do not store secrets, tokens or personal data in GlotPress meta: plugins that need
+> private data must keep it out of the meta API or encrypt it themselves.
+
 **Arguments**
 
 | Argument | Type | Default | Description |
@@ -1245,30 +1101,6 @@ API.
 | `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
 | `500` | `glotpress_meta_storage_failed` | The value could not be stored |
 
-### `GET /users/me`
-
-Returns the calling user's own profile data. Useful to turn a credential into a user ID
-before calling the other endpoints.
-
-**Permission:** the request must be authenticated — any WordPress login (cookie and nonce,
-Application Password, or an authentication plugin) works.
-
-**Status codes**
-
-| Status | Code | When |
-| --- | --- | --- |
-| `200` | — | Success |
-| `401` | `rest_not_logged_in` | Not authenticated |
-
-**Fields**
-
-The same five fields as `GET /users/{id}`: `id`, `user_login`, `display_name`,
-`user_nicename`, `registered`. The email address and the roles are never returned. The
-response links to the canonical user item (`self`) and to the stats route.
-
-**Differences from the legacy `/api/` surface:** none — this endpoint is new. WordPress core
-has `/wp/v2/users/me`; this is its GlotPress-profile counterpart.
-
 ### `GET /settings`, `PATCH /settings`
 
 Reads and updates the calling user's personal translation editor settings.
@@ -1329,7 +1161,7 @@ Only `GET` and `PATCH` are supported.
 | `400` | `rest_invalid_param` | A value is out of range or not one of the choices |
 | `401` | `rest_not_logged_in` | Not authenticated |
 
-The response links to itself and to `GET /users/me`.
+The response links to itself.
 
 **Differences from the legacy `/api/` surface:** the legacy settings were an HTML form only.
 The REST pair covers the three settings the translation editor consumes: per page, the
@@ -1838,6 +1670,11 @@ which stays alive for it: a project glossary exports through
 GlotPress implements. For a locale glossary the filename is `{locale}-glossary.csv`; the
 legacy route itself names its attachment slightly differently, which does not affect the
 download.
+
+> **The download URL is coupled to the legacy export route.** `export-file` returns the URL
+> of the existing glossary export route instead of serving bytes, so the download keeps the
+> legacy route's permission checks and attachment naming. Changing that route means changing
+> `export-file` too.
 
 **Status codes**
 
@@ -2431,9 +2268,9 @@ curl 'https://example.com/wp-json/glotpress/v1/permissions?project_id=1' \
 | `object_type` | string\|null | The object type, or null when the permission applies to everything |
 | `object_id` | string\|null | The object ID, or null when the permission applies to everything |
 
-The response carries `self` links and an `up` link to the grantee. A validator's
-`object_type` is `project|locale|set-slug` and its `object_id` is
-`project_id|locale|set_slug`.
+The response carries `self` links. A validator's `object_type` is `project|locale|set-slug`
+and its `object_id` is `project_id|locale|set_slug`. Users are owned by WordPress: to see who
+`user_id` is, a client calls `/wp/v2/users/{id}`.
 
 **Status codes**
 
@@ -2637,6 +2474,11 @@ curl 'https://example.com/wp-json/glotpress/v1/translation-sets/1/export-file?fo
 
 The client follows `url` to download the file. The download is the **legacy non-REST export
 route**, which stays alive for it.
+
+> **The download URL is coupled to the legacy export route.** `export-file` does not serve
+> bytes itself; it returns the URL of the existing `export-translations` route, so export
+> permissions, filename generation and format handling stay in one place. If that route is
+> ever renamed or removed, `export-file` must change with it.
 
 **Status codes**
 
