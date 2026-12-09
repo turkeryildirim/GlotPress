@@ -126,6 +126,18 @@ else
 	fail "X-WP-TotalPages should be ${EXPECTED_PAGES} for ${TOTAL} items, got '${PAGES}'"
 fi
 
+if grep -qi '^Link:.*rel="next"' "${HEADER_FILE}" && grep -qi '^Link:.*rel="last"' "${HEADER_FILE}"; then
+	pass "Link header offers next and last pages"
+else
+	fail "Link header should offer rel=next and rel=last for a partial page"
+fi
+
+if grep -qi '^Link:.*glotpress/v1/formats?' "${HEADER_FILE}"; then
+	pass "Link URLs point at the formats collection"
+else
+	fail "Link URLs should point at the formats collection"
+fi
+
 echo
 echo "GET /locales"
 request GET "${BASE}/locales?per_page=100"
@@ -143,6 +155,15 @@ assert_body '[.[].english_name] == ([.[].english_name] | sort)' "items are sorte
 request GET "${BASE}/locales?in_use=true"
 assert_status 200 "in_use is accepted"
 assert_body '[.[].slug] == ["de"]' "in_use only returns locales with a translation set"
+
+# The Link URLs of the flat locale collection must point at /locales itself, not at the
+# nested locale-projects route.
+request GET "${BASE}/locales?per_page=100"
+if grep -qi '^Link:' "${HEADER_FILE}" && grep -qiE '^Link:.*glotpress/v1/locales[?&]' "${HEADER_FILE}" && ! grep -qi 'locales//projects' "${HEADER_FILE}"; then
+	pass "the /locales Link URLs stay on the flat collection"
+else
+	fail "the /locales Link URLs must stay on the flat collection, not the nested route"
+fi
 
 request GET "${BASE}/locales/de"
 assert_status 200 "a single locale is returned"
@@ -400,46 +421,10 @@ assert_status 404 "an unknown entry is a 404"
 assert_error_code 'glotpress_glossary_entry_not_found' "error code is glotpress_glossary_entry_not_found"
 
 echo
-echo "GET /users"
+echo "GET /users — removed (WordPress owns users)"
 request GET "${BASE}/users/1"
-assert_status 200 "a user is returned anonymously"
-assert_body '.id == 1 and .user_login == "admin" and (.display_name | type) == "string" and has("user_nicename") and has("registered")' "the user has the documented fields"
-assert_body '(has("user_email") or has("roles")) | not' "email and roles are never exposed"
-
-request GET "${BASE}/users/999999"
-assert_status 404 "an unknown user is a 404"
-assert_error_code 'glotpress_user_not_found' "error code is glotpress_user_not_found"
-
-request GET "${BASE}/users/abc"
-assert_status 404 "a non-numeric ID does not match the route"
+assert_status 404 "the users routes are gone"
 assert_error_code 'rest_no_route' "error code is rest_no_route"
-
-request GET "${BASE}/users/1/stats"
-assert_status 200 "stats are returned anonymously"
-assert_body '.months == 2 and (.locales | length) == 1 and .locales[0].locale == "de" and .locales[0].count == 3 and .locales[0].english_name == "German" and .locales[0].native_name == "Deutsch"' "the admin's locales are counted"
-assert_body '(.translation_sets | length) == 1 and .translation_sets[0].id == 1 and .translation_sets[0].project_id == 1 and .translation_sets[0].count == 3 and (.translation_sets[0] | has("last_modified"))' "the recent translation sets are listed"
-assert_body '.permissions == []' "the admin has no approve permissions"
-
-request GET "${BASE}/users/2/stats"
-assert_body '(.locales | length) == 0 and (.translation_sets | length) == 0' "the translator has no translations"
-assert_body '(.permissions | length) == 1 and .permissions[0].id == 1 and .permissions[0].locale == "de" and .permissions[0].english_name == "German"' "the validator permission is listed"
-
-request GET "${BASE}/users/3/stats"
-assert_body '.locales == [] and .translation_sets == [] and .permissions == []' "the stranger has no stats"
-
-request GET "${BASE}/users/2/stats?months=12"
-assert_body '.months == 12' "months is echoed back"
-
-request GET "${BASE}/users/2/stats?months=0"
-assert_status 400 "months below 1 is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
-
-request GET "${BASE}/users/2/stats?months=25"
-assert_status 400 "months above 24 is rejected"
-
-request GET "${BASE}/users/999999/stats"
-assert_status 404 "stats for an unknown user are a 404"
-assert_error_code 'glotpress_user_not_found' "error code is glotpress_user_not_found"
 
 echo
 echo "GET /locales/{slug}/projects"
@@ -514,18 +499,9 @@ assert_status 400 "a non-scalar value is rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
-echo "GET /users/me"
+echo "GET /users/me — removed, identity is WordPress' /wp/v2/users/me"
 request GET "${BASE}/users/me" admin
-assert_status 200 "the current user is returned"
-assert_body '.id == 1 and .user_login == "admin"' "the admin authenticates as themselves"
-assert_body '(has("user_email") or has("roles")) | not' "email and roles are never exposed"
-
-request GET "${BASE}/users/me"
-assert_status 401 "an anonymous caller is not logged in"
-assert_error_code 'rest_not_logged_in' "error code is rest_not_logged_in"
-
-request POST "${BASE}/users/me" admin
-assert_status 404 "only GET is supported"
+assert_status 404 "the current-user route is gone"
 assert_error_code 'rest_no_route' "error code is rest_no_route"
 
 echo
