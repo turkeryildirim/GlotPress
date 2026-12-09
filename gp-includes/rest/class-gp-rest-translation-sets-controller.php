@@ -1305,7 +1305,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		/** This filter is documented in gp-includes/routes/translation.php. */
 		$filename = apply_filters( 'gp_export_translations_filename', $filename, $format, $locale, $project, $set );
 
-		$url = home_url( gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), '-export' ) );
+		$url = home_url( gp_url_project_locale( $project->path, $set->locale, $set->slug . '/export-translations' ) );
 		$url = add_query_arg( 'format', rawurlencode( $format_key ), $url );
 
 		return rest_ensure_response(

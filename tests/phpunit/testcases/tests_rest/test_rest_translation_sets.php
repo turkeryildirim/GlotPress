@@ -1534,7 +1534,7 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'po', $data['format'] );
 		$this->assertSame( $project->path . '-de.po', $data['filename'] );
-		$this->assertMatchesRegularExpression( '#/projects/' . $project->path . '/de/default/-export\\?format=po$#', $data['url'] );
+		$this->assertMatchesRegularExpression( '#/projects/' . $project->path . '/de/default/export-translations/?\\?format=po$#', $data['url'] );
 	}
 
 	/**

@@ -1535,10 +1535,10 @@ Test coverage map (`GP_Test_REST_Permissions_Controller`):
   fuzzy-matching, obsoleting, error counting and plural handling cannot drift from the
   UI's imports. The file endpoints pass the uploaded file directly.
 - **Design note — the download URL:** per the plan's export rules, `export-file` returns
-  the legacy route's URL with the `format` query argument, and the filename is composed
-  exactly as the legacy export composes it, `gp_export_locale` and
-  `gp_export_translations_filename` filters included, so plugins that rename exports keep
-  working.
+  the legacy route's URL — `/projects/{path}/{locale}/{set}/export-translations` — with the
+  `format` query argument, and the filename is composed exactly as the legacy export
+  composes it, `gp_export_locale` and `gp_export_translations_filename` filters included,
+  so plugins that rename exports keep working.
 - **Design note — the JSON export:** `export` maps `GP_Translation::for_export()`'s
   entries, the same selection the download renders, so the JSON rendition and the file
   cannot disagree about what a set contains.
