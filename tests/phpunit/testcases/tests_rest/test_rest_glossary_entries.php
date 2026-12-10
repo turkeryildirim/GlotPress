@@ -590,6 +590,27 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Trimmed terms and empty translations identify the same entry on create and update.
+	 */
+	public function test_normalized_duplicates_are_rejected_on_create_and_update() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$existing = GP::$glossary_entry->create( array( 'glossary_id' => $glossary->id, 'term' => 'world', 'translation' => null, 'part_of_speech' => 'noun', 'last_edited_by' => 1 ) );
+		$other = GP::$glossary_entry->create( array( 'glossary_id' => $glossary->id, 'term' => 'other', 'translation' => '', 'part_of_speech' => 'noun', 'last_edited_by' => 1 ) );
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'POST', '/glossary-entries', array( 'glossary_id' => $glossary->id, 'term' => ' world ' ) );
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_glossary_entry', $response );
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/' . $other->id, array( 'term' => ' world ' ) );
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_glossary_entry', $response );
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/' . $existing->id, array( 'term' => ' world ' ) );
+		$this->assertStatus( 200, $response );
+	}
+
+	/**
 	 * Sad path: anonymous callers may not add entries.
 	 */
 	public function test_post_item_requires_authentication() {
@@ -1335,5 +1356,228 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'glotpress_glossary_entry_export_file', $data['schema']['title'] );
 		$this->assertArrayHasKey( 'glossary_id', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * The keys every serialized glossary entry has, and nothing else: the editor-only fields
+	 * (`last_edited_by`, `user_login`, `user_display_name`) are never part of it.
+	 *
+	 * @var string[]
+	 */
+	private $entry_keys = array( 'comment', 'date_modified', 'glossary_id', 'id', 'part_of_speech', 'term', 'translation' );
+
+	/**
+	 * Returns the sorted keys of an entry, without the HAL `_links` the collection adds.
+	 *
+	 * @param array $entry The serialized entry.
+	 * @return string[] The keys.
+	 */
+	private function sorted_keys( $entry ) {
+		unset( $entry['_links'] );
+
+		$keys = array_keys( $entry );
+		sort( $keys );
+
+		return $keys;
+	}
+
+	/**
+	 * No glossary-entry response carries the editor-only fields: collection, extended
+	 * collection, item, POST, PATCH and the export.
+	 */
+	public function test_responses_never_carry_the_editor_only_fields() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$entry                     = $this->make_entry( $glossary, array( 'term' => 'house' ) );
+
+		$collection = $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => $glossary->id ) )->get_data();
+		$this->assertCount( 1, $collection );
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $collection[0] ), 'collection' );
+
+		$extended = $this->dispatch(
+			'GET',
+			'/glossary-entries',
+			array(
+				'glossary_id'        => $glossary->id,
+				'translation_set_id' => $set->id,
+				'extended'           => true,
+			)
+		)->get_data();
+		$this->assertNotEmpty( $extended );
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $extended[0] ), 'extended collection' );
+
+		$item = $this->dispatch( 'GET', '/glossary-entries/' . $entry->id )->get_data();
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $item ), 'item' );
+
+		$export = $this->dispatch( 'GET', '/glossary-entries/export', array( 'glossary_id' => $glossary->id ) )->get_data();
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $export[0] ), 'export' );
+
+		$this->act_as_validator( $set );
+
+		$created = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'garden',
+				'translation' => 'Garten',
+			)
+		);
+		$this->assertStatus( 201, $created );
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $created->get_data() ), 'POST' );
+
+		$updated = $this->dispatch( 'PATCH', '/glossary-entries/' . $entry->id, array( 'translation' => 'Haus' ) );
+		$this->assertStatus( 200, $updated );
+		$this->assertSame( $this->entry_keys, $this->sorted_keys( $updated->get_data() ), 'PATCH' );
+	}
+
+	/**
+	 * Asserts that a URL's path reaches the given legacy router handler.
+	 *
+	 * The route table is read from a real `GP_Router`, so renaming the legacy route breaks the
+	 * test instead of silently leaving the REST URL dangling.
+	 *
+	 * @param string $url     The absolute URL.
+	 * @param array  $handler The expected `array( class, method )`.
+	 */
+	private function assertUrlMatchesLegacyRoute( $url, $handler ) {
+		$router = new GP_Router();
+		$router->set_default_routes();
+
+		$property = new ReflectionProperty( 'GP_Router', 'urls' );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$property->setAccessible( true );
+		}
+		$routes = $property->getValue( $router );
+
+		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+		$base = trailingslashit( (string) wp_parse_url( gp_url_public_root(), PHP_URL_PATH ) );
+
+		$this->assertStringStartsWith( $base, $path, 'The URL is under the GlotPress base path.' );
+
+		$uri = urldecode( '/' . rtrim( substr( $path, strlen( $base ) ), '/' ) );
+
+		$matched = null;
+		foreach ( $routes as $re => $func ) {
+			if ( 0 === strpos( $re, 'get:' ) ) {
+				$re = substr( $re, 4 );
+			} elseif ( preg_match( '/^[a-z]+:/', $re ) ) {
+				continue;
+			}
+
+			if ( preg_match( "@^$re$@", $uri ) ) {
+				$matched = $func;
+				break;
+			}
+		}
+
+		$this->assertSame( $handler, $matched, "The legacy router sends {$uri} to the export handler." );
+	}
+
+	/**
+	 * The download URLs reach the legacy glossary export route.
+	 */
+	public function test_export_file_item_urls_match_the_legacy_route() {
+		list( , , $project_glossary ) = $this->project_glossary();
+		$locale_set                    = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'     => 'fr',
+			)
+		);
+		$locale_glossary               = GP::$glossary->create_and_select( array( 'translation_set_id' => $locale_set->id ) );
+
+		foreach ( array( $project_glossary, $locale_glossary ) as $glossary ) {
+			$data = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => $glossary->id ) )->get_data();
+
+			$this->assertUrlMatchesLegacyRoute( $data['url'], array( 'GP_Route_Glossary_Entry', 'export_glossary_entries_get' ) );
+		}
+	}
+
+	/**
+	 * In a subdirectory install the download URLs carry the home path exactly once.
+	 */
+	public function test_export_file_item_urls_in_a_subdirectory_install() {
+		list( $project, , $project_glossary ) = $this->project_glossary();
+		$locale_set                            = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'     => 'fr',
+			)
+		);
+		$locale_glossary                       = GP::$glossary->create_and_select( array( 'translation_set_id' => $locale_set->id ) );
+
+		$previous = get_option( 'home' );
+		update_option( 'home', 'http://example.org/blog' );
+
+		$project_url = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => $project_glossary->id ) )->get_data()['url'];
+		$locale_url  = $this->dispatch( 'GET', '/glossary-entries/export-file', array( 'glossary_id' => $locale_glossary->id ) )->get_data()['url'];
+
+		foreach ( array( $project_url, $locale_url ) as $url ) {
+			$this->assertSame( 1, substr_count( $url, '/blog/' ), $url );
+			$this->assertStringStartsWith( 'http://example.org/blog/glotpress/', $url );
+			$this->assertUrlMatchesLegacyRoute( $url, array( 'GP_Route_Glossary_Entry', 'export_glossary_entries_get' ) );
+		}
+
+		update_option( 'home', $previous );
+
+		$this->assertMatchesRegularExpression( '#^http://example\.org/blog/glotpress/projects/' . preg_quote( $project->path, '#' ) . '/de/default/glossary/-export/?$#', $project_url );
+		$this->assertMatchesRegularExpression( '#^http://example\.org/blog/glotpress/languages/fr/default/glossary/-export/?$#', $locale_url );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not import a file.
+	 */
+	public function test_import_items_from_file_requires_authentication() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		$response = $this->dispatch( 'POST', '/glossary-entries/import-file', array( 'glossary_id' => $glossary->id ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: importing a file needs the approve right.
+	 */
+	public function test_import_items_from_file_forbids_users_without_the_right() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$file    = $this->csv_file( $set->locale, array( array( 'house', 'Haus', 'noun', '' ) ) );
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/glossary-entries/import-file' );
+		$request->set_param( 'glossary_id', $glossary->id );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'glossary.csv',
+					'type'     => 'text/csv',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => filesize( $file ),
+				),
+			)
+		);
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: a missing file is a 400 for a validator.
+	 */
+	public function test_import_items_from_file_missing_file_is_a_400_for_a_validator() {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'POST', '/glossary-entries/import-file', array( 'glossary_id' => $glossary->id ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
 	}
 }

@@ -538,6 +538,38 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Normalized slugs are used in create and batch preview duplicate checks.
+	 */
+	public function test_normalized_slug_collisions_are_reported() {
+		$project = $this->factory->project->create();
+		$this->factory->translation_set->create( array( 'project_id' => $project->id, 'locale' => 'de', 'slug' => 'formal' ) );
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/translation-sets', array( 'project_id' => $project->id, 'locale' => 'de', 'slug' => 'Formal' ) );
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation_set', $response );
+
+		$data = $this->dispatch( 'POST', '/translation-sets/batch', array( 'project_id' => $project->id, 'sets' => array( array( 'locale' => 'de', 'slug' => 'Formal' ) ), 'dry_run' => true ) )->get_data();
+		$this->assertSame( 'formal', $data['results'][0]['slug'] );
+		$this->assertSame( 'exists', $data['results'][0]['result'] );
+	}
+
+	/**
+	 * PATCH uses the model's locale fallback for an explicit empty name.
+	 */
+	public function test_patch_item_normalizes_name_with_the_stored_locale() {
+		$set = $this->factory->translation_set->create( array( 'name' => 'Custom', 'locale' => 'de', 'slug' => 'formal' ) );
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'name' => '' ) );
+		$this->assertStatus( 200, $response );
+
+		$stored = GP::$translation_set->get( $set->id );
+		$this->assertSame( GP_Locales::by_slug( 'de' )->english_name, $stored->name );
+		$this->assertSame( 'formal', $stored->slug );
+	}
+
+	/**
 	 * Sad path: anonymous callers may not create sets.
 	 */
 	public function test_post_item_requires_authentication() {
@@ -597,8 +629,7 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
-	 * Sad path: the locale must exist. Argument validation reports it in the
-	 * WordPress-standard shape, with the detail under `data.params`.
+	 * Sad path: the locale must exist; the code is the one the locale filter answers.
 	 */
 	public function test_post_item_rejects_unknown_locales() {
 		$project = $this->factory->project->create();
@@ -615,8 +646,7 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 		);
 
 		$this->assertStatus( 400, $response );
-		$this->assertErrorCode( 'rest_invalid_param', $response );
-		$this->assertArrayHasKey( 'locale', $response->get_data()['data']['params'] );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $response );
 	}
 
 	/**
@@ -1597,5 +1627,412 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'glotpress_translation_set_export_file', $data['schema']['title'] );
 		$this->assertArrayHasKey( 'format', $data['endpoints'][0]['args'] );
+	}
+
+	/**
+	 * Dispatches a multipart import-file request with an uploaded file.
+	 *
+	 * @param int    $set_id  The set ID.
+	 * @param string $content The file contents.
+	 * @param array  $params  Extra request parameters.
+	 * @return WP_REST_Response The response.
+	 */
+	private function import_file_request( $set_id, $content, $params = array() ) {
+		$file = tempnam( get_temp_dir(), 'gp-test-import' );
+		file_put_contents( $file, $content );
+
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/translation-sets/' . $set_id . '/import-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'import.po',
+					'type'     => 'text/x-po',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => strlen( $content ),
+				),
+			)
+		);
+
+		foreach ( $params as $key => $value ) {
+			$request->set_param( $key, $value );
+		}
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		return $response;
+	}
+
+	/**
+	 * Sad path: anonymous callers may not import a file.
+	 */
+	public function test_import_items_from_file_requires_authentication() {
+		list( , $set, ) = $this->import_fixture();
+
+		$response = $this->import_file_request( $set->id, $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo' ) ) ) );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: importing a file needs one of the import rights.
+	 */
+	public function test_import_items_from_file_forbids_users_without_the_right() {
+		list( , $set, ) = $this->import_fixture();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->import_file_request( $set->id, $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo' ) ) ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: a waiting-only importer cannot import a file as current.
+	 */
+	public function test_import_items_from_file_status_current_needs_the_approve_right() {
+		list( , $set, ) = $this->import_fixture();
+
+		$user_id = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'import-waiting',
+				'object_type' => 'translation-set',
+				'object_id'   => $set->id,
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$content = $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo Welt' ) ) );
+
+		$response = $this->import_file_request( $set->id, $content, array( 'status' => 'current' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+
+		// The waiting import is allowed.
+		$response = $this->import_file_request( $set->id, $content, array( 'status' => 'waiting' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 1, $response->get_data()['imported'] );
+	}
+
+	/**
+	 * Sad path: the import-waiting right of another set does not allow a waiting file import.
+	 */
+	public function test_import_items_from_file_status_waiting_needs_the_import_waiting_right() {
+		list( , $set, ) = $this->import_fixture();
+		$other          = $this->factory->translation_set->create(
+			array(
+				'project_id' => $set->project_id,
+				'locale'     => 'fr',
+			)
+		);
+
+		$user_id = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'import-waiting',
+				'object_type' => 'translation-set',
+				'object_id'   => $other->id,
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$response = $this->import_file_request( $set->id, $this->po( array( array( 'msgid' => 'Hello world', 'msgstr' => 'Hallo' ) ) ), array( 'status' => 'waiting' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: the JSON import rejects the same status gates.
+	 */
+	public function test_import_items_status_waiting_needs_the_import_waiting_right() {
+		list( , $set, ) = $this->import_fixture();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => 'msgid ""',
+				'status'  => 'waiting',
+			)
+		);
+
+		$this->assertStatus( 403, $response );
+	}
+
+	/**
+	 * Sad path: a missing file is a 400 for a user allowed to import.
+	 */
+	public function test_import_items_from_file_missing_file_is_a_400_for_an_importer() {
+		list( , $set, ) = $this->import_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'POST', '/translation-sets/' . $set->id . '/import-file' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sets `home` to a subdirectory install for the duration of a test.
+	 *
+	 * @return string The previous value.
+	 */
+	private function use_subdirectory_home() {
+		$previous = get_option( 'home' );
+		update_option( 'home', 'http://example.org/blog' );
+
+		return $previous;
+	}
+
+	/**
+	 * Asserts that a URL's path matches the legacy router route with the given handler.
+	 *
+	 * The route table is read from a real `GP_Router`, so renaming the legacy route breaks the
+	 * test instead of silently leaving the REST URL dangling.
+	 *
+	 * @param string $url     The absolute URL.
+	 * @param array  $handler The expected `array( class, method )`.
+	 */
+	private function assertUrlMatchesLegacyRoute( $url, $handler ) {
+		$router = new GP_Router();
+		$router->set_default_routes();
+
+		$property = new ReflectionProperty( 'GP_Router', 'urls' );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$property->setAccessible( true );
+		}
+		$routes = $property->getValue( $router );
+
+		$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+		$base = trailingslashit( (string) wp_parse_url( gp_url_public_root(), PHP_URL_PATH ) );
+
+		$this->assertStringStartsWith( $base, $path, 'The URL is under the GlotPress base path.' );
+
+		$uri = urldecode( '/' . rtrim( substr( $path, strlen( $base ) ), '/' ) );
+
+		$matched = null;
+		foreach ( $routes as $re => $func ) {
+			if ( 0 === strpos( $re, 'get:' ) ) {
+				$re = substr( $re, 4 );
+			} elseif ( preg_match( '/^[a-z]+:/', $re ) ) {
+				continue;
+			}
+
+			if ( preg_match( "@^$re$@", $uri ) ) {
+				$matched = $func;
+				break;
+			}
+		}
+
+		$this->assertSame( $handler, $matched, "The legacy router sends {$uri} to the export handler." );
+	}
+
+	/**
+	 * The export-file URL carries the home path once in a subdirectory install and reaches the
+	 * legacy export route.
+	 */
+	public function test_export_file_item_url_in_a_subdirectory_install() {
+		list( $project, $set, ) = $this->import_fixture();
+
+		$previous = $this->use_subdirectory_home();
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export-file', array( 'format' => 'po' ) )->get_data();
+
+		update_option( 'home', $previous );
+
+		$this->assertSame( 1, substr_count( $data['url'], '/blog/' ), $data['url'] );
+		$this->assertStringStartsWith( 'http://example.org/blog/', $data['url'] );
+		$this->assertMatchesRegularExpression( '#^http://example\.org/blog/glotpress/projects/' . preg_quote( $project->path, '#' ) . '/de/default/export-translations/?\?format=po$#', $data['url'] );
+
+		$this->use_subdirectory_home();
+		$this->assertUrlMatchesLegacyRoute( $data['url'], array( 'GP_Route_Translation', 'export_translations_get' ) );
+		update_option( 'home', $previous );
+	}
+
+	/**
+	 * The export-file URL matches the legacy route on a plain install too.
+	 */
+	public function test_export_file_item_url_matches_the_legacy_route() {
+		list( , $set, ) = $this->import_fixture();
+
+		$data = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export-file', array( 'format' => 'po' ) )->get_data();
+
+		$this->assertUrlMatchesLegacyRoute( $data['url'], array( 'GP_Route_Translation', 'export_translations_get' ) );
+	}
+
+	/**
+	 * Sad path: the locale is validated by the same code on create and on the filter.
+	 */
+	public function test_post_item_and_filter_answer_the_same_code_for_an_unknown_locale() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$create = $this->dispatch( 'POST', '/translation-sets', array( 'project_id' => $project->id, 'locale' => 'zzz' ) );
+		$filter = $this->dispatch( 'GET', '/translation-sets', array( 'locale' => 'zzz' ) );
+
+		$this->assertStatus( 400, $create );
+		$this->assertStatus( 400, $filter );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $create );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $filter );
+	}
+
+	/**
+	 * Creates a set with a visible and a hidden (priority -2) original, both with current translations.
+	 *
+	 * @return GP_Translation_Set The set.
+	 */
+	private function hidden_original_fixture() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create(
+			array(
+				'project_id' => $project->id,
+				'locale'     => 'de',
+			)
+		);
+
+		foreach ( array(
+			'Visible string' => 0,
+			'Hidden string'  => -2,
+		) as $singular => $priority ) {
+			$original = $this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'singular'   => $singular,
+					'priority'   => $priority,
+					'status'     => '+active',
+				)
+			);
+			$this->factory->translation->create(
+				array(
+					'original_id'        => $original->id,
+					'translation_set_id' => $set->id,
+					'translation_0'      => 'Uebersetzt',
+					'status'             => 'current',
+				)
+			);
+		}
+
+		wp_cache_delete( $set->id, 'translation_set_status_breakdown' );
+
+		return $set;
+	}
+
+	/**
+	 * Hidden originals are left out of the counts for callers without the write right and
+	 * included for writers, in the item and the collection, exactly as the set's count methods say.
+	 */
+	public function test_counts_respect_hidden_originals() {
+		$set = $this->hidden_original_fixture();
+
+		$fields = array( 'current_count', 'untranslated_count', 'waiting_count', 'changesrequested_count', 'fuzzy_count', 'warnings_count', 'all_count', 'percent_translated' );
+
+		$expect = function () use ( $set, $fields ) {
+			// A fresh instance: the count methods memoise on the object.
+			$fresh    = GP::$translation_set->get( $set->id );
+			$expected = array();
+			foreach ( $fields as $field ) {
+				$expected[ $field ] = (int) $fresh->$field();
+			}
+
+			return $expected;
+		};
+
+		$check = function ( $expected ) use ( $set, $fields ) {
+			$item       = $this->dispatch( 'GET', '/translation-sets/' . $set->id )->get_data();
+			$collection = $this->dispatch( 'GET', '/translation-sets', array( 'project_id' => $set->project_id ) )->get_data();
+
+			foreach ( $fields as $field ) {
+				$this->assertSame( $expected[ $field ], $item[ $field ], "item {$field}" );
+				$this->assertSame( $expected[ $field ], $collection[0][ $field ], "collection {$field}" );
+			}
+		};
+
+		// Anonymous: the hidden original is invisible.
+		$public = $expect();
+		$this->assertSame( 1, $public['current_count'] );
+		$this->assertSame( 1, $public['all_count'] );
+		$check( $public );
+
+		// A writer of the project sees both.
+		$this->act_as_writer_of( array( $set->project_id ) );
+		$private = $expect();
+		$this->assertSame( 2, $private['current_count'] );
+		$this->assertSame( 2, $private['all_count'] );
+		$check( $private );
+	}
+
+	/**
+	 * The JSON export leaves hidden originals out for callers without the write right, like the
+	 * legacy export, and includes them for writers.
+	 */
+	public function test_export_items_omits_hidden_originals_for_callers_without_write() {
+		$set = $this->hidden_original_fixture();
+
+		$anonymous = wp_list_pluck( $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export' )->get_data(), 'singular' );
+
+		$this->assertSame( array( 'Visible string' ), $anonymous );
+
+		$this->act_as_writer_of( array( $set->project_id ) );
+
+		$writer = wp_list_pluck( $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export' )->get_data(), 'singular' );
+		sort( $writer );
+
+		$this->assertSame( array( 'Hidden string', 'Visible string' ), $writer );
+	}
+
+	/**
+	 * The collection's last_modified is what the database holds, and the page is primed with
+	 * one query instead of one per row.
+	 */
+	public function test_get_items_last_modified_matches_the_database() {
+		global $wpdb;
+
+		$first  = $this->hidden_original_fixture();
+		$second = $this->factory->translation_set->create_with_project_and_locale();
+
+		wp_cache_flush();
+
+		$queries = 0;
+		$filter  = static function ( $query ) use ( &$queries, $wpdb ) {
+			if ( false !== strpos( $query, 'date_modified' ) && false !== strpos( $query, "FROM {$wpdb->gp_translations}" ) ) {
+				++$queries;
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $filter );
+		$collection = $this->dispatch( 'GET', '/translation-sets' )->get_data();
+		remove_filter( 'query', $filter );
+
+		$this->assertCount( 2, $collection );
+		$this->assertSame( 1, $queries );
+
+		$by_id = array_column( $collection, 'last_modified', 'id' );
+
+		foreach ( array( $first, $second ) as $set ) {
+			$expected = $wpdb->get_var( $wpdb->prepare( "SELECT date_modified FROM {$wpdb->gp_translations} WHERE translation_set_id = %d AND status = 'current' ORDER BY date_modified DESC LIMIT 1", $set->id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+			$this->assertSame( $expected, $by_id[ $set->id ] );
+			$this->assertSame( $expected ? $expected : false, GP::$translation->last_modified( $set ) );
+		}
+
+		$this->assertNotNull( $by_id[ $first->id ] );
+		$this->assertNull( $by_id[ $second->id ] );
 	}
 }

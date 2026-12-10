@@ -36,11 +36,8 @@ function gp_rest_error_registry() {
 		'glotpress_invalid_format'                 => array( 'status' => 400 ),
 		'glotpress_invalid_locale'                 => array( 'status' => 400 ),
 		'glotpress_invalid_pagination'             => array( 'status' => 400 ),
-		'glotpress_invalid_priority'               => array( 'status' => 400 ),
 		'glotpress_invalid_project'                => array( 'status' => 422 ),
-		'glotpress_invalid_status'                 => array( 'status' => 400 ),
 		'glotpress_invalid_translation'            => array( 'status' => 422 ),
-		'glotpress_meta_storage_failed'            => array( 'status' => 500 ),
 		'glotpress_original_storage_failed'        => array( 'status' => 500 ),
 		'glotpress_permission_storage_failed'      => array( 'status' => 500 ),
 		'glotpress_project_has_children'           => array( 'status' => 409 ),
@@ -49,17 +46,21 @@ function gp_rest_error_registry() {
 		'glotpress_translation_storage_failed'     => array( 'status' => 500 ),
 		'glotpress_warning_not_found'              => array( 'status' => 404 ),
 		'rest_forbidden'                           => array( 'status' => 401 ),
+		'rest_invalid_json'                        => array( 'status' => 400 ),
 		'rest_invalid_param'                       => array( 'status' => 400 ),
 		'rest_not_logged_in'                       => array( 'status' => 401 ),
 	);
 }
 
 /**
- * Creates a REST error, resolving its status and default message from the registry.
+ * Creates a REST error, resolving its status from the registry.
  *
  * The signature matches `new WP_Error( $code, $message, $data )` so call sites read the
  * same way. Passed `$data` is preserved; `status` is always taken from the registry (or
- * from the `not_found` naming rule) rather than repeated at the call site.
+ * from the `not_found` naming rule) rather than repeated at the call site. A code that is
+ * in neither is a programming error: it is reported through `_doing_it_wrong()` and answers
+ * `500`. The message is not defaulted from the registry; when none is given, a generic one
+ * is used.
  *
  * @since 4.2.0
  *
@@ -82,9 +83,21 @@ function gp_rest_error( $code, $message = '', $data = array() ) {
 		$data = array();
 	}
 
-	if ( null !== $status ) {
-		$data['status'] = $status;
+	if ( null === $status ) {
+		_doing_it_wrong(
+			__FUNCTION__,
+			sprintf(
+				/* translators: %s: error code. */
+				esc_html__( 'The REST error code "%s" is not registered in gp_rest_error_registry().', 'glotpress' ),
+				esc_html( $code )
+			),
+			'4.2.0'
+		);
+
+		$status = 500;
 	}
+
+	$data['status'] = $status;
 
 	if ( '' === $message ) {
 		$message = __( 'An error occurred.', 'glotpress' );

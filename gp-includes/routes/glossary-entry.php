@@ -157,28 +157,19 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 		if ( ! $new_glossary_entry->validate() ) {
 			$this->errors = $new_glossary_entry->errors;
 			$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-		} else {
-			$find_params = array(
-				'glossary_id'    => $glossary->id,
-				'term'           => $new_glossary_entry->term,
-				'translation'    => $new_glossary_entry->translation,
-				'part_of_speech' => $new_glossary_entry->part_of_speech,
-			);
-
-			if ( GP::$glossary_entry->find_one( $find_params ) ) {
+		} elseif ( $new_glossary_entry->find_duplicate() ) {
 				// Translators: 1: the glossary term that was attempted to be added, 2: the part of speech that was attempted to be added.
 				$this->errors[] = sprintf( __( 'Identical glossary entry already exists for "%1$s" as "%2$s"!', 'glotpress' ), esc_html( $new_glossary_entry->term ), esc_html( $new_glossary_entry->part_of_speech ) );
 				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-			} else {
-				$created_glossary_entry = GP::$glossary_entry->create_and_select( $new_glossary_entry );
+		} else {
+			$created_glossary_entry = GP::$glossary_entry->create_and_select( $new_glossary_entry );
 
-				if ( ! $created_glossary_entry ) {
-					$this->errors[] = __( 'Error in creating glossary entry!', 'glotpress' );
-					$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-				} else {
-					$this->successes[] = __( 'The glossary entry was created!', 'glotpress' );
-					$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-				}
+			if ( ! $created_glossary_entry ) {
+				$this->errors[] = __( 'Error in creating glossary entry!', 'glotpress' );
+				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
+			} else {
+				$this->successes[] = __( 'The glossary entry was created!', 'glotpress' );
+				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
 			}
 		}
 	}
@@ -283,9 +274,12 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 		$new_glossary_entry                 = new GP_Glossary_Entry( $ge );
 		$new_glossary_entry->last_edited_by = get_current_user_id();
 		$new_glossary_entry->glossary_id    = $glossary_entry->glossary_id; // Keep the entry in its glossary; a client-supplied glossary_id must not move it elsewhere.
+		$new_glossary_entry->id             = $glossary_entry->id;
 
 		if ( ! $new_glossary_entry->validate() ) {
 			$this->errors = $new_glossary_entry->errors;
+		} elseif ( $new_glossary_entry->find_duplicate() ) {
+			$this->errors[] = __( 'Identical glossary entry already exists.', 'glotpress' );
 		} elseif ( ! $glossary_entry->update( $new_glossary_entry ) ) {
 				$this->errors = $glossary_entry->errors;
 		}

@@ -39,7 +39,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -59,7 +59,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -176,13 +176,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		if ( null !== $set_id ) {
-			$set = (int) $set_id > 0 ? GP::$translation_set->get( (int) $set_id ) : false;
+			$set = $this->get_translation_set_or_error( $set_id );
 
-			if ( ! $set ) {
-				return $this->not_found_error(
-					'translation_set',
-					__( 'Invalid translation set ID.', 'glotpress' )
-				);
+			if ( is_wp_error( $set ) ) {
+				return $set;
 			}
 		}
 
@@ -194,14 +191,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$glossaries = GP::$glossary->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT g.* {$from} WHERE 1=1 {$where} ORDER BY g.id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign, so the
+		// LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit      = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$glossaries = GP::$glossary->many( "SELECT g.* {$from} WHERE 1=1 {$where} ORDER BY g.id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$data = array();
 		foreach ( $glossaries as $glossary ) {
@@ -229,13 +222,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	protected function get_effective_glossary( $set_id, $request ) {
-		$set = $set_id > 0 ? GP::$translation_set->get( $set_id ) : false;
+		$set = $this->get_translation_set_or_error( $set_id );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$project = (int) $set->project_id > 0 ? GP::$project->get( (int) $set->project_id ) : null;
@@ -312,7 +302,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 				'description'       => __( 'Locale to create the locale glossary of. Requires `scope=locale`.', 'glotpress' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'rest_sanitize_request_arg',
-				'validate_callback' => array( $this, 'validate_locale' ),
+				'validate_callback' => 'rest_validate_request_arg',
 			),
 			'scope'              => array(
 				'description'       => __( 'Must be `locale` when `locale` is used.', 'glotpress' ),
@@ -386,13 +376,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		if ( null !== $set_id ) {
-			$set = GP::$translation_set->get( (int) $set_id );
+			$set = $this->get_translation_set_or_error( $set_id );
 
-			if ( ! $set ) {
-				return $this->not_found_error(
-					'translation_set',
-					__( 'Invalid translation set ID.', 'glotpress' )
-				);
+			if ( is_wp_error( $set ) ) {
+				return $set;
 			}
 
 			return $this->check_permission( 'approve', 'translation-set', (int) $set->id );
@@ -496,13 +483,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		}
 
 		if ( null !== $set_id ) {
-			$set = GP::$translation_set->get( (int) $set_id );
+			$set = $this->get_translation_set_or_error( $set_id );
 
-			if ( ! $set ) {
-				return $this->not_found_error(
-					'translation_set',
-					__( 'Invalid translation set ID.', 'glotpress' )
-				);
+			if ( is_wp_error( $set ) ) {
+				return $set;
 			}
 		} else {
 			$locale_object = GP_Locales::by_slug( (string) $locale );

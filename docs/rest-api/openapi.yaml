@@ -21,15 +21,15 @@ info:
 
     Success responses are bare objects or arrays. Collections report their totals in
     the `X-WP-Total` and `X-WP-TotalPages` headers and paginate through the RFC 5988
-    `Link` header; `per_page` defaults to 10 and is capped at 100. `page` and
-    `offset` describe the same thing and cannot be combined.
+    `Link` header when the request is paged by `page` (the default; a request that uses
+    `offset` gets no `Link` header); `per_page` defaults to 10 and is capped at 100.
+    `page` and `offset` describe the same thing and cannot be combined.
 
     Errors use the WordPress error shape: `{ code, message, data: { status } }` with
     stable, `glotpress_`-prefixed codes. Originals with priority -2 (hidden) are
     omitted from collections and answer `404` on item routes for callers who cannot
     write to the project. The `export-file` endpoints return the URL of the legacy
-    non-REST download route, which stays alive for them. `GET /meta` is public for
-    every readable object: do not store secrets in GlotPress meta.
+    non-REST download route, which stays alive for them.
 servers:
 - url: https://example.com/wp-json/glotpress/v1
   description: The WordPress site GlotPress runs on.
@@ -52,8 +52,6 @@ tags:
   description: Glossary entries, their imports and exports.
 - name: Permissions
   description: GlotPress permission grants.
-- name: Meta
-  description: The object meta map.
 - name: Settings
   description: The calling user's editor settings.
 security:
@@ -89,8 +87,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -100,8 +97,7 @@ paths:
       tags:
       - Locales
       summary: Lists the locales GlotPress knows about.
-      description: Lists the locales GlotPress knows about. Locales are a static registry built into GlotPress,
-        not rows in the database, so this endpoint needs no project or translation set.
+      description: Lists the locales GlotPress knows about. Locales are a static registry built into GlotPress, not rows in the database, so this endpoint needs no project or translation set.
       operationId: listLocales
       security: []
       parameters:
@@ -132,8 +128,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -161,8 +156,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Locale'
         '404':
-          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `rest_no_route`:
-            The path does not match the route pattern'
+          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -172,11 +166,7 @@ paths:
       tags:
       - Locales
       summary: 'Lists the projects of a locale with rolled-up progress:'
-      description: 'Lists the projects of a locale with rolled-up progress: one row per project, its own
-        counts and those of its sub-projects added together — the way a locale page''s project card reports
-        a whole plugin. The collection can be ordered by any of the counts and narrowed to a percent band,
-        so "the plugins with the most waiting strings" and "the projects between 50% and 99% translated,
-        most complete first" are each one request.'
+      description: 'Lists the projects of a locale with rolled-up progress: one row per project, its own counts and those of its sub-projects added together — the way a locale page''s project card reports a whole plugin. The collection can be ordered by any of the counts and narrowed to a percent band, so "the plugins with the most waiting strings" and "the projects between 50% and 99% translated, most complete first" are each one request.'
       operationId: listLocaleProjectProgress
       security: []
       parameters:
@@ -199,8 +189,7 @@ paths:
       - name: project_id
         in: query
         required: false
-        description: Limit the collection to the active children of this project, e.g. the plugins of
-          one family. Without it every active top-level project with a set in the locale is listed.
+        description: Limit the collection to the active children of this project, e.g. the plugins of one family. Without it every active top-level project with a set in the locale is listed.
         schema:
           type: integer
           minimum: 1
@@ -221,8 +210,7 @@ paths:
       - name: order
         in: query
         required: false
-        description: Sort direction. `desc` lists the biggest values — the most untranslated, waiting
-          or fuzzy strings — first.
+        description: Sort direction. `desc` lists the biggest values — the most untranslated, waiting or fuzzy strings — first.
         schema:
           type: string
           enum:
@@ -262,16 +250,13 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument is invalid, out of range, or `percent_min` is greater than `percent_max`'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument is invalid, out of range, or `percent_min` is greater than `percent_max`'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `glotpress_project_not_found`:
-            No project has the `project_id` given as scope; `glotpress_translation_set_not_found`: The
-            locale has no translation set with that `set` slug'
+          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `glotpress_project_not_found`: No project has the `project_id` given as scope; `glotpress_translation_set_not_found`: The locale has no translation set with that `set` slug'
           content:
             application/json:
               schema:
@@ -280,10 +265,8 @@ paths:
     get:
       tags:
       - Locales
-      summary: Lists the active projects of a locale, with the translation counts of one of its translation
-        sets.
-      description: Lists the active projects of a locale, with the translation counts of one of its translation
-        sets. One row per active project that has a set in this locale with the requested slug.
+      summary: Lists the active projects of a locale, with the translation counts of one of its translation sets.
+      description: Lists the active projects of a locale, with the translation counts of one of its translation sets. One row per active project that has a set in this locale with the requested slug.
       operationId: listLocaleProjects
       security: []
       parameters:
@@ -320,15 +303,13 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `glotpress_translation_set_not_found`:
-            The locale has no translation set with that `set` slug'
+          description: 'Error. `glotpress_locale_not_found`: No locale has that slug; `glotpress_translation_set_not_found`: The locale has no translation set with that `set` slug'
           content:
             application/json:
               schema:
@@ -338,9 +319,7 @@ paths:
       tags:
       - Projects
       summary: Lists projects.
-      description: 'Lists projects. > Difference from the legacy `/api/projects`: this endpoint returns
-        every project, > including child projects. The legacy endpoint returns only top level projects.
-        Pass > `parent_project_id=0` to get the legacy behaviour.'
+      description: 'Lists projects. > Difference from the legacy `/api/projects`: this endpoint returns every project, > including child projects. The legacy endpoint returns only top level projects. Pass > `parent_project_id=0` to get the legacy behaviour.'
       operationId: listProjects
       security: []
       parameters:
@@ -395,9 +374,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does
-            not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -455,8 +432,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_missing_callback_param`: `name` was not sent; `rest_invalid_param`:
-            An argument has the wrong type'
+          description: 'Error. `rest_missing_callback_param`: `name` was not sent; `rest_invalid_param`: An argument has the wrong type'
           content:
             application/json:
               schema:
@@ -475,6 +451,18 @@ paths:
                 $ref: '#/components/schemas/Error'
         '404':
           description: 'Error. `glotpress_project_not_found`: The parent does not exist'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'Error. `glotpress_invalid_project`: The project''s name or normalized slug fails model validation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The project could not be stored'
           content:
             application/json:
               schema:
@@ -502,8 +490,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Project'
         '404':
-          description: 'Error. `glotpress_project_not_found`: No project has that ID; `rest_no_route`:
-            The path does not match the route pattern'
+          description: 'Error. `glotpress_project_not_found`: No project has that ID; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -512,8 +499,7 @@ paths:
       tags:
       - Projects
       summary: Changes a project.
-      description: Changes a project. Only the sent keys change; the `path` is recomputed when the slug
-        or the parent changes.
+      description: Changes a project. Only the sent keys change; the `path` is recomputed when the slug or the parent changes.
       operationId: updateProject
       security:
       - applicationPassword: []
@@ -525,6 +511,9 @@ paths:
             schema:
               type: object
               properties:
+                name:
+                  type: string
+                  description: Name of the project.
                 slug:
                   type: string
                   description: Slug of the project. Defaults to the sanitized name.
@@ -557,8 +546,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Project'
         '400':
-          description: 'Error. `rest_invalid_param`: An argument is invalid, or the move would put the
-            project under itself or a sub-project'
+          description: 'Error. `rest_invalid_param`: An argument is invalid, or the move would put the project under itself or a sub-project'
           content:
             application/json:
               schema:
@@ -570,15 +558,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the required right, including
-            the `write` right on a new parent'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the required right, including the `write` right on a new parent'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_project_not_found`: The project, or the requested new parent,
-            does not exist'
+          description: 'Error. `glotpress_project_not_found`: The project, or the requested new parent, does not exist'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'Error. `glotpress_invalid_project`: The project fails model validation, for example an empty `name`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The project could not be stored'
           content:
             application/json:
               schema:
@@ -587,8 +585,7 @@ paths:
       tags:
       - Projects
       summary: Deletes a project.
-      description: Deletes a project. The deletion cascades through sub-projects, translation sets, translations,
-        originals, glossaries and permissions, like the UI's delete button.
+      description: Deletes a project. The deletion cascades through sub-projects, translation sets, translations, originals, glossaries and permissions, like the UI's delete button.
       operationId: deleteProject
       security:
       - applicationPassword: []
@@ -603,8 +600,7 @@ paths:
                 force:
                   type: boolean
                   default: false
-                  description: Whether to delete the sub-projects, translation sets, translations, originals
-                    and glossaries under the project. Required when the project has any of those.
+                  description: Whether to delete the sub-projects, translation sets, translations, originals and glossaries under the project. Required when the project has any of those.
       parameters:
       - name: id
         in: path
@@ -615,8 +611,7 @@ paths:
       - name: force
         in: query
         required: false
-        description: Whether to delete the sub-projects, translation sets, translations, originals and
-          glossaries under the project. Required when the project has any of those.
+        description: Whether to delete the sub-projects, translation sets, translations, originals and glossaries under the project. Required when the project has any of those.
         schema:
           type: boolean
           default: false
@@ -642,8 +637,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 'Error. `glotpress_project_has_children`: The project has sub-projects, originals
-            or translations; send `force=true`'
+          description: 'Error. `glotpress_project_has_children`: The project has sub-projects, originals, translation sets or translations. Send `force=true` to confirm deletion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The project could not be deleted'
           content:
             application/json:
               schema:
@@ -653,9 +653,7 @@ paths:
       tags:
       - Projects
       summary: 'Branches a project:'
-      description: 'Branches a project: creates a new project and copies the source''s contents — originals,
-        translation sets, translations and glossaries, then the same for every sub-project, keeping the
-        hierarchy.'
+      description: 'Branches a project: creates a new project and copies the source''s contents — originals, translation sets, translations and glossaries, then the same for every sub-project, keeping the hierarchy.'
       operationId: branchProject
       security:
       - applicationPassword: []
@@ -716,15 +714,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the required right on the
-            source or on the target parent'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the required right on the source or on the target parent'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_project_not_found`: The project, or the requested parent, does
-            not exist'
+          description: 'Error. `glotpress_project_not_found`: The project, or the requested parent, does not exist'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'Error. `glotpress_invalid_project`: The new project fails model validation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The new project could not be created'
           content:
             application/json:
               schema:
@@ -734,8 +742,7 @@ paths:
       tags:
       - Projects
       summary: Imports a project's source strings.
-      description: Imports a project's source strings. The import endpoint carries the file text in the
-        JSON body; the file endpoint takes the file as a multipart upload.
+      description: Imports a project's source strings. The import endpoint carries the file text in the JSON body; the file endpoint takes the file as a multipart upload.
       operationId: importOriginals
       security:
       - applicationPassword: []
@@ -781,9 +788,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/OriginalsImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The format is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`:
-            The file endpoint could not resolve the uploaded file''s format'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The format is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s format'
           content:
             application/json:
               schema:
@@ -812,13 +817,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The import endpoint could not write the request''s text to a temporary file'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /projects/{id}/import-originals-file:
     post:
       tags:
       - Projects
       summary: Imports a project's source strings.
-      description: Imports a project's source strings. The import endpoint carries the file text in the
-        JSON body; the file endpoint takes the file as a multipart upload.
+      description: Imports a project's source strings. The import endpoint carries the file text in the JSON body; the file endpoint takes the file as a multipart upload.
       operationId: importOriginalsFile
       security:
       - applicationPassword: []
@@ -835,8 +845,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: 'The originals file, multipart. Formats: po, mo, android, strings, properties,
-                    json, jed1x, ngx, resx.'
+                  description: 'The originals file, multipart. Formats: android, po, mo, resx, strings, properties, json, jed1x, ngx.'
                 format:
                   type: string
                   description: Format of the originals file. Defaults to the uploaded file's extension.
@@ -855,9 +864,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/OriginalsImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The format is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`:
-            The file endpoint could not resolve the uploaded file''s format'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The format is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s format'
           content:
             application/json:
               schema:
@@ -882,6 +889,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '422':
           description: 'Error. `glotpress_import_failed`: The file could not be parsed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_project_storage_failed`: The import endpoint could not write the request''s text to a temporary file'
           content:
             application/json:
               schema:
@@ -934,9 +947,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does
-            not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -986,8 +997,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            An argument is invalid, including an unknown `locale` (detail under `data.params`)'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `glotpress_invalid_locale`: The `locale` does not exist, the same code the `locale` filters answer; `rest_invalid_param`: An argument is invalid'
           content:
             application/json:
               schema:
@@ -1011,8 +1021,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 'Error. `glotpress_duplicate_translation_set`: The project and locale already have
-            a set with this slug'
+          description: 'Error. `glotpress_duplicate_translation_set`: The project and locale already have a set with this slug'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_set_storage_failed`: The set could not be stored'
           content:
             application/json:
               schema:
@@ -1022,8 +1037,7 @@ paths:
       tags:
       - Translation sets
       summary: Creates sets for a project in bulk, one result per set.
-      description: 'Creates sets for a project in bulk, one result per set. This replaces the legacy mass-create
-        form and its preview route: `dry_run=true` reports what would happen without creating anything.'
+      description: 'Creates sets for a project in bulk, one result per set. This replaces the legacy mass-create form and its preview route: `dry_run=true` reports what would happen without creating anything.'
       operationId: batchCreateTranslationSets
       security:
       - applicationPassword: []
@@ -1044,8 +1058,7 @@ paths:
                   items:
                     type: string
                   minItems: 1
-                  description: Locales to create a set for, each with the slug `default` and the locale's
-                    English name. Required unless `sets` is used.
+                  description: Locales to create a set for, each with the slug `default` and the locale's English name. Required unless `sets` is used.
                 sets:
                   type: array
                   items:
@@ -1060,9 +1073,10 @@ paths:
                       name:
                         description: Name of the set. Defaults to the locale's English name.
                         type: string
+                    required:
+                    - locale
                   minItems: 1
-                  description: Sets to create, each with a required `locale` and optional `slug` and `name`.
-                    Required unless `locales` is used.
+                  description: Sets to create, each with a required `locale` and optional `slug` and `name`. Required unless `locales` is used.
                 dry_run:
                   type: boolean
                   default: false
@@ -1077,8 +1091,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TranslationSetBatchReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            `locales` and `sets` were combined, neither was sent, or a `sets` entry lacks its `locale`'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: `locales` and `sets` were combined, neither was sent, or a `sets` entry lacks its `locale`'
           content:
             application/json:
               schema:
@@ -1106,8 +1119,7 @@ paths:
       tags:
       - Translation sets
       summary: Returns a single translation set with its counts.
-      description: Returns a single translation set with its counts. The fields are the same as in the
-        collection.
+      description: Returns a single translation set with its counts. The fields are the same as in the collection.
       operationId: getTranslationSet
       security: []
       parameters:
@@ -1125,8 +1137,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TranslationSet'
         '404':
-          description: 'Error. `glotpress_translation_set_not_found`: No set has that ID; `rest_no_route`:
-            The path does not match the route pattern'
+          description: 'Error. `glotpress_translation_set_not_found`: No set has that ID; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -1135,8 +1146,7 @@ paths:
       tags:
       - Translation sets
       summary: Changes a translation set.
-      description: Changes a translation set. Only the sent keys change; the set's project and locale
-        are fixed.
+      description: Changes a translation set. Only the sent keys change; the set's project and locale are fixed.
       operationId: updateTranslationSet
       security:
       - applicationPassword: []
@@ -1181,8 +1191,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the `write` right on the set''s
-            project'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the `write` right on the set''s project'
           content:
             application/json:
               schema:
@@ -1194,8 +1203,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 'Error. `glotpress_duplicate_translation_set`: The project and locale already have
-            another set with this slug'
+          description: 'Error. `glotpress_duplicate_translation_set`: The project and locale already have another set with this slug'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_set_storage_failed`: The set could not be stored'
           content:
             application/json:
               schema:
@@ -1203,10 +1217,8 @@ paths:
     delete:
       tags:
       - Translation sets
-      summary: Deletes a translation set, with its translations, its glossary and the permissions granted
-        on it.
-      description: Deletes a translation set, with its translations, its glossary and the permissions
-        granted on it.
+      summary: Deletes a translation set, with its translations, its glossary and the permissions granted on it.
+      description: Deletes a translation set, with its translations, its glossary and the permissions granted on it.
       operationId: deleteTranslationSet
       security:
       - applicationPassword: []
@@ -1228,8 +1240,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the `delete` right on the
-            set''s project'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the `delete` right on the set''s project'
           content:
             application/json:
               schema:
@@ -1240,13 +1251,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_set_storage_failed`: The set could not be deleted'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /translation-sets/{id}/import:
     post:
       tags:
       - Translation sets
       summary: Imports translations into a set.
-      description: Imports translations into a set. The import endpoint carries the file text in the JSON
-        body; the file endpoint takes the file as a multipart upload — one or the other, never both.
+      description: Imports translations into a set. The import endpoint carries the file text in the JSON body; the file endpoint takes the file as a multipart upload — one or the other, never both.
       operationId: importTranslations
       security:
       - applicationPassword: []
@@ -1280,8 +1296,7 @@ paths:
                   - waiting
                   - current
                   default: waiting
-                  description: Status to store the imported translations with. `current` needs the approve
-                    right.
+                  description: Status to store the imported translations with. `current` needs the approve right.
               required:
               - content
               - format
@@ -1300,10 +1315,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TranslationSetImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The format or status is not one of the choices, or the file endpoint was called without an
-            upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s
-            format'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The format or status is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s format'
           content:
             application/json:
               schema:
@@ -1315,8 +1327,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without an import right, or `status=current`
-            without the approve right'
+          description: 'Error. `glotpress_forbidden`: Authenticated without an import right, or `status=current` without the approve right'
           content:
             application/json:
               schema:
@@ -1333,13 +1344,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_set_storage_failed`: The import endpoint could not write the request''s text to a temporary file, or storing the translations failed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /translation-sets/{id}/import-file:
     post:
       tags:
       - Translation sets
       summary: Imports translations into a set.
-      description: Imports translations into a set. The import endpoint carries the file text in the JSON
-        body; the file endpoint takes the file as a multipart upload — one or the other, never both.
+      description: Imports translations into a set. The import endpoint carries the file text in the JSON body; the file endpoint takes the file as a multipart upload — one or the other, never both.
       operationId: importTranslationsFile
       security:
       - applicationPassword: []
@@ -1356,8 +1372,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: 'The translations file, multipart. Formats: po, mo, android, strings, properties,
-                    json, jed1x, ngx, resx.'
+                  description: 'The translations file, multipart. Formats: android, po, mo, resx, strings, properties, json, jed1x, ngx.'
                 format:
                   type: string
                   description: Format of the translations file. Defaults to the uploaded file's extension.
@@ -1367,8 +1382,7 @@ paths:
                   - waiting
                   - current
                   default: waiting
-                  description: Status to store the imported translations with. `current` needs the approve
-                    right.
+                  description: Status to store the imported translations with. `current` needs the approve right.
       parameters:
       - name: id
         in: path
@@ -1384,10 +1398,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TranslationSetImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The format or status is not one of the choices, or the file endpoint was called without an
-            upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s
-            format'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The format or status is not one of the choices, or the file endpoint was called without an upload; `glotpress_invalid_format`: The file endpoint could not resolve the uploaded file''s format'
           content:
             application/json:
               schema:
@@ -1399,8 +1410,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without an import right, or `status=current`
-            without the approve right'
+          description: 'Error. `glotpress_forbidden`: Authenticated without an import right, or `status=current` without the approve right'
           content:
             application/json:
               schema:
@@ -1417,14 +1427,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_set_storage_failed`: The import endpoint could not write the request''s text to a temporary file, or storing the translations failed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /translation-sets/{id}/export:
     get:
       tags:
       - Translation sets
-      summary: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file
-        download route.'
-      description: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the
-        file download route. Exports are public, like the legacy download.'
+      summary: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file download route.'
+      description: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file download route. Exports are public, like the legacy download.'
       operationId: exportTranslationSet
       security: []
       parameters:
@@ -1437,8 +1451,7 @@ paths:
       - name: status
         in: query
         required: false
-        description: 'Limit the export to translations with this status. The default follows the export
-          route: current strings and untranslated originals.'
+        description: 'Limit the export to translations with this status. The default follows the export route: current strings and untranslated originals.'
         schema:
           type: string
           enum:
@@ -1456,7 +1469,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ExportEntry'
+                type: array
+                items:
+                  $ref: '#/components/schemas/ExportEntry'
         '400':
           description: 'Error. `rest_invalid_param`: The format or status is not one of the choices'
           content:
@@ -1473,10 +1488,8 @@ paths:
     get:
       tags:
       - Translation sets
-      summary: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file
-        download route.'
-      description: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the
-        file download route. Exports are public, like the legacy download.'
+      summary: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file download route.'
+      description: '`export` returns the set''s entries as JSON; `export-file` returns the URL of the file download route. Exports are public, like the legacy download.'
       operationId: getTranslationSetExportFile
       security: []
       parameters:
@@ -1553,8 +1566,7 @@ paths:
       - name: priority
         in: query
         required: false
-        description: 'Limit results to originals with any of these priorities: -2 hidden, -1 low, 0 normal,
-          1 high.'
+        description: 'Limit results to originals with any of these priorities: -2 hidden, -1 low, 0 normal, 1 high.'
         schema:
           type: array
           items:
@@ -1589,9 +1601,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `rest_missing_callback_param`: `project_id` was not sent; `glotpress_invalid_pagination`:
-            `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or
-            is out of range'
+          description: 'Error. `rest_missing_callback_param`: `project_id` was not sent; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -1607,8 +1617,7 @@ paths:
       tags:
       - Originals
       summary: Applies one priority to many originals of a project, one result per ID.
-      description: Applies one priority to many originals of a project, one result per ID. This is the
-        editor's bulk priority action.
+      description: Applies one priority to many originals of a project, one result per ID. This is the editor's bulk priority action.
       operationId: batchUpdateOriginals
       security:
       - applicationPassword: []
@@ -1623,13 +1632,13 @@ paths:
                 project_id:
                   type: integer
                   minimum: 1
-                  description: Project the batch operates on. Originals outside it are reported and never
-                    touched.
+                  description: Project the batch operates on. Originals outside it are reported and never touched.
                 ids:
                   type: array
                   items:
                     type: integer
                   minItems: 1
+                  maxItems: 100
                   description: IDs of the originals.
                 priority:
                   type: integer
@@ -1651,8 +1660,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/OriginalsBatchReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            `ids` is empty, or the priority is not one of the choices'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: `ids` is empty or holds more than `100` entries, or the priority is not one of the choices'
           content:
             application/json:
               schema:
@@ -1680,8 +1688,7 @@ paths:
       tags:
       - Originals
       summary: Returns a single original.
-      description: Returns a single original. Hidden originals are a `404` for callers who cannot write
-        to the project.
+      description: Returns a single original. Hidden originals are a `404` for callers who cannot write to the project.
       operationId: getOriginal
       security: []
       parameters:
@@ -1708,8 +1715,7 @@ paths:
       tags:
       - Originals
       summary: Changes an original's priority.
-      description: Changes an original's priority. The text and status belong to imports, so the priority
-        is the only writable field.
+      description: Changes an original's priority. The text and status belong to imports, so the priority is the only writable field.
       operationId: updateOriginal
       security:
       - applicationPassword: []
@@ -1746,8 +1752,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Original'
         '400':
-          description: 'Error. `rest_missing_callback_param`: `priority` was not sent; `rest_invalid_param`:
-            The priority is not one of the choices'
+          description: 'Error. `rest_missing_callback_param`: `priority` was not sent; `rest_invalid_param`: The priority is not one of the choices'
           content:
             application/json:
               schema:
@@ -1765,8 +1770,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_original_not_found`: No original has that ID, or it is hidden
-            from the caller'
+          description: 'Error. `glotpress_original_not_found`: No original has that ID, or it is hidden from the caller'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_original_storage_failed`: The priority could not be stored'
           content:
             application/json:
               schema:
@@ -1826,8 +1836,7 @@ paths:
       - name: term_scope
         in: query
         required: false
-        description: 'Where the term is searched: any, originals, translations, context, references or
-          both.'
+        description: 'Where the term is searched: any, originals, translations, context, references or both.'
         schema:
           type: string
           enum:
@@ -1841,8 +1850,7 @@ paths:
       - name: priority
         in: query
         required: false
-        description: 'Limit results to translations whose original has any of these priorities: -2 hidden,
-          -1 low, 0 normal, 1 high.'
+        description: 'Limit results to translations whose original has any of these priorities: -2 hidden, -1 low, 0 normal, 1 high.'
         schema:
           type: array
           items:
@@ -1881,7 +1889,7 @@ paths:
       - name: before_date_added
         in: query
         required: false
-        description: Only return translations added after this MySQL datetime.
+        description: 'Only return translations added AFTER this MySQL datetime (`date_added` is greater than the value). Despite the name, this is not an upper bound: it mirrors the legacy `before_date_added` filter of `GP_Translation::for_translation()`, which has the same meaning.'
         schema:
           type: string
       responses:
@@ -1901,9 +1909,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `rest_missing_callback_param`: `translation_set_id` was not sent; `glotpress_invalid_pagination`:
-            `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or
-            is out of range'
+          description: 'Error. `rest_missing_callback_param`: `translation_set_id` was not sent; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -1918,9 +1924,7 @@ paths:
       tags:
       - Translations
       summary: Submits a translation for an original — a first translation or a new version of one.
-      description: 'Submits a translation for an original — a first translation or a new version of one.
-        A submission never updates an existing row: every submission creates a new translation, so the
-        history stays visible, and approving supersedes the previous current row as `old`.'
+      description: 'Submits a translation for an original — a first translation or a new version of one. A submission never updates an existing row: every submission creates a new translation, so the history stays visible, and approving supersedes the previous current row as `old`.'
       operationId: createTranslation
       security:
       - applicationPassword: []
@@ -1945,8 +1949,7 @@ paths:
                   items:
                     type: string
                   minItems: 1
-                  description: The plural forms of the translation, one per plural form of the locale.
-                    Untranslated forms are empty strings.
+                  description: The plural forms of the translation, one per plural form of the locale. Untranslated forms are empty strings.
                 status:
                   type: string
                   enum:
@@ -1969,8 +1972,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            An argument is invalid, the original belongs to another project, or every form is empty'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: An argument is invalid, a visible original belongs to another project, or every form is empty'
           content:
             application/json:
               schema:
@@ -1982,29 +1984,31 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the `edit` right, or `status=current`
-            without approval rights'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the `edit` right, or `status=current` without approval rights'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_translation_set_not_found`: No set has that ID; `glotpress_original_not_found`:
-            No original has that ID, or it is hidden from the caller'
+          description: 'Error. `glotpress_translation_set_not_found`: No set has that ID; `glotpress_original_not_found`: No original has that ID, or it is hidden from the caller — also when it belongs to another project, so a hidden original is never told apart from a missing one'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 'Error. `glotpress_duplicate_translation`: An identical translation already exists,
-            or the content was declined'
+          description: 'Error. `glotpress_duplicate_translation`: An identical translation already exists, or the content was declined'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: 'Error. `glotpress_invalid_translation`: The translation failed GlotPress''s blocking
-            checks'
+          description: 'Error. `glotpress_invalid_translation`: The translation failed GlotPress''s blocking checks'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_storage_failed`: The translation could not be stored'
           content:
             application/json:
               schema:
@@ -2014,8 +2018,7 @@ paths:
       tags:
       - Translations
       summary: Returns a single translation with its original's data.
-      description: Returns a single translation with its original's data. Translations of hidden originals
-        are a `404` for callers who cannot write to the project.
+      description: Returns a single translation with its original's data. Translations of hidden originals are a `404` for callers who cannot write to the project.
       operationId: getTranslation
       security: []
       parameters:
@@ -2033,8 +2036,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Translation'
         '404':
-          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original
-            is hidden; `rest_no_route`: The path does not match the route pattern'
+          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original is hidden; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -2043,8 +2045,7 @@ paths:
       tags:
       - Translations
       summary: Moves a translation to another status.
-      description: Moves a translation to another status. The transition itself is the same code path
-        as the editor's approve, reject and re-flag buttons.
+      description: Moves a translation to another status. The transition itself is the same code path as the editor's approve, reject and re-flag buttons.
       operationId: updateTranslation
       security:
       - applicationPassword: []
@@ -2067,6 +2068,8 @@ paths:
                   description: Status to move the translation to.
                 translations:
                   type: array
+                  items:
+                    type: string
                   description: 'Not supported. Changing the text is a new submission: use POST /translations.'
               required:
               - status
@@ -2085,8 +2088,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Translation'
         '400':
-          description: 'Error. `rest_missing_callback_param`: `status` was not sent; `rest_invalid_param`:
-            The status is not one of the choices, or `translations` was sent'
+          description: 'Error. `rest_missing_callback_param`: `status` was not sent; `rest_invalid_param`: The status is not one of the choices, or `translations` was sent'
           content:
             application/json:
               schema:
@@ -2104,8 +2106,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original
-            is hidden from the caller'
+          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original is hidden from the caller'
           content:
             application/json:
               schema:
@@ -2116,12 +2117,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_translation_storage_failed`: The status change could not be stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - Translations
       summary: Deletes a translation.
-      description: 'Deletes a translation. This is new REST behaviour: nothing in the legacy UI deletes
-        a translation — the row is removed entirely, unlike a status change, which keeps the history.'
+      description: 'Deletes a translation. This is new REST behaviour: nothing in the legacy UI deletes a translation — the row is removed entirely, unlike a status change, which keeps the history.'
       operationId: deleteTranslation
       security:
       - applicationPassword: []
@@ -2149,8 +2155,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original
-            is hidden from the caller'
+          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original is hidden from the caller'
           content:
             application/json:
               schema:
@@ -2166,8 +2171,7 @@ paths:
       tags:
       - Translations
       summary: Applies one bulk action to a translation set's translations, one result per ID.
-      description: Applies one bulk action to a translation set's translations, one result per ID. This
-        is the bulk of the editor's approve/reject toolbar.
+      description: Applies one bulk action to a translation set's translations, one result per ID. This is the bulk of the editor's approve/reject toolbar.
       operationId: batchTranslations
       security:
       - applicationPassword: []
@@ -2182,8 +2186,7 @@ paths:
                 translation_set_id:
                   type: integer
                   minimum: 1
-                  description: Translation set the batch operates on. IDs outside it are reported and
-                    never touched.
+                  description: Translation set the batch operates on. IDs outside it are reported and never touched.
                 action:
                   type: string
                   enum:
@@ -2196,12 +2199,12 @@ paths:
                 ids:
                   type: array
                   items:
-                    oneOf:
+                    anyOf:
                     - type: integer
                     - type: string
                   minItems: 1
-                  description: Translation IDs, or the editor row IDs (`original_id-translation_id`, with
-                    an empty translation part for untranslated originals, which `copy-original` addresses).
+                  maxItems: 100
+                  description: Translation IDs, or the editor row IDs (`original_id-translation_id`, with an empty translation part for untranslated originals, which `copy-original` addresses).
               required:
               - action
               - ids
@@ -2214,8 +2217,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TranslationBatchReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            An argument is invalid, `ids` is empty, or the action is unknown'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: An argument is invalid, `ids` is empty or holds more than `100` entries, or the action is unknown'
           content:
             application/json:
               schema:
@@ -2242,10 +2244,8 @@ paths:
     delete:
       tags:
       - Translations
-      summary: Discards the warnings with one key from a translation, from every plural form it appears
-        on.
-      description: Discards the warnings with one key from a translation, from every plural form it appears
-        on.
+      summary: Discards the warnings with one key from a translation, from every plural form it appears on.
+      description: Discards the warnings with one key from a translation, from every plural form it appears on.
       operationId: discardTranslationWarning
       security:
       - applicationPassword: []
@@ -2283,9 +2283,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original
-            is hidden from the caller; `glotpress_warning_not_found`: The translation has no warning with
-            that key'
+          description: 'Error. `glotpress_translation_not_found`: No translation has that ID, or its original is hidden from the caller; `glotpress_warning_not_found`: The translation has no warning with that key'
           content:
             application/json:
               schema:
@@ -2300,22 +2298,15 @@ paths:
     get:
       tags:
       - Translations
-      summary: Returns the strings of a project — its own translation set and those of its sub-projects
-        — for one locale and set slug, filtered by category.
-      description: 'Returns the strings of a project — its own translation set and those of its sub-projects
-        — for one locale and set slug, filtered by category. The categories are the editor''s filter toolbar
-        over REST: `translated`, `untranslated`, `waiting`, `fuzzy` and `warnings`, the same queries the
-        toolbar links produce. Point the route at a whole plugin to span every sub-project''s set, or
-        at one sub-project to narrow to it; pass `translation_set_id` to narrow to a single set you resolved
-        once.'
+      summary: Returns the strings of a project — its own translation set and those of its sub-projects — for one locale and set slug, filtered by category.
+      description: 'Returns the strings of a project — its own translation set and those of its sub-projects — for one locale and set slug, filtered by category. The categories are the editor''s filter toolbar over REST: `translated`, `untranslated`, `waiting`, `fuzzy` and `warnings`, the same queries the toolbar links produce. Point the route at a whole plugin to span every sub-project''s set, or at one sub-project to narrow to it; pass `translation_set_id` to narrow to a single set you resolved once.'
       operationId: listProjectStrings
       security: []
       parameters:
       - name: id
         in: path
         required: true
-        description: Unique identifier for the project. The strings of its own translation set and those
-          of its sub-projects are listed.
+        description: Unique identifier for the project. The strings of its own translation set and those of its sub-projects are listed.
         schema:
           type: integer
       - $ref: '#/components/parameters/page'
@@ -2337,16 +2328,14 @@ paths:
       - name: translation_set_id
         in: query
         required: false
-        description: Narrow the collection to the strings of this one translation set of the project,
-          instead of every set the project tree holds for the locale and set slug.
+        description: Narrow the collection to the strings of this one translation set of the project, instead of every set the project tree holds for the locale and set slug.
         schema:
           type: integer
           minimum: 1
       - name: filter
         in: query
         required: false
-        description: 'Which strings the collection holds: `all`, or one of the editor filter toolbar''s
-          categories — `translated`, `untranslated`, `waiting`, `fuzzy` or `warnings`.'
+        description: 'Which strings the collection holds: `all`, or one of the editor filter toolbar''s categories — `translated`, `untranslated`, `waiting`, `fuzzy` or `warnings`.'
         schema:
           type: string
           enum:
@@ -2374,16 +2363,13 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument is invalid, the `locale` is unknown, or `translation_set_id` names a set outside
-            the addressed project, locale and set slug'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument is invalid, the `locale` is unknown, or `translation_set_id` names a set outside the addressed project, locale and set slug'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_project_not_found`: No project has that ID; `glotpress_translation_set_not_found`:
-            No set of that locale and slug exists in the project tree, or no set has the given `translation_set_id`'
+          description: 'Error. `glotpress_project_not_found`: No project has that ID; `glotpress_translation_set_not_found`: No set of that locale and slug exists in the project tree, or no set has the given `translation_set_id`'
           content:
             application/json:
               schema:
@@ -2425,8 +2411,7 @@ paths:
       - name: effective
         in: query
         required: false
-        description: Return the single glossary the editor would use for `translation_set_id`, which may
-          belong to a parent project. Requires `translation_set_id`.
+        description: Return the single glossary the editor would use for `translation_set_id`, which may belong to a parent project. Requires `translation_set_id`.
         schema:
           type: boolean
           default: false
@@ -2447,16 +2432,13 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does
-            not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range, or `effective` was sent without `translation_set_id`'
+          description: 'Error. `glotpress_invalid_locale`: The `locale` filter names a locale that does not exist; `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range, or `effective` was sent without `translation_set_id`'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_translation_set_not_found`: `translation_set_id` names a set
-            that does not exist'
+          description: 'Error. `glotpress_translation_set_not_found`: `translation_set_id` names a set that does not exist'
           content:
             application/json:
               schema:
@@ -2465,9 +2447,7 @@ paths:
       tags:
       - Glossaries
       summary: Creates a glossary.
-      description: 'Creates a glossary. There are two ways, and they cannot be combined: - for a named
-        translation set, with `translation_set_id`; - as the locale glossary of a locale, with `locale`
-        and `scope=locale` — this resolves or creates the virtual locale set the glossary lives on.'
+      description: 'Creates a glossary. There are two ways, and they cannot be combined: - for a named translation set, with `translation_set_id`; - as the locale glossary of a locale, with `locale` and `scope=locale` — this resolves or creates the virtual locale set the glossary lives on.'
       operationId: createGlossary
       security:
       - applicationPassword: []
@@ -2482,8 +2462,7 @@ paths:
                 translation_set_id:
                   type: integer
                   minimum: 1
-                  description: Translation set to create the glossary for. Required unless `locale` with
-                    `scope=locale` is used.
+                  description: Translation set to create the glossary for. Required unless `locale` with `scope=locale` is used.
                 locale:
                   type: string
                   description: Locale to create the locale glossary of. Requires `scope=locale`.
@@ -2507,8 +2486,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_invalid_param`: Neither or both of the modes were sent, `scope` came
-            without `locale`, or the `locale` does not exist'
+          description: 'Error. `glotpress_invalid_locale`: The `locale` does not exist, the same code the `locale` filters answer; `rest_invalid_param`: Neither or both of the modes were sent, or `scope` came without `locale`'
           content:
             application/json:
               schema:
@@ -2520,9 +2498,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the `approve` right on the
-            set; `glotpress_cannot_create_locale_glossary`: Authenticated without the validator right
-            for the locale'
+          description: 'Error. `glotpress_forbidden`: Authenticated without the `approve` right on the set; `glotpress_cannot_create_locale_glossary`: Authenticated without the validator right for the locale'
           content:
             application/json:
               schema:
@@ -2535,6 +2511,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: 'Error. `glotpress_duplicate_glossary`: The set, or the locale, already has a glossary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_storage_failed`: The glossary, or the locale''s set, could not be stored'
           content:
             application/json:
               schema:
@@ -2562,8 +2544,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Glossary'
         '404':
-          description: 'Error. `glotpress_glossary_not_found`: No glossary has that ID; `rest_no_route`:
-            The path does not match the route pattern'
+          description: 'Error. `glotpress_glossary_not_found`: No glossary has that ID; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -2619,6 +2600,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_storage_failed`: The glossary could not be stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     delete:
       tags:
       - Glossaries
@@ -2656,6 +2643,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_storage_failed`: The glossary could not be deleted'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /glossary-entries:
     get:
       tags:
@@ -2671,8 +2664,7 @@ paths:
       - name: glossary_id
         in: query
         required: false
-        description: Glossary to list the entries of. Required unless `translation_set_id` and `extended`
-          are used.
+        description: Glossary to list the entries of. Required unless `translation_set_id` and `extended` are used.
         schema:
           type: integer
           minimum: 1
@@ -2686,8 +2678,7 @@ paths:
       - name: extended
         in: query
         required: false
-        description: Merge the project glossary with the locale glossary, as the translation editor does.
-          Requires `translation_set_id` instead of `glossary_id`.
+        description: Merge the project glossary with the locale glossary, as the translation editor does. Requires `translation_set_id` instead of `glossary_id`.
         schema:
           type: boolean
           default: false
@@ -2714,17 +2705,13 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument is invalid, or the `glossary_id` / `translation_set_id` + `extended` combination
-            is inconsistent'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument is invalid, or the `glossary_id` / `translation_set_id` + `extended` combination is inconsistent'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_glossary_not_found`: `glossary_id` names a glossary that does
-            not exist; `glotpress_translation_set_not_found`: `translation_set_id` names a set that does
-            not exist'
+          description: 'Error. `glotpress_glossary_not_found`: `glossary_id` names a glossary that does not exist; `glotpress_translation_set_not_found`: `translation_set_id` names a set that does not exist'
           content:
             application/json:
               schema:
@@ -2789,8 +2776,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            A term is empty or unprintable, or the part of speech is unknown'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: A term is empty or unprintable, or the part of speech is unknown'
           content:
             application/json:
               schema:
@@ -2814,8 +2800,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: 'Error. `glotpress_duplicate_glossary_entry`: An identical entry already exists
-            in the glossary'
+          description: 'Error. `glotpress_duplicate_glossary_entry`: An identical entry already exists in the glossary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_entry_storage_failed`: The entry could not be stored'
           content:
             application/json:
               schema:
@@ -2843,8 +2834,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/GlossaryEntry'
         '404':
-          description: 'Error. `glotpress_glossary_entry_not_found`: No entry has that ID; `rest_no_route`:
-            The path does not match the route pattern'
+          description: 'Error. `glotpress_glossary_entry_not_found`: No entry has that ID; `rest_no_route`: The path does not match the route pattern'
           content:
             application/json:
               schema:
@@ -2853,8 +2843,7 @@ paths:
       tags:
       - Glossary entries
       summary: Changes a glossary entry.
-      description: Changes a glossary entry. Only the sent keys change; the entry stays in its glossary
-        — a `glossary_id` in the request changes nothing, matching the legacy edit flow.
+      description: Changes a glossary entry. Only the sent keys change; the entry stays in its glossary — a `glossary_id` in the request changes nothing, matching the legacy edit flow.
       operationId: updateGlossaryEntry
       security:
       - applicationPassword: []
@@ -2904,8 +2893,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/GlossaryEntry'
         '400':
-          description: 'Error. `rest_invalid_param`: A term is empty or unprintable, or the part of speech
-            is unknown'
+          description: 'Error. `rest_invalid_param`: A term is empty or unprintable, or the part of speech is unknown'
           content:
             application/json:
               schema:
@@ -2924,6 +2912,18 @@ paths:
                 $ref: '#/components/schemas/Error'
         '404':
           description: 'Error. `glotpress_glossary_entry_not_found`: No entry has that ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'Error. `glotpress_duplicate_glossary_entry`: The update would duplicate another entry in the glossary'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_entry_storage_failed`: The entry could not be stored'
           content:
             application/json:
               schema:
@@ -2965,14 +2965,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_entry_storage_failed`: The entry could not be deleted'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /glossary-entries/import:
     post:
       tags:
       - Glossary entries
       summary: Imports glossary entries from a CSV file.
-      description: Imports glossary entries from a CSV file. The import endpoint carries the CSV text
-        in the JSON body; the file endpoint takes the CSV as a multipart upload — one or the other, never
-        both.
+      description: Imports glossary entries from a CSV file. The import endpoint carries the CSV text in the JSON body; the file endpoint takes the CSV as a multipart upload — one or the other, never both.
       operationId: importGlossaryEntries
       security:
       - applicationPassword: []
@@ -2990,8 +2994,7 @@ paths:
                   description: Unique identifier for the glossary.
                 content:
                   type: string
-                  description: 'The CSV text: a header row, then one entry per row — term, translation,
-                    part of speech, comment.'
+                  description: 'The CSV text: a header row, then one entry per row — term, translation, part of speech, comment.'
               required:
               - content
               - glossary_id
@@ -3003,8 +3006,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/GlossaryEntryImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The file endpoint was called without an uploaded file'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The file endpoint was called without an uploaded file'
           content:
             application/json:
               schema:
@@ -3028,8 +3030,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: 'Error. `glotpress_import_failed`: The file could not be read, or the header row
-            names another locale'
+          description: 'Error. `glotpress_import_failed`: The file could not be read, or the header row names another locale'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_entry_storage_failed`: The import endpoint could not write the request''s CSV text to a temporary file'
           content:
             application/json:
               schema:
@@ -3039,9 +3046,7 @@ paths:
       tags:
       - Glossary entries
       summary: Imports glossary entries from a CSV file.
-      description: Imports glossary entries from a CSV file. The import endpoint carries the CSV text
-        in the JSON body; the file endpoint takes the CSV as a multipart upload — one or the other, never
-        both.
+      description: Imports glossary entries from a CSV file. The import endpoint carries the CSV text in the JSON body; the file endpoint takes the CSV as a multipart upload — one or the other, never both.
       operationId: importGlossaryEntriesFile
       security:
       - applicationPassword: []
@@ -3072,8 +3077,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/GlossaryEntryImportReport'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The file endpoint was called without an uploaded file'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: The file endpoint was called without an uploaded file'
           content:
             application/json:
               schema:
@@ -3097,8 +3101,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: 'Error. `glotpress_import_failed`: The file could not be read, or the header row
-            names another locale'
+          description: 'Error. `glotpress_import_failed`: The file could not be read, or the header row names another locale'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_glossary_entry_storage_failed`: The import endpoint could not write the request''s CSV text to a temporary file'
           content:
             application/json:
               schema:
@@ -3107,10 +3116,8 @@ paths:
     get:
       tags:
       - Glossary entries
-      summary: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the
-        CSV download route.'
-      description: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL
-        of the CSV download route. Exports are public, like the legacy download.'
+      summary: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the CSV download route.'
+      description: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the CSV download route. Exports are public, like the legacy download.'
       operationId: exportGlossaryEntries
       security: []
       parameters:
@@ -3127,7 +3134,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GlossaryEntry'
+                type: array
+                items:
+                  $ref: '#/components/schemas/GlossaryEntry'
         '404':
           description: 'Error. `glotpress_glossary_not_found`: No glossary has that ID'
           content:
@@ -3138,10 +3147,8 @@ paths:
     get:
       tags:
       - Glossary entries
-      summary: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the
-        CSV download route.'
-      description: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL
-        of the CSV download route. Exports are public, like the legacy download.'
+      summary: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the CSV download route.'
+      description: '`export` returns every entry of a glossary as JSON; `export-file` returns the URL of the CSV download route. Exports are public, like the legacy download.'
       operationId: getGlossaryExportFile
       security: []
       parameters:
@@ -3161,142 +3168,6 @@ paths:
                 $ref: '#/components/schemas/GlossaryExportFile'
         '404':
           description: 'Error. `glotpress_glossary_not_found`: No glossary has that ID'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-  /meta:
-    get:
-      tags:
-      - Meta
-      summary: Returns the meta of an object as a key/value map.
-      description: 'Returns the meta of an object as a key/value map. Meta is an extension surface: plugins
-        store arbitrary data against GlotPress objects with the PHP meta API, and this endpoint exposes
-        it over HTTP.'
-      operationId: getMeta
-      security: []
-      parameters:
-      - name: object_type
-        in: query
-        required: true
-        description: Type of the object the meta belongs to.
-        schema:
-          type: string
-          enum:
-          - project
-          - original
-          - translation
-          - translation_set
-          - glossary
-          - glossary_entry
-      - name: object_id
-        in: query
-        required: true
-        description: ID of the object the meta belongs to.
-        schema:
-          type: integer
-          minimum: 1
-      responses:
-        '200':
-          description: Success.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MetaMap'
-        '400':
-          description: 'Error. `rest_missing_callback_param`: `object_type` or `object_id` was not sent;
-            `rest_invalid_param`: An argument has the wrong type or is out of range'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: 'Error. `glotpress_{type}_not_found`: No object of that type has that ID, or it
-            is hidden from the caller'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-    put:
-      tags:
-      - Meta
-      summary: Stores one meta value for an object.
-      description: Stores one meta value for an object. Storing the same key again replaces the value.
-      operationId: putMeta
-      security:
-      - applicationPassword: []
-      - cookieNonce: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                object_type:
-                  type: string
-                  enum:
-                  - project
-                  - original
-                  - translation
-                  - translation_set
-                  - glossary
-                  - glossary_entry
-                  description: Type of the object the meta belongs to.
-                object_id:
-                  type: integer
-                  minimum: 1
-                  description: ID of the object the meta belongs to.
-                key:
-                  type: string
-                  description: Meta key. Characters other than letters, numbers and underscores are removed.
-                value:
-                  oneOf:
-                  - type: string
-                  - type: integer
-                  - type: number
-                  - type: boolean
-                  description: 'Value to store. Scalars only: strings, integers, numbers and booleans.'
-              required:
-              - key
-              - object_id
-              - object_type
-              - value
-      responses:
-        '200':
-          description: Success.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MetaValue'
-        '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            An argument is invalid, the value is not a scalar, or the key has no letters, numbers or underscores'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '401':
-          description: 'Error. `rest_forbidden`: Not authenticated'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the required right'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '404':
-          description: 'Error. `glotpress_{type}_not_found`: No object of that type has that ID, or it
-            is hidden from the caller'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '500':
-          description: 'Error. `glotpress_meta_storage_failed`: The value could not be stored'
           content:
             application/json:
               schema:
@@ -3352,12 +3223,30 @@ paths:
                   description: Number of items per page in the translation editor.
                 default_sort:
                   type: object
-                  description: How the translation editor sorts strings by default. Both keys are optional;
-                    an omitted key keeps its current value.
+                  properties:
+                    by:
+                      description: Field to sort by.
+                      type: string
+                      enum:
+                      - original_date_added
+                      - translation_date_added
+                      - translation_date_modified
+                      - original
+                      - translation
+                      - priority
+                      - references
+                      - length
+                      - random
+                    how:
+                      description: Sort direction.
+                      type: string
+                      enum:
+                      - asc
+                      - desc
+                  description: How the translation editor sorts strings by default. Both keys are optional; an omitted key keeps its current value.
                 timezone:
                   type: string
-                  description: Timezone the user sees dates in. An empty string, or the site timezone,
-                    follows the site.
+                  description: Timezone the user sees dates in. An empty string, or the site timezone, follows the site.
       responses:
         '200':
           description: Success.
@@ -3427,8 +3316,7 @@ paths:
       - name: project_id
         in: query
         required: false
-        description: 'Limit results to the permissions of this project: its project rows and its validator
-          rows. The request needs the write right on it.'
+        description: 'Limit results to the permissions of this project: its project rows and its validator rows. The request needs the write right on it.'
         schema:
           type: integer
           minimum: 1
@@ -3449,8 +3337,7 @@ paths:
             Link:
               $ref: '#/components/headers/Link'
         '400':
-          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`:
-            An argument has the wrong type or is out of range'
+          description: 'Error. `glotpress_invalid_pagination`: `page` and `offset` sent together; `rest_invalid_param`: An argument has the wrong type or is out of range'
           content:
             application/json:
               schema:
@@ -3468,8 +3355,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_project_not_found`: `project_id` names a project that does not
-            exist'
+          description: 'Error. `glotpress_project_not_found`: `project_id` names a project that does not exist'
           content:
             application/json:
               schema:
@@ -3507,13 +3393,10 @@ paths:
                   description: Action the user may perform.
                 object_type:
                   type: string
-                  description: Type of the object the action may be performed on, e.g. `project`, `translation-set`,
-                    or `project|locale|set-slug` for a validator. Omit for a permission that applies to
-                    everything.
+                  description: Type of the object the action may be performed on, e.g. `project`, `translation-set`, or `project|locale|set-slug` for a validator. Omit for a permission that applies to everything.
                 object_id:
                   type: string
-                  description: ID of the object, e.g. a project ID, a translation set ID, or `project_id|locale|set_slug`
-                    for a validator. Omit for a permission that applies to everything.
+                  description: ID of the object, e.g. a project ID, a translation set ID, or `project_id|locale|set_slug` for a validator. Omit for a permission that applies to everything.
               required:
               - action
               - user_id
@@ -3528,8 +3411,7 @@ paths:
             Location:
               $ref: '#/components/headers/Location'
         '400':
-          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`:
-            The action is not one of the choices, or only one of `object_type`/`object_id` was sent'
+          description: 'Error. `rest_missing_callback_param`: A required argument was not sent; `rest_invalid_param`: Invalid action, incomplete object reference, or malformed validator scope'
           content:
             application/json:
               schema:
@@ -3547,9 +3429,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_user_not_found`: The grantee does not exist; `glotpress_project_not_found`:
-            A `project` or validator target names a project that does not exist; `glotpress_translation_set_not_found`:
-            A `translation-set` target names a set that does not exist'
+          description: 'Error. `glotpress_user_not_found`: The grantee does not exist; `glotpress_project_not_found`: A `project` or validator target names a project that does not exist; `glotpress_translation_set_not_found`: A `translation-set` target names a set that does not exist'
           content:
             application/json:
               schema:
@@ -3560,14 +3440,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_permission_storage_failed`: The permission could not be stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /permissions/{id}:
     delete:
       tags:
       - Permissions
       summary: Revokes a permission.
-      description: 'Revokes a permission. The gate follows the permission''s target, like the grant''s:
-        the global `admin` right may revoke anything; otherwise the `write` right on the project the permission
-        targets. Revoking a global or object-less permission always requires an administrator.'
+      description: Revokes a permission. A caller with `write` on the project may revoke a validator `approve` permission scoped to that project. Other revocations require the global GlotPress `admin` right.
       operationId: deletePermission
       security:
       - applicationPassword: []
@@ -3589,13 +3473,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '403':
-          description: 'Error. `glotpress_forbidden`: Authenticated without the right for this revocation'
+          description: 'Error. `glotpress_forbidden`: The caller can see the row in `GET /permissions` but may not revoke it, for example a project writer acting on a `write` row of their own project'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: 'Error. `glotpress_permission_not_found`: No permission has that ID'
+          description: 'Error. `glotpress_permission_not_found`: No permission has that ID, or the caller could not see the row in `GET /permissions` — the same answer, so permission IDs cannot be probed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: 'Error. `glotpress_permission_storage_failed`: The permission could not be deleted'
           content:
             application/json:
               schema:
@@ -3605,14 +3495,12 @@ components:
     applicationPassword:
       type: http
       scheme: basic
-      description: A WordPress Application Password of a user with the matching GlotPress right. Every
-        write endpoint accepts it.
+      description: A WordPress Application Password (available in WordPress 5.6 and later) of a user with the matching GlotPress right. Every write endpoint accepts it.
     cookieNonce:
       type: apiKey
       in: header
       name: X-WP-Nonce
-      description: 'WordPress cookie authentication: the logged-in cookie plus the `wp_rest` nonce, taken
-        from the site. Browser clients get both automatically.'
+      description: 'WordPress cookie authentication: the logged-in cookie plus the `wp_rest` nonce, taken from the site. Browser clients get both automatically.'
   parameters:
     page:
       name: page
@@ -3651,8 +3539,7 @@ components:
       schema:
         type: integer
     Link:
-      description: 'RFC 5988 pagination links: `first`, `prev`, `next` and `last` where they exist. The
-        URLs keep the request''s filters. Omitted when the collection was paginated with `offset`.'
+      description: 'RFC 5988 pagination links: `first`, `prev`, `next` and `last` where they exist. The URLs keep the request''s filters. Present when the request is paged by `page` (the default) and at least one link applies: a request that uses `offset` gets no `Link` header, and neither does a single-page collection.'
       schema:
         type: string
     Location:
@@ -4118,6 +4005,7 @@ components:
           - fuzzy
           - old
           - changesrequested
+          - null
           readOnly: true
           nullable: true
         translations:
@@ -4171,13 +4059,16 @@ components:
         warnings:
           description: Warnings of the translation, or null.
           readOnly: true
-          oneOf:
+          anyOf:
           - type: array
+            items: {}
           - type: object
-          nullable: true
+          - type: string
+            nullable: true
+            enum:
+            - null
         row_id:
-          description: Legacy editor identifier, original ID and translation ID, or null for an untranslated
-            string. `id` is the canonical identifier.
+          description: Legacy editor identifier, original ID and translation ID, or null for an untranslated string. `id` is the canonical identifier.
           type: string
           readOnly: true
           nullable: true
@@ -4276,8 +4167,7 @@ components:
           description: The number of rows skipped because identical entries exist.
           type: integer
         errors:
-          description: The invalid rows, as `term` (null when blank) and `row` (the row number in the
-            file).
+          description: The invalid rows, as `term` (null when blank) and `row` (the row number in the file).
           type: array
     GlossaryExportFile:
       type: object
@@ -4292,10 +4182,6 @@ components:
         filename:
           description: The file name of the download.
           type: string
-    MetaMap:
-      type: object
-      description: The meta of an object, as a key/value map. A value can be any JSON type, because the
-        PHP meta API also stores arrays and objects; the REST write endpoint stores scalars only.
     Settings:
       type: object
       properties:
@@ -4315,8 +4201,7 @@ components:
               description: Sort direction.
               type: string
         timezone:
-          description: Timezone the user sees dates in, as WordPress names zones, like "Europe/Berlin",
-            or an offset like "UTC+5.5".
+          description: Timezone the user sees dates in, as WordPress names zones, like "Europe/Berlin", or an offset like "UTC+5.5".
           type: string
           readOnly: true
     Permission:
@@ -4336,21 +4221,18 @@ components:
           type: string
           readOnly: true
         object_type:
-          description: Type of the object the action may be performed on, or null when the permission
-            applies to everything.
+          description: Type of the object the action may be performed on, or null when the permission applies to everything.
           type: string
           readOnly: true
           nullable: true
         object_id:
-          description: ID of the object the action may be performed on, or null when the permission applies
-            to everything.
+          description: ID of the object the action may be performed on, or null when the permission applies to everything.
           type: string
           readOnly: true
           nullable: true
     Error:
       type: object
-      description: The WordPress REST error shape. `data` always carries `status`; argument errors additionally
-        carry `params` naming the offending arguments.
+      description: The WordPress REST error shape. `data` always carries `status`; argument errors additionally carry `params` naming the offending arguments.
       required:
       - code
       - message
@@ -4378,26 +4260,15 @@ components:
               description: 'Present for `glotpress_invalid_translation`: every blocking check message.'
             counts:
               type: object
-              description: 'Present for `glotpress_project_has_children`: sub-project, original and translation
-                counts.'
+              description: 'Present for `glotpress_project_has_children`: sub-project, original, translation set and translation counts.'
       example:
         code: glotpress_project_not_found
         message: Invalid project ID.
         data:
           status: 404
-    MetaValue:
-      type: object
-      description: 'The stored meta value: the sanitized key and the value it was stored under.'
-      properties:
-        key:
-          type: string
-        value:
-          description: The scalar that was stored.
-          nullable: true
     ExportEntry:
       type: object
-      description: 'One entry of a translation set export: the export route''s own selection (`GP_Translation::for_export()`),
-        so the JSON rendition and the file download agree on what a set contains.'
+      description: 'One entry of a translation set export: the export route''s own selection (`GP_Translation::for_export()`), so the JSON rendition and the file download agree on what a set contains.'
       properties:
         context:
           type: string

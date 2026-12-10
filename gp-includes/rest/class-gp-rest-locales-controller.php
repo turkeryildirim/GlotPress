@@ -41,7 +41,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -55,7 +55,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<slug>[A-Za-z0-9_-]+)',
 			array(
@@ -75,7 +75,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<slug>[A-Za-z0-9_-]+)/projects/progress',
 			array(
@@ -89,7 +89,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<slug>[A-Za-z0-9_-]+)/projects',
 			array(
@@ -288,14 +288,10 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			);
 		}
 
-		$sets = GP::$translation_set->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT ts.* {$from} {$where} ORDER BY p.path ASC, ts.id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign, so the
+		// LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$sets  = GP::$translation_set->many( "SELECT ts.* {$from} {$where} ORDER BY p.path ASC, ts.id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$projects    = array();
 		$project_ids = array_map( 'intval', array_unique( wp_list_pluck( $sets, 'project_id' ) ) );
@@ -434,13 +430,10 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		$set_slug = (string) $request->get_param( 'set' );
 
 		$scope_id = $request->get_param( 'project_id' );
-		$scope    = null === $scope_id ? null : GP::$project->get( (int) $scope_id );
+		$scope    = null === $scope_id ? null : $this->get_project_or_error( $scope_id );
 
-		if ( null !== $scope_id && ! $scope ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $scope ) ) {
+			return $scope;
 		}
 
 		$percent_min = $request->get_param( 'percent_min' );
@@ -473,7 +466,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		// the scope, or the top-level project. GP_Route_Locale::single() does the same
 		// walk for the locale page's group totals; an inactive ancestor drops the set,
 		// the way the locale page drops orphan projects.
-		$projects = array();
+		$projects = $this->load_progress_projects( $sets );
 		$rows     = array();
 
 		foreach ( $sets as $set ) {
@@ -490,6 +483,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 
 			$anchor = $project;
 			$active = (bool) $project->active;
+			$seen   = array( (int) $project->id => true );
 
 			while ( true ) {
 				$parent_id = (int) $anchor->parent_project_id;
@@ -501,6 +495,13 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				if ( $scope && $parent_id === (int) $scope->id ) {
 					break;
 				}
+
+				// A parent cycle in the data has no top-level project; drop the set.
+				if ( isset( $seen[ $parent_id ] ) ) {
+					continue 2;
+				}
+
+				$seen[ $parent_id ] = true;
 
 				$parent = $this->progress_project( $parent_id, $projects );
 
@@ -608,26 +609,73 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	}
 
 	/**
-	 * Loads a project for the progress roll-up, memoised per request.
+	 * Bulk-loads the projects of the sets and every ancestor the roll-up walks through.
+	 *
+	 * One query per level of the project tree instead of one per project. A parent cycle
+	 * terminates because a project that was already looked up is never requested again.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set[] $sets The sets of the progress request.
+	 * @return array The projects by ID; IDs that do not exist are absent.
+	 */
+	protected function load_progress_projects( $sets ) {
+		global $wpdb;
+
+		$projects = array();
+		$looked   = array();
+		$pending  = array();
+
+		foreach ( $sets as $set ) {
+			$pending[ (int) $set->project_id ] = true;
+		}
+
+		while ( $pending ) {
+			$ids     = array_keys( $pending );
+			$pending = array();
+
+			foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+				$id_list = implode( ',', array_map( 'absint', $chunk ) );
+
+				$found = GP::$project->many(
+					// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					"SELECT * FROM {$wpdb->gp_projects} WHERE id IN ({$id_list})"
+				);
+
+				foreach ( $found as $project ) {
+					$projects[ (int) $project->id ] = $project;
+				}
+
+				foreach ( $chunk as $id ) {
+					$looked[ $id ] = true;
+				}
+			}
+
+			foreach ( $projects as $project ) {
+				$parent_id = (int) $project->parent_project_id;
+
+				if ( $parent_id > 0 && ! isset( $looked[ $parent_id ] ) ) {
+					$pending[ $parent_id ] = true;
+				}
+			}
+		}
+
+		return $projects;
+	}
+
+	/**
+	 * Looks up a project in the bulk-loaded table of the progress roll-up.
 	 *
 	 * @since 4.2.0
 	 *
 	 * @param int   $project_id The project ID.
-	 * @param array $projects  Memo table the loaded projects are kept in, by ID.
+	 * @param array $projects   The projects by ID, from `load_progress_projects()`.
 	 * @return GP_Project|false The project, or false when it does not exist.
 	 */
-	protected function progress_project( $project_id, &$projects ) {
+	protected function progress_project( $project_id, $projects ) {
 		$project_id = (int) $project_id;
 
-		if ( $project_id < 1 ) {
-			return false;
-		}
-
-		if ( ! isset( $projects[ $project_id ] ) ) {
-			$projects[ $project_id ] = GP::$project->get( $project_id );
-		}
-
-		return $projects[ $project_id ];
+		return isset( $projects[ $project_id ] ) ? $projects[ $project_id ] : false;
 	}
 
 	/**
@@ -642,20 +690,10 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response The response.
 	 */
 	protected function prepare_progress_row_for_response( $row, $locale_slug, $set_slug, $request ) {
-		$project   = $row['project'];
-		$parent_id = (int) $project->parent_project_id;
+		$project = $row['project'];
 
 		$data = array(
-			'project'                => array(
-				'id'                  => (int) $project->id,
-				'name'                => (string) $project->name,
-				'slug'                => (string) $project->slug,
-				'path'                => (string) $project->path,
-				'description'         => (string) $project->description,
-				'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
-				'source_url_template' => (string) $project->source_url_template,
-				'active'              => (bool) $project->active,
-			),
+			'project'                => $this->prepare_project_summary( $project ),
 			'locale'                 => (string) $locale_slug,
 			'set'                    => (string) $set_slug,
 			'current_count'          => (int) $row['current_count'],
@@ -694,19 +732,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response The response.
 	 */
 	protected function prepare_locale_project_for_response( $set, $project, $request ) {
-		$parent_id = (int) $project->parent_project_id;
-
 		$data = array(
-			'project'       => array(
-				'id'                  => (int) $project->id,
-				'name'                => (string) $project->name,
-				'slug'                => (string) $project->slug,
-				'path'                => (string) $project->path,
-				'description'         => (string) $project->description,
-				'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
-				'source_url_template' => (string) $project->source_url_template,
-				'active'              => (bool) $project->active,
-			),
+			'project'       => $this->prepare_project_summary( $project ),
 			'set'           => array(
 				'id'     => (int) $set->id,
 				'name'   => (string) $set->name,

@@ -42,7 +42,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -56,7 +56,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/batch',
 			array(
@@ -70,7 +70,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -174,14 +174,10 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$originals = GP::$original->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT * FROM {$wpdb->gp_originals} WHERE 1=1 {$where} ORDER BY id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign (LIKE), so
+		// the LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit     = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$originals = GP::$original->many( "SELECT * FROM {$wpdb->gp_originals} WHERE 1=1 {$where} ORDER BY id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$data = array();
 		foreach ( $originals as $original ) {
@@ -273,6 +269,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 					'type' => 'integer',
 				),
 				'minItems'          => 1,
+				'maxItems'          => self::MAX_PER_PAGE,
 				'required'          => true,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
@@ -516,11 +513,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 		}
 
 		// Hidden originals are not disclosed to callers without write access.
-		if ( ! GP::$permission->current_user_can( 'write', 'project', $project_id ) ) {
-			$where .= ' AND priority <> -2';
-		}
-
-		return $where;
+		return $where . $this->hidden_originals_sql( $project_id, 'priority' );
 	}
 
 	/**

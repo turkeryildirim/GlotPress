@@ -854,6 +854,157 @@ class GP_Test_REST_Locales_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Builds a multi-level progress fixture: a family holding two plugins (two sub-project sets
+	 * each), and an unrelated plugin.
+	 *
+	 * @return array The projects, by name.
+	 */
+	private function progress_tree() {
+		$family = $this->factory->project->create( array( 'name' => 'Family', 'slug' => 'family', 'active' => 1 ) );
+
+		list( $alpha, $alpha_dev, $alpha_stable ) = $this->progress_plugin( 'alpha', $family->id );
+		list( $beta, $beta_dev, $beta_stable )    = $this->progress_plugin( 'beta', $family->id );
+		list( $gamma, $gamma_dev, )               = $this->progress_plugin( 'gamma' );
+
+		$this->progress_translation( $alpha_dev, 'current' );
+		$this->progress_translation( $alpha_dev, 'waiting' );
+		$this->progress_translation( $alpha_stable, 'current' );
+		$this->progress_translation( $beta_dev, 'fuzzy' );
+		$this->progress_translation( $beta_stable, 'current' );
+		$this->progress_translation( $beta_stable, 'current' );
+		$this->progress_translation( $beta_stable, 'waiting' );
+		$this->progress_translation( $gamma_dev, 'current' );
+		$this->factory->original->create( array( 'project_id' => $gamma_dev->project_id, 'status' => '+active' ) );
+
+		return compact( 'family', 'alpha', 'beta', 'gamma' );
+	}
+
+	/**
+	 * Reduces progress rows to a comparable shape.
+	 *
+	 * @param array $rows Response data.
+	 * @return array The rows.
+	 */
+	private function progress_snapshot( $rows ) {
+		$out = array();
+		foreach ( $rows as $row ) {
+			$out[] = array(
+				$row['project']['path'],
+				$row['project']['parent_project_id'],
+				$row['current_count'],
+				$row['waiting_count'],
+				$row['fuzzy_count'],
+				$row['warnings_count'],
+				$row['changesrequested_count'],
+				$row['untranslated_count'],
+				$row['all_count'],
+				$row['percent_translated'],
+			);
+		}
+
+		return $out;
+	}
+
+	/**
+	 * The whole output of the progress endpoint over a multi-level tree is pinned: ordering,
+	 * rollups, scope and band.
+	 */
+	public function test_get_locale_projects_progress_multi_level_output_is_stable() {
+		$tree = $this->progress_tree();
+		$fam  = (int) $tree['family']->id;
+
+		$all = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertSame(
+			array(
+				array( 'family', null, 4, 2, 1, 0, 0, 0, 7, 57 ),
+				array( 'gamma', null, 1, 0, 0, 0, 0, 1, 2, 50 ),
+			),
+			$this->progress_snapshot( $all->get_data() )
+		);
+
+		$scoped = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'project_id' => $fam ) );
+
+		$this->assertSame(
+			array(
+				array( 'family/alpha', $fam, 2, 1, 0, 0, 0, 0, 3, 66 ),
+				array( 'family/beta', $fam, 2, 1, 1, 0, 0, 0, 4, 50 ),
+			),
+			$this->progress_snapshot( $scoped->get_data() )
+		);
+
+		$band = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'project_id' => $fam, 'percent_max' => 60 ) );
+
+		$this->assertSame( array( 'family/beta' ), wp_list_pluck( wp_list_pluck( $band->get_data(), 'project' ), 'path' ) );
+		$this->assertSame( 1, (int) $band->get_headers()['X-WP-Total'] );
+
+		$paged = $this->dispatch( 'GET', '/locales/de/projects/progress', array( 'order_by' => 'translated', 'order' => 'asc', 'per_page' => 1, 'page' => 2 ) );
+
+		$this->assertSame( array( 'family' ), wp_list_pluck( wp_list_pluck( $paged->get_data(), 'project' ), 'path' ) );
+		$this->assertSame( 2, (int) $paged->get_headers()['X-WP-Total'] );
+	}
+
+	/**
+	 * Projects are bulk-loaded: the controller's own project queries do not grow with the
+	 * number of sets. (The permission recursion behind the set counts walks the ancestors on
+	 * its own and is not counted here.)
+	 */
+	public function test_get_locale_projects_progress_bulk_loads_projects() {
+		$this->progress_tree();
+
+		global $wpdb;
+
+		$count  = 0;
+		$filter = static function ( $query ) use ( &$count, $wpdb ) {
+			if ( false === strpos( $query, "FROM {$wpdb->gp_projects}" ) || false !== strpos( $query, 'INNER JOIN' ) ) {
+				return $query;
+			}
+
+			$callers = wp_list_pluck( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ), 'function' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace
+
+			if ( ! in_array( 'gp_recurse_project_permissions', $callers, true ) ) {
+				++$count;
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $filter );
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+		remove_filter( 'query', $filter );
+
+		$this->assertStatus( 200, $response );
+		// Three levels at most (sub-project, plugin, family), never one query per project.
+		$this->assertLessThanOrEqual( 3, $count );
+		$this->assertGreaterThan( 0, $count );
+	}
+
+	/**
+	 * A parent cycle in the data cannot hang the request.
+	 */
+	public function test_get_locale_projects_progress_survives_a_parent_cycle() {
+		global $wpdb;
+
+		// A walk without a guard would spin; fail the run instead of hanging it.
+		set_time_limit( 20 );
+
+		$a = $this->factory->project->create( array( 'name' => 'A', 'slug' => 'a', 'active' => 1 ) );
+		$b = $this->factory->project->create( array( 'name' => 'B', 'slug' => 'b', 'active' => 1 ) );
+
+		$this->factory->translation_set->create( array( 'project_id' => $a->id, 'locale' => 'de' ) );
+
+		$wpdb->update( $wpdb->gp_projects, array( 'parent_project_id' => $b->id ), array( 'id' => $a->id ) );
+		$wpdb->update( $wpdb->gp_projects, array( 'parent_project_id' => $a->id ), array( 'id' => $b->id ) );
+
+		$response = $this->dispatch( 'GET', '/locales/de/projects/progress' );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 0, (int) $response->get_headers()['X-WP-Total'] );
+
+		set_time_limit( 0 );
+	}
+
+	/**
 	 * Sad path: an unknown locale is a 404.
 	 */
 	public function test_get_locale_projects_progress_unknown_locale_returns_not_found() {

@@ -142,6 +142,22 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * A search (which carries a literal percent sign in its LIKE) still lists rows, and the
+	 * total matches the rows. Guards the nested prepare() on WordPress older than 4.8.3.
+	 */
+	public function test_get_items_search_lists_rows_with_a_matching_total() {
+		$this->factory->project->create( array( 'name' => 'Alpha one' ) );
+		$this->factory->project->create( array( 'name' => 'Alpha two' ) );
+		$this->factory->project->create( array( 'name' => 'Beta' ) );
+
+		$response = $this->dispatch( 'GET', '/projects', array( 'search' => 'Alpha' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 2, $response->get_data() );
+		$this->assertSame( '2', (string) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/**
 	 * Sad path: LIKE wildcards in search are treated literally.
 	 */
 	public function test_get_items_search_escapes_wildcards() {
@@ -651,6 +667,44 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Model validation rejects an empty name or a slug that sanitizes to empty.
+	 *
+	 * @dataProvider invalid_project_fields
+	 */
+	public function test_post_item_rejects_invalid_project( $fields ) {
+		$this->act_as_admin();
+		$response = $this->dispatch( 'POST', '/projects', $fields );
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_invalid_project', $response );
+	}
+
+	/**
+	 * Invalid project fields for creation.
+	 *
+	 * @return array Test cases.
+	 */
+	public function invalid_project_fields() {
+		return array(
+			'empty name' => array( array( 'name' => '', 'slug' => 'valid' ) ),
+			'invalid slug' => array( array( 'name' => 'Valid', 'slug' => '!!!' ) ),
+		);
+	}
+
+	/**
+	 * An invalid partial update leaves the stored project unchanged.
+	 */
+	public function test_patch_item_rejects_invalid_project() {
+		$project = $this->factory->project->create( array( 'name' => 'Before', 'slug' => 'before' ) );
+		$this->act_as_writer_of( array( $project->id ) );
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'slug' => '!!!' ) );
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_invalid_project', $response );
+		$stored = GP::$project->get( $project->id );
+		$this->assertSame( 'Before', $stored->name );
+		$this->assertSame( 'before', $stored->slug );
+	}
+
+	/**
 	 * A PATCH changes only the sent keys.
 	 */
 	public function test_patch_item_updates_only_the_sent_keys() {
@@ -662,6 +716,58 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'Old', $data['name'] );
 		$this->assertSame( 'New description.', $data['description'] );
+	}
+
+	/**
+	 * PATCH renames a project like the legacy edit form, and keeps its slug.
+	 */
+	public function test_patch_item_renames_the_project() {
+		$project = $this->factory->project->create( array( 'name' => 'Old', 'slug' => 'old' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'name' => 'New' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'New', $response->get_data()['name'] );
+		$this->assertSame( 'old', $response->get_data()['slug'] );
+	}
+
+	/**
+	 * An empty name fails the model validation.
+	 */
+	public function test_patch_item_rejects_an_empty_name() {
+		$project = $this->factory->project->create( array( 'name' => 'Old' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'name' => '' ) );
+
+		$this->assertStatus( 422, $response );
+		$this->assertErrorCode( 'glotpress_invalid_project', $response );
+	}
+
+	/**
+	 * A writer of a top-level project only may PATCH back the GET body, whose
+	 * parent_project_id is null, without needing the global write right.
+	 */
+	public function test_patch_item_top_level_null_parent_needs_only_project_write() {
+		$project = $this->factory->project->create( array( 'description' => 'Old' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'PATCH',
+			'/projects/' . $project->id,
+			array(
+				'description'       => 'Changed',
+				'parent_project_id' => null,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'Changed', $response->get_data()['description'] );
+		$this->assertNull( $response->get_data()['parent_project_id'] );
 	}
 
 	/**
@@ -827,6 +933,23 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * An empty translation set still requires force, and force removes it.
+	 */
+	public function test_delete_item_with_empty_translation_set_requires_force() {
+		$project = $this->factory->project->create();
+		$set = $this->factory->translation_set->create( array( 'project_id' => $project->id ) );
+		$this->act_as_admin();
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id );
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_project_has_children', $response );
+		$this->assertSame( 1, $response->get_data()['data']['counts']['translation_sets'] );
+		$this->assertInstanceOf( 'GP_Translation_Set', GP::$translation_set->get( $set->id ) );
+		$response = $this->dispatch( 'DELETE', '/projects/' . $project->id, array( 'force' => true ) );
+		$this->assertStatus( 204, $response );
+		$this->assertFalse( GP::$translation_set->get( $set->id ) );
+	}
+
+	/**
 	 * With force, the deletion takes the sub-project, originals and translations with it.
 	 */
 	public function test_delete_item_with_force_cascades() {
@@ -880,6 +1003,7 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 			array(
 				'sub_projects' => 1,
 				'originals'    => 1,
+				'translation_sets' => 1,
 				'translations' => 1,
 			),
 			$response->get_data()['data']['counts']
@@ -954,7 +1078,8 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 		}
 
 		$this->assertArrayHasKey( 'PATCH', $methods );
-		$this->assertArrayNotHasKey( 'name', $methods['PATCH']['args'] );
+		$this->assertArrayHasKey( 'name', $methods['PATCH']['args'] );
+		$this->assertFalse( $methods['PATCH']['args']['name']['required'] );
 
 		$this->assertArrayHasKey( 'DELETE', $methods );
 		$this->assertArrayHasKey( 'force', $methods['DELETE']['args'] );
@@ -1460,6 +1585,58 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 		$this->act_as_admin();
 
 		$response = $this->dispatch( 'POST', '/projects/' . $project->id . '/import-originals-file' );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: anonymous callers may not upload originals.
+	 */
+	public function test_import_originals_from_file_requires_authentication() {
+		$project = $this->factory->project->create();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $project->id . '/import-originals-file' );
+
+		$this->assertStatus( 401, $response );
+		$this->assertErrorCode( 'rest_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: uploading originals needs the write right.
+	 */
+	public function test_import_originals_from_file_forbids_users_without_the_right() {
+		$project = $this->factory->project->create();
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch( 'POST', '/projects/' . $project->id . '/import-originals-file' );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an upload that failed or is unreadable is a 400.
+	 */
+	public function test_import_originals_from_file_rejects_an_invalid_upload() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/projects/' . $project->id . '/import-originals-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => 'originals.po',
+					'tmp_name' => '/nonexistent/upload',
+					'error'    => UPLOAD_ERR_PARTIAL,
+					'size'     => 0,
+				),
+			)
+		);
+
+		$response = rest_do_request( $request );
 
 		$this->assertStatus( 400, $response );
 		$this->assertErrorCode( 'rest_invalid_param', $response );

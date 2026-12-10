@@ -14,16 +14,19 @@ glossaries, locales and permissions over HTTP as JSON.
 The REST API uses WordPress authentication. GlotPress does not add an authentication layer
 of its own — WordPress authenticates the request, GlotPress then authorises it.
 
-Supported by WordPress out of the box:
+Authentication methods include:
 
 | Method | Use case |
 | --- | --- |
 | Cookie + `X-WP-Nonce` | Requests from a browser session already logged in to WordPress |
-| Application Passwords (HTTP Basic) | Scripts, CLI tools and external services |
+| Application Passwords (HTTP Basic) | Scripts, CLI tools and external services; built into WordPress 5.6 and later |
 | Any WordPress authentication plugin | Whatever that plugin supports |
 
-Anonymous requests are allowed on endpoints that GlotPress treats as public. Every write
-endpoint requires a logged-in user with the matching GlotPress permission.
+Anonymous requests are allowed on the public reads. Every write endpoint requires a
+logged-in user with the matching GlotPress permission, and two reads are authenticated too:
+`GET /settings` (the caller's own settings) and `GET /permissions` (permission rows are not
+public).
+The WordPress core `/wp/v2/users/me` endpoint is available on WordPress 4.7 and later.
 
 ### 401 vs 403
 
@@ -41,9 +44,10 @@ A `403` never reveals whether the object exists, so it cannot be used to enumera
 GlotPress permissions are stored in its own table, not in WordPress roles. A permission row
 combines a user, an action, an object type and an object ID.
 
-Actions: `read`, `write`, `approve`, `delete`, `import-waiting`, `admin`.
+Actions: `read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin`.
 
-Object types: `project`, `translation-set`, `translation`, `glossary`.
+Object types: `project`, `translation-set`, `translation`, `glossary`, and the validator
+scope `project|locale|set-slug`.
 
 A row with `action = admin` grants every action on every object. A row with `object_id = null`
 grants the action on every object of that type.
@@ -69,7 +73,10 @@ Responses carry three headers:
 | --- | --- |
 | `X-WP-Total` | Total number of matching items |
 | `X-WP-TotalPages` | Total number of pages at the current `per_page` |
-| `Link` | RFC 5988 links to `first`, `prev`, `next`, `last` where they exist |
+| `Link` | RFC 5988 links to `first`, `prev`, `next`, `last` where they exist. Sent when the collection is paged by `page` (the default); a request that uses `offset` gets no `Link` header |
+
+`prev` is omitted on page 1, and on a page past the end it points at the last page rather
+than at an empty page. The `Link` URLs keep the request's filters.
 
 ## Response shape
 
@@ -83,7 +90,12 @@ envelope and no `data` wrapper:
 ]
 ```
 
-Item responses include `_links` with a `self` link, and collections include `collection`.
+Item responses carry `_links`. Projects, translation sets, originals, translations,
+glossaries and glossary entries link to themselves (`self`) and to their collection
+(`collection`), and to their parent (`up`) when they have one. Locales, permissions and
+settings carry only `self`; the rows of the per-locale project views carry `up` and
+`project` links instead; formats carry no links. A translation row without an ID — an
+untranslated string from `GET /projects/{id}/strings` — has no `self` link.
 
 ## Errors
 
@@ -97,9 +109,22 @@ Errors use the WordPress error shape:
 }
 ```
 
-Error codes are stable. Each endpoint's status table below names every code it can
-return; `openapi.yaml` carries the same codes per operation. Codes marked
-`glotpress_{type}_not_found` are per resource, e.g. `glotpress_project_not_found`.
+Error codes are stable. Each endpoint's status table below names the codes its own logic
+returns, including the `500` storage failures; `openapi.yaml` carries the same codes per
+operation. Codes marked `glotpress_{type}_not_found` are per resource, e.g.
+`glotpress_project_not_found`.
+
+### General errors
+
+These can come from any endpoint and are not repeated in every table:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `rest_invalid_json` | The request carries `Content-Type: application/json` but the body is not valid JSON |
+| `400` | `rest_invalid_param` | An argument has the wrong type, is out of range, or is not one of the allowed values |
+| `400` | `rest_missing_callback_param` | A required argument was not sent |
+| `404` | `rest_no_route` | The path does not match any route |
+| `500` | `glotpress_{resource}_storage_failed` | A write that passed every check could not be stored; the tables name the codes per endpoint |
 
 ## Endpoint index
 
@@ -646,7 +671,7 @@ write to the project.
 | `with_context` | boolean | — | Only translations whose original has a context |
 | `with_comment` | boolean | — | Only translations whose original has an extracted comment |
 | `with_plural` | boolean | — | Only translations whose original has a plural form |
-| `before_date_added` | string | — | Only translations added after this MySQL datetime |
+| `before_date_added` | string | — | Only translations added **after** this MySQL datetime. Despite the name this is a lower bound: it mirrors the legacy `GP_Translation::for_translation()` filter of the same name |
 
 The collection is ordered by translation ID. Obsolete originals are not listed.
 
@@ -799,7 +824,8 @@ an `untranslated` row carries the `original_id` and `translation_set_id` a
 that is not `rejected` or `old` — the same definition `GET /translation-sets/{id}`'s
 `untranslated_count` reports, so the collection and the counts cannot disagree. For an
 untranslated row the translation fields (`id`, `status`, `user_id`, `translations`,
-`row_id`, `date_added`) are `null`.
+`row_id`, `date_added`) are `null`, and the row carries no `self` link — it has no ID to
+address.
 
 **Status codes**
 
@@ -1155,104 +1181,6 @@ page computes the same rollups for its project cards, and translate.wordpress.or
 `?filter=percent-completed` view orders them by percent; the REST version makes both the
 rollups and the ordering a documented contract.
 
-### `GET /meta`
-
-Returns the meta of an object as a key/value map. Meta is an extension surface: plugins store
-arbitrary data against GlotPress objects with the PHP meta API, and this endpoint exposes it
-over HTTP.
-
-**Permission:** none for public objects. The meta of a hidden original, or of a translation of
-one, is a `404` for callers who cannot write to the project.
-
-> **Meta is public.** For any object a caller is allowed to read, `GET /meta` returns every
-> key. Do not store secrets, tokens or personal data in GlotPress meta: plugins that need
-> private data must keep it out of the meta API or encrypt it themselves.
-
-**Arguments**
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `object_type` | string | — | **required**. One of `project`, `original`, `translation`, `translation_set`, `glossary`, `glossary_entry` |
-| `object_id` | integer | — | **required**. ID of the object |
-
-**Example**
-
-```bash
-curl 'https://example.com/wp-json/glotpress/v1/meta?object_type=project&object_id=1'
-```
-
-```json
-{
-  "deadline": "2026-01-31",
-  "owner": "team-a"
-}
-```
-
-An object without meta is an empty object `{}`, not a missing one. A value can be any JSON
-type: the PHP meta API also stores arrays and objects.
-
-**Status codes**
-
-| Status | Code | When |
-| --- | --- | --- |
-| `200` | — | Success, including an empty map |
-| `400` | `rest_missing_callback_param` | `object_type` or `object_id` was not sent |
-| `400` | `rest_invalid_param` | An argument has the wrong type or is out of range |
-| `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
-
-**Differences from the legacy `/api/` surface:** none — this endpoint is new. GlotPress never
-read its own meta table; the PHP API exists for plugins.
-
-### `PUT /meta`
-
-Stores one meta value for an object. Storing the same key again replaces the value.
-
-**Permission:** the right the object's own write endpoints require: `write` on the project for
-`project`, `original`, `translation` and `translation_set`; `approve` on the translation set
-for `glossary` and `glossary_entry`.
-
-**Arguments**
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `object_type` | string | — | **required**. One of `project`, `original`, `translation`, `translation_set`, `glossary`, `glossary_entry` |
-| `object_id` | integer | — | **required**. ID of the object |
-| `key` | string | — | **required**. Characters other than letters, numbers and underscores are removed |
-| `value` | scalar | — | **required**. A string, integer, number or boolean |
-
-**Example**
-
-```bash
-curl -X PUT 'https://example.com/wp-json/glotpress/v1/meta' \
-  -H 'Content-Type: application/json' \
-  -u application-password \
-  -d '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-01-31"}'
-```
-
-```json
-{
-  "key": "deadline",
-  "value": "2026-01-31"
-}
-```
-
-Only `PUT` is supported. Values are restricted to scalars: the PHP meta API accepts anything,
-but an open REST schema that allowed arrays and objects would let a caller push arbitrary
-structures through `maybe_serialize()`. Plugins that need richer values keep using the PHP
-API.
-
-**Status codes**
-
-| Status | Code | When |
-| --- | --- | --- |
-| `200` | — | Success, whether the key was created or replaced |
-| `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | An argument is invalid, the value is not a scalar, or the key has no letters, numbers or underscores |
-| `401` | `rest_forbidden` | Not authenticated |
-| `403` | `glotpress_forbidden` | Authenticated without the required right |
-| `404` | `glotpress_{type}_not_found` | No object of that type has that ID, or it is hidden from the caller |
-| `500` | `glotpress_meta_storage_failed` | The value could not be stored |
-
 ### `GET /settings`, `PATCH /settings`
 
 Reads and updates the calling user's personal translation editor settings.
@@ -1335,7 +1263,7 @@ with `status=current` additionally requires `approve` on the set or `write` on t
 | --- | --- | --- | --- |
 | `original_id` | integer | — | **required**. The original being translated |
 | `translation_set_id` | integer | — | **required**. The set the translation belongs to |
-| `translations` | string[] | — | **required**. The plural forms, one per plural form of the locale; untranslated forms are empty strings |
+| `translations` | string[] | — | **required**. The translation forms, up to the locale's plural count; untranslated forms are empty strings |
 | `status` | string | `waiting` | `waiting`, or `current` when the caller may approve |
 
 This endpoint submits **one** translation. Importing a whole file is `POST
@@ -1386,13 +1314,14 @@ has the same shape as `GET /translations/{id}`.
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the new translation |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | An argument is invalid, the original belongs to another project, or every form is empty |
+| `400` | `rest_invalid_param` | An argument is invalid, a visible original belongs to another project, or every form is empty |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `edit` right, or `status=current` without approval rights |
 | `404` | `glotpress_translation_set_not_found` | No set has that ID |
-| `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden from the caller |
+| `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden from the caller — also when it belongs to another project, so a hidden original is never told apart from a missing one |
 | `409` | `glotpress_duplicate_translation` | An identical translation already exists, or the content was declined |
 | `422` | `glotpress_invalid_translation` | The translation failed GlotPress's blocking checks |
+| `500` | `glotpress_translation_storage_failed` | The translation could not be stored |
 
 **Differences from the legacy `/api/` surface:** the legacy flow was the editor's form post,
 which also silently *approves* an identical existing waiting suggestion when its author
@@ -1414,6 +1343,7 @@ grant.
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `status` | string | — | **required**. One of `current`, `waiting`, `rejected`, `fuzzy`, `changesrequested` |
+| `translations` | string[] | — | Not supported: always rejected with `400 rest_invalid_param`, because changing the text is a new submission |
 
 `old` cannot be requested: it marks superseded rows and is set by approving. Sending
 `translations` is an error — changing the text is a new submission, so the endpoint points
@@ -1444,6 +1374,7 @@ glotpress_invalid_translation` instead of becoming current.
 | `403` | `glotpress_forbidden` | Authenticated without the required right |
 | `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden from the caller |
 | `422` | `glotpress_invalid_translation` | Approving failed the blocking checks |
+| `500` | `glotpress_translation_storage_failed` | The status change could not be stored |
 
 **Differences from the legacy `/api/` surface:** the legacy flow posted a status change to the
 editor's HTML route. The REST version keeps the exact transition rules but addresses the
@@ -1462,7 +1393,7 @@ bulk of the editor's approve/reject toolbar.
 | --- | --- | --- | --- |
 | `translation_set_id` | integer | — | **required**. The set the batch operates on. IDs outside it are reported and never touched |
 | `action` | string | — | **required**. `approve`, `reject`, `changesrequested`, `fuzzy` or `copy-original` |
-| `ids` | (integer\|string)[] | — | **required**. Translation IDs, or the editor's row IDs `original_id-translation_id` |
+| `ids` | (integer\|string)[] | — | **required**. Translation IDs, or the editor's row IDs `original_id-translation_id`. At least one and at most `100` |
 
 `copy-original` addresses untranslated originals through the row ID form `original_id-`,
 with an empty translation part. `set-priority` is not a batch action here: priorities belong
@@ -1499,8 +1430,8 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/translations/batch' \
 | `copied` | `copy-original` created a translation; `translation_id` and `status` carry it |
 | `skipped` | `copy-original` found the original already translated |
 | `failed` | `copy-original` could not create a valid translation |
-| `out_of_scope` | The ID is not in the requested set, or its original is hidden from the caller |
-| `not_found` | The ID names nothing |
+| `out_of_scope` | The visible record belongs to a different set or project |
+| `not_found` | The record does not exist or is hidden from the caller |
 | `invalid` | The ID is neither a number nor a row ID |
 
 The legacy bulk route silently drops IDs outside the set; the REST version reports every ID
@@ -1514,7 +1445,7 @@ changes-requested rows to `old`, exactly as approving in the editor does.
 | --- | --- | --- |
 | `200` | — | Success; per-ID results in the body |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | An argument is invalid, `ids` is empty, or the action is unknown |
+| `400` | `rest_invalid_param` | An argument is invalid, `ids` is empty or holds more than `100` entries, or the action is unknown |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_translation_set_not_found` | No set has that ID |
@@ -1629,6 +1560,7 @@ editor, but the editor-only fields stay excluded from the response.
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_not_found` | No glossary has that ID |
 | `409` | `glotpress_duplicate_glossary_entry` | An identical entry already exists in the glossary |
+| `500` | `glotpress_glossary_entry_storage_failed` | The entry could not be stored |
 
 ### `PATCH /glossary-entries/{id}`
 
@@ -1667,6 +1599,8 @@ last editor.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_entry_not_found` | No entry has that ID |
+| `409` | `glotpress_duplicate_glossary_entry` | The update would duplicate another entry in the glossary |
+| `500` | `glotpress_glossary_entry_storage_failed` | The entry could not be stored |
 
 ### `DELETE /glossary-entries/{id}`
 
@@ -1691,6 +1625,7 @@ The response is `204` with no body.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_entry_not_found` | No entry has that ID |
+| `500` | `glotpress_glossary_entry_storage_failed` | The entry could not be deleted |
 
 **Differences from the legacy `/api/` surface:** the legacy create, edit and delete flows
 were form posts on the project/locale/set glossary page. The REST versions keep their rules —
@@ -1761,6 +1696,7 @@ lists them all.
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_not_found` | No glossary has that ID |
 | `422` | `glotpress_import_failed` | The file could not be read, or the header row names another locale |
+| `500` | `glotpress_glossary_entry_storage_failed` | The import endpoint could not write the request's CSV text to a temporary file |
 
 **Differences from the legacy `/api/` surface:** the legacy import was the HTML form on the
 project glossary page, reporting through a cookie message capped at ten invalid entries. The
@@ -1823,10 +1759,11 @@ GlotPress implements. For a locale glossary the filename is `{locale}-glossary.c
 legacy route itself names its attachment slightly differently, which does not affect the
 download.
 
-> **The download URL is coupled to the legacy export route.** `export-file` returns the URL
-> of the existing glossary export route instead of serving bytes, so the download keeps the
-> legacy route's permission checks and attachment naming. Changing that route means changing
-> `export-file` too.
+> **The download URL is coupled to the legacy export route.** `export-file` returns the
+> absolute URL of the existing glossary export route instead of serving bytes, so the
+> attachment naming stays in one place. That route has no permission check — the download is
+> public, like the legacy one. Changing the route means changing `export-file` too; a test
+> pins the returned URL against the legacy router's pattern.
 
 **Status codes**
 
@@ -1879,6 +1816,8 @@ as `GET /projects/{id}`. The `path` is computed from the parent's path and the s
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right on the parent |
 | `404` | `glotpress_project_not_found` | The parent does not exist |
+| `422` | `glotpress_invalid_project` | The project's name or normalized slug fails model validation |
+| `500` | `glotpress_project_storage_failed` | The project could not be stored |
 
 ### `PATCH /projects/{id}`
 
@@ -1893,9 +1832,10 @@ itself or one of its sub-projects.
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
+| `name` | string | — | Name of the project; an empty name is a `422` |
 | `slug` | string | — | Slug |
 | `description` | string | — | Description |
-| `parent_project_id` | integer\|null | — | New parent; null moves the project to the top level |
+| `parent_project_id` | integer\|null | — | New parent; null moves the project to the top level. Sending the value the project already has changes nothing and needs no extra right, so a client may PATCH a top-level project's `null` back |
 | `source_url_template` | string | — | URL template of the source code |
 | `active` | boolean | — | Whether the project is active |
 
@@ -1917,6 +1857,8 @@ curl -X PATCH 'https://example.com/wp-json/glotpress/v1/projects/1' \
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the required right, including the `write` right on a new parent |
 | `404` | `glotpress_project_not_found` | The project, or the requested new parent, does not exist |
+| `422` | `glotpress_invalid_project` | The project fails model validation, for example an empty `name` |
+| `500` | `glotpress_project_storage_failed` | The project could not be stored |
 
 ### `DELETE /projects/{id}`
 
@@ -1938,10 +1880,10 @@ curl -X DELETE 'https://example.com/wp-json/glotpress/v1/projects/1?force=true' 
   -u application-password
 ```
 
-Without `force`, a project that has anything under it — sub-projects, originals, or
-translations through its sets — is refused with `409 glotpress_project_has_children`, and
-the error's `data.counts` names how much of each would be deleted. An empty project deletes
-without `force`. This mirrors the UI's delete confirmation page.
+Without `force`, a project with sub-projects, originals, translation sets, or translations
+returns `409 glotpress_project_has_children`. The error's `data.counts` lists the blockers.
+A translation set blocks deletion even when the set has no translations or has only a
+glossary. An empty project deletes without `force`.
 
 **Status codes**
 
@@ -1951,7 +1893,8 @@ without `force`. This mirrors the UI's delete confirmation page.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `delete` right |
 | `404` | `glotpress_project_not_found` | No project has that ID |
-| `409` | `glotpress_project_has_children` | The project has sub-projects, originals or translations; send `force=true` |
+| `409` | `glotpress_project_has_children` | The project has sub-projects, originals, translation sets or translations. Send `force=true` to confirm deletion |
+| `500` | `glotpress_project_storage_failed` | The project could not be deleted |
 
 **Differences from the legacy `/api/` surface:** none of these had JSON — the legacy flows
 were the HTML forms on the project pages. The REST versions keep their rules (write on the
@@ -1999,6 +1942,8 @@ The response is `201` with a `Location` header pointing at the new project.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the required right on the source or on the target parent |
 | `404` | `glotpress_project_not_found` | The project, or the requested parent, does not exist |
+| `422` | `glotpress_invalid_project` | The new project fails model validation |
+| `500` | `glotpress_project_storage_failed` | The new project could not be created |
 
 **Differences from the legacy `/api/` surface:** the legacy branch was the form on the
 project page, prefilled with the source's description and source URL template. The REST
@@ -2038,11 +1983,13 @@ The response is `201` with a `Location` header pointing at the set, and the same
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the set |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | An argument is invalid, including an unknown `locale` (detail under `data.params`) |
+| `400` | `glotpress_invalid_locale` | The `locale` does not exist, the same code the `locale` filters answer |
+| `400` | `rest_invalid_param` | An argument is invalid |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right on the project |
 | `404` | `glotpress_project_not_found` | The project does not exist |
 | `409` | `glotpress_duplicate_translation_set` | The project and locale already have a set with this slug |
+| `500` | `glotpress_translation_set_storage_failed` | The set could not be stored |
 
 ### `PATCH /translation-sets/{id}`
 
@@ -2077,6 +2024,7 @@ curl -X PATCH 'https://example.com/wp-json/glotpress/v1/translation-sets/1' \
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right on the set's project |
 | `404` | `glotpress_translation_set_not_found` | No set has that ID |
 | `409` | `glotpress_duplicate_translation_set` | The project and locale already have another set with this slug |
+| `500` | `glotpress_translation_set_storage_failed` | The set could not be stored |
 
 ### `DELETE /translation-sets/{id}`
 
@@ -2104,6 +2052,7 @@ project, which owns a tree.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `delete` right on the set's project |
 | `404` | `glotpress_translation_set_not_found` | No set has that ID |
+| `500` | `glotpress_translation_set_storage_failed` | The set could not be deleted |
 
 **Differences from the legacy `/api/` surface:** the legacy flows were the HTML forms on
 the set pages, which could also move a set between projects. The REST pair keeps the gates
@@ -2121,7 +2070,9 @@ Creates a glossary. There are two ways, and they cannot be combined:
 
 **Permission:** the `approve` right on the set for the first form; for the locale glossary,
 the validator right for the locale, which is what the legacy locale glossary creation
-checks.
+checks. A GlotPress administrator holds the validator right implicitly, so administrators
+can create locale glossaries too; a caller without it gets
+`403 glotpress_cannot_create_locale_glossary`.
 
 **Arguments**
 
@@ -2152,12 +2103,14 @@ as `GET /glossaries/{id}`.
 | Status | Code | When |
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the glossary |
-| `400` | `rest_invalid_param` | Neither or both of the modes were sent, `scope` came without `locale`, or the `locale` does not exist |
+| `400` | `glotpress_invalid_locale` | The `locale` does not exist, the same code the `locale` filters answer |
+| `400` | `rest_invalid_param` | Neither or both of the modes were sent, or `scope` came without `locale` |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right on the set |
 | `403` | `glotpress_cannot_create_locale_glossary` | Authenticated without the validator right for the locale |
 | `404` | `glotpress_translation_set_not_found` | The set does not exist |
 | `409` | `glotpress_duplicate_glossary` | The set, or the locale, already has a glossary |
+| `500` | `glotpress_glossary_storage_failed` | The glossary, or the locale's set, could not be stored |
 
 ### `PATCH /glossaries/{id}`
 
@@ -2179,6 +2132,7 @@ Changes a glossary's description.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+| `500` | `glotpress_glossary_storage_failed` | The glossary could not be stored |
 
 ### `DELETE /glossaries/{id}`
 
@@ -2203,6 +2157,7 @@ The response is `204` with no body.
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `delete` right |
 | `404` | `glotpress_glossary_not_found` | No glossary has that ID |
+| `500` | `glotpress_glossary_storage_failed` | The glossary could not be deleted |
 
 **Differences from the legacy `/api/` surface:** the legacy creation was the form on the
 set page plus the locale glossary button on the languages page, which silently redirected
@@ -2242,6 +2197,7 @@ curl -X PATCH 'https://example.com/wp-json/glotpress/v1/originals/1' \
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right |
 | `404` | `glotpress_original_not_found` | No original has that ID, or it is hidden from the caller |
+| `500` | `glotpress_original_storage_failed` | The priority could not be stored |
 
 ### `POST /originals/batch`
 
@@ -2255,7 +2211,7 @@ editor's bulk priority action.
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `project_id` | integer | — | **required**. Project the batch operates on. Originals outside it are reported and never touched |
-| `ids` | integer[] | — | **required**. IDs of the originals |
+| `ids` | integer[] | — | **required**. IDs of the originals. At least one and at most `100` |
 | `priority` | integer | — | **required**. `-2` hidden, `-1` low, `0` normal, `1` high |
 
 **Example**
@@ -2294,7 +2250,7 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/originals/batch' \
 | --- | --- | --- |
 | `200` | — | Success; per-ID results in the body |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | `ids` is empty, or the priority is not one of the choices |
+| `400` | `rest_invalid_param` | `ids` is empty or holds more than `100` entries, or the priority is not one of the choices |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right |
 | `404` | `glotpress_project_not_found` | No project has that ID |
@@ -2439,11 +2395,9 @@ and its `object_id` is `project_id|locale|set_slug`. Users are owned by WordPres
 
 Grants a permission.
 
-**Permission:** the global GlotPress `admin` right may grant anything; without it, the
-`write` right on the project the permission targets — through a `project` object row, the
-project part of a validator's `object_id`, or the project of a `translation-set` row.
-Granting the global `admin` right, or any object-less permission, always requires an
-administrator.
+**Permission:** a caller with `write` on the project may grant a validator `approve`
+permission scoped to the project, locale, and set. Other grants require the global
+GlotPress `admin` right.
 
 **Arguments**
 
@@ -2472,20 +2426,20 @@ existing row is refused with `409`.
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the permission |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | The action is not one of the choices, or only one of `object_type`/`object_id` was sent |
+| `400` | `rest_invalid_param` | Invalid action, incomplete object reference, or malformed validator scope |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the right for this grant |
 | `404` | `glotpress_user_not_found` | The grantee does not exist |
 | `404` | `glotpress_project_not_found` | A `project` or validator target names a project that does not exist |
 | `404` | `glotpress_translation_set_not_found` | A `translation-set` target names a set that does not exist |
 | `409` | `glotpress_duplicate_permission` | The user already has this permission |
+| `500` | `glotpress_permission_storage_failed` | The permission could not be stored |
 
 ### `DELETE /permissions/{id}`
 
-Revokes a permission. The gate follows the permission's target, like the grant's: the
-global `admin` right may revoke anything; otherwise the `write` right on the project the
-permission targets. Revoking a global or object-less permission always requires an
-administrator.
+Revokes a permission. A caller with `write` on the project may revoke a validator
+`approve` permission scoped to that project. Other revocations require the global
+GlotPress `admin` right.
 
 **Example**
 
@@ -2502,14 +2456,14 @@ The response is `204` with no body.
 | --- | --- | --- |
 | `204` | — | Success |
 | `401` | `rest_forbidden` | Not authenticated |
-| `403` | `glotpress_forbidden` | Authenticated without the right for this revocation |
-| `404` | `glotpress_permission_not_found` | No permission has that ID |
+| `403` | `glotpress_forbidden` | The caller can see the row in `GET /permissions` but may not revoke it, for example a project writer acting on a `write` row of their own project |
+| `404` | `glotpress_permission_not_found` | No permission has that ID, or the caller could not see the row in `GET /permissions` — the same answer, so permission IDs cannot be probed |
+| `500` | `glotpress_permission_storage_failed` | The permission could not be deleted |
 
 **Differences from the legacy `/api/` surface:** the legacy surface was the project
 permissions page — a project writer appointing and removing validators for one project.
-The REST group keeps that gate and generalizes it: any permission row is addressable, the
-project's other rows are visible through the `project_id` filter, and the global rights
-that only lived in the database or the CLI are manageable with the `admin` right.
+The REST group keeps that scope for project writers. Other permission rows are manageable
+with the `admin` right.
 
 ### `POST /translation-sets/{id}/import`, `POST /translation-sets/{id}/import-file`
 
@@ -2572,6 +2526,7 @@ counted and not imported, exactly as in the legacy flow.
 | `403` | `glotpress_forbidden` | Authenticated without an import right, or `status=current` without the approve right |
 | `404` | `glotpress_translation_set_not_found` | No set has that ID |
 | `422` | `glotpress_import_failed` | The file could not be parsed |
+| `500` | `glotpress_translation_set_storage_failed` | The import endpoint could not write the request's text to a temporary file, or storing the translations failed |
 
 ### `GET /translation-sets/{id}/export`, `GET /translation-sets/{id}/export-file`
 
@@ -2628,9 +2583,11 @@ The client follows `url` to download the file. The download is the **legacy non-
 route**, which stays alive for it.
 
 > **The download URL is coupled to the legacy export route.** `export-file` does not serve
-> bytes itself; it returns the URL of the existing `export-translations` route, so export
-> permissions, filename generation and format handling stay in one place. If that route is
-> ever renamed or removed, `export-file` must change with it.
+> bytes itself; it returns the absolute URL of the existing `export-translations` route, so
+> filename generation and format handling stay in one place. That route has no permission
+> check — the download is public, like the legacy one. If it is ever renamed or removed,
+> `export-file` must change with it; a test pins the returned URL against the legacy
+> router's pattern.
 
 **Status codes**
 
@@ -2698,6 +2655,7 @@ obsoleted, and strings that fail validation counted as `errors` without stopping
 | `403` | `glotpress_forbidden` | Authenticated without the `write` right |
 | `404` | `glotpress_project_not_found` | No project has that ID |
 | `422` | `glotpress_import_failed` | The file could not be parsed |
+| `500` | `glotpress_project_storage_failed` | The import endpoint could not write the request's text to a temporary file |
 
 **Differences from the legacy `/api/` surface:** the legacy imports were the upload forms
 on the project and set pages, reporting through a cookie message. The REST pair keeps the

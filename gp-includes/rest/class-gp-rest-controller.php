@@ -16,7 +16,7 @@
  *
  * @since 4.2.0
  */
-abstract class GP_REST_Controller extends WP_REST_Controller {
+abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 
 	/**
 	 * Default number of items per page.
@@ -131,6 +131,10 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 			$page = 1;
 		}
 
+		// Keep ( $page - 1 ) * $per_page inside the integer range: a larger page would
+		// overflow to a float and wrap into an arbitrary offset.
+		$page = min( $page, intdiv( PHP_INT_MAX, $per_page ) );
+
 		$offset = null === $request->get_param( 'offset' )
 			? ( $page - 1 ) * $per_page
 			: absint( $request->get_param( 'offset' ) );
@@ -175,7 +179,12 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 
 		if ( $page > 1 ) {
 			$links[] = $this->build_pagination_link( $request, 1, 'first' );
-			$links[] = $this->build_pagination_link( $request, $page - 1, 'prev' );
+
+			// Past the last page, `prev` points at the last page rather than at an empty page.
+			$prev = min( $page - 1, $max_pages );
+			if ( $prev >= 1 ) {
+				$links[] = $this->build_pagination_link( $request, $prev, 'prev' );
+			}
 		}
 
 		if ( $page < $max_pages ) {
@@ -245,8 +254,7 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 
 		return gp_rest_error(
 			'glotpress_' . $resource_name . '_not_found',
-			$message,
-			array( 'status' => 404 )
+			$message
 		);
 	}
 
@@ -301,6 +309,163 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 		}
 
 		return GP::$permission->current_user_can( 'write', 'project', (int) $project_id );
+	}
+
+	/**
+	 * Returns the SQL fragment that hides hidden originals from callers who cannot write.
+	 *
+	 * Mirrors `can_view_original()` for queries: originals with priority `-2` are visible only to
+	 * users who may write to the project. Append the result to a WHERE clause.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int    $project_id The project the caller addressed.
+	 * @param string $column     Optional. The priority column, with its table alias. Interpolated
+	 *                           into SQL unescaped, so it must be a trusted identifier, never user input.
+	 * @return string ` AND {$column} > -2`, or an empty string when the user can write to the project.
+	 */
+	protected function hidden_originals_sql( $project_id, $column = 'o.priority' ) {
+		if ( GP::$permission->current_user_can( 'write', 'project', (int) $project_id ) ) {
+			return '';
+		}
+
+		return " AND {$column} > -2";
+	}
+
+	/**
+	 * Gets a project, or a `glotpress_project_not_found` error.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $project_id The project ID.
+	 * @return GP_Project|WP_Error The project, or a 404 error.
+	 */
+	protected function get_project_or_error( $project_id ) {
+		$project = (int) $project_id > 0 ? GP::$project->get( (int) $project_id ) : false;
+
+		if ( ! $project ) {
+			return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
+		}
+
+		return $project;
+	}
+
+	/**
+	 * Gets a translation set, or a `glotpress_translation_set_not_found` error.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int $set_id The translation set ID.
+	 * @return GP_Translation_Set|WP_Error The set, or a 404 error.
+	 */
+	protected function get_translation_set_or_error( $set_id ) {
+		$set = (int) $set_id > 0 ? GP::$translation_set->get( (int) $set_id ) : false;
+
+		if ( ! $set ) {
+			return $this->not_found_error( 'translation_set', __( 'Invalid translation set ID.', 'glotpress' ) );
+		}
+
+		return $set;
+	}
+
+	/**
+	 * Builds the project summary embedded in other resources.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Project $project The project.
+	 * @return array The summary: `id`, `name`, `slug`, `path`, `description`,
+	 *               `parent_project_id` (null for top level), `source_url_template`, `active`.
+	 */
+	protected function prepare_project_summary( $project ) {
+		$parent_id = (int) $project->parent_project_id;
+
+		return array(
+			'id'                  => (int) $project->id,
+			'name'                => (string) $project->name,
+			'slug'                => (string) $project->slug,
+			'path'                => (string) $project->path,
+			'description'         => (string) $project->description,
+			'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
+			'source_url_template' => (string) $project->source_url_template,
+			'active'              => (bool) $project->active,
+		);
+	}
+
+	/**
+	 * Validates an uploaded file argument.
+	 *
+	 * The file must be present in the request's file parameters, uploaded without a PHP upload
+	 * error, and readable.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @param string          $field   Optional. The file parameter name.
+	 * @param string          $message Optional. Error message; defaults to a generic one naming the field.
+	 * @return array|WP_Error The `$_FILES`-style entry (`tmp_name`, and usually `name`), or a
+	 *                        `400 rest_invalid_param` error.
+	 */
+	protected function validate_uploaded_file( WP_REST_Request $request, $field = 'file', $message = '' ) {
+		$file_params = $request->get_file_params();
+		$file        = isset( $file_params[ $field ] ) && is_array( $file_params[ $field ] ) ? $file_params[ $field ] : null;
+
+		if (
+			! isset( $file['tmp_name'] ) ||
+			! is_string( $file['tmp_name'] ) ||
+			'' === $file['tmp_name'] ||
+			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
+			! is_readable( $file['tmp_name'] )
+		) {
+			if ( '' === $message ) {
+				$message = sprintf(
+					/* translators: %s: argument name. */
+					__( 'The %s argument is required and must be an uploaded file.', 'glotpress' ),
+					$field
+				);
+			}
+
+			return gp_rest_error( 'rest_invalid_param', $message );
+		}
+
+		return $file;
+	}
+
+	/**
+	 * Writes request text to a temporary file, runs a callback on it and deletes the file.
+	 *
+	 * Imports read from a file, like the legacy upload. The plain temp-file API is used because
+	 * `WP_Filesystem` is not loaded for REST requests and `wp_tempnam()` is admin-only. The file
+	 * is deleted in a `finally` block, so a throwing reader cannot leave it behind.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string   $contents      The file contents.
+	 * @param callable $callback      Receives the file path; its return value is returned.
+	 * @param string   $error_code    Registered error code returned when the file cannot be written.
+	 * @param string   $error_message Message of that error.
+	 * @param string   $prefix        Optional. Temp file name prefix.
+	 * @return mixed|WP_Error The callback's result, or the storage error.
+	 */
+	protected function with_temp_file( $contents, callable $callback, $error_code, $error_message, $prefix = 'gp-import' ) {
+		$file = tempnam( get_temp_dir(), $prefix );
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+		if ( ! $file || false === file_put_contents( $file, (string) $contents ) ) {
+			if ( $file ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
+				unlink( $file );
+			}
+
+			return gp_rest_error( $error_code, $error_message );
+		}
+
+		try {
+			return call_user_func( $callback, $file );
+		} finally {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- wp_delete_file() is an admin-only helper.
+			unlink( $file );
+		}
 	}
 
 	/**
@@ -364,6 +529,24 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 	 */
 	protected function import_format_keys() {
 		return array_values( array_diff( array_keys( GP::$formats ), array( 'php' ) ) );
+	}
+
+	/**
+	 * Turns a path built by `gp_url()` into an absolute URL.
+	 *
+	 * `gp_url()` and friends return a path that already includes the path of `home_url()`, so
+	 * `home_url( $path )` would repeat it in a subdirectory install. Only the scheme and host
+	 * are prefixed.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $path The path, with a leading slash.
+	 * @return string The absolute URL.
+	 */
+	protected function absolute_url( $path ) {
+		$home = wp_parse_url( home_url( '/' ) );
+
+		return $home['scheme'] . '://' . $home['host'] . ( isset( $home['port'] ) ? ':' . $home['port'] : '' ) . $path;
 	}
 
 	/**
@@ -482,8 +665,7 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 		if ( ! is_user_logged_in() ) {
 			return gp_rest_error(
 				'rest_forbidden',
-				__( 'Sorry, you are not allowed to do that.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
+				__( 'Sorry, you are not allowed to do that.', 'glotpress' )
 			);
 		}
 
@@ -506,8 +688,7 @@ abstract class GP_REST_Controller extends WP_REST_Controller {
 		if ( ! is_user_logged_in() ) {
 			return gp_rest_error(
 				'rest_not_logged_in',
-				__( 'You are not currently logged in.', 'glotpress' ),
-				array( 'status' => rest_authorization_required_code() )
+				__( 'You are not currently logged in.', 'glotpress' )
 			);
 		}
 

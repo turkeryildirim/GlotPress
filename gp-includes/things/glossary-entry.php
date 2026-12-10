@@ -363,14 +363,7 @@ class GP_Glossary_Entry extends GP_Thing {
 			}
 
 			// Same identity as an entry added in the editor. Entries without a translation store NULL.
-			$entry_exists = GP::$glossary_entry->find_one(
-				array(
-					'glossary_id'    => $glossary_id,
-					'term'           => $new_glossary_entry->term,
-					'translation'    => '' === (string) $new_glossary_entry->translation ? array( '', null ) : $new_glossary_entry->translation,
-					'part_of_speech' => $new_glossary_entry->part_of_speech,
-				)
-			);
+			$entry_exists = $new_glossary_entry->find_duplicate();
 
 			if ( $entry_exists ) {
 				++$existing;
@@ -435,6 +428,31 @@ class GP_Glossary_Entry extends GP_Thing {
 		}
 
 		return null;
+	}
+
+	/**
+	 * Finds an identical entry, excluding this entry when updating it.
+	 *
+	 * @since 4.2.0
+	 * @return GP_Glossary_Entry|false The matching entry, or false.
+	 */
+	public function find_duplicate() {
+		$entries = GP::$glossary_entry->find_many(
+			array(
+				'glossary_id'    => $this->glossary_id,
+				'term'           => $this->term,
+				'translation'    => '' === (string) $this->translation ? array( '', null ) : $this->translation,
+				'part_of_speech' => $this->part_of_speech,
+			)
+		);
+
+		foreach ( $entries as $entry ) {
+			if ( (int) $entry->id !== (int) $this->id ) {
+				return $entry;
+			}
+		}
+
+		return false;
 	}
 
 	/**

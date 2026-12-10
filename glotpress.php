@@ -29,7 +29,7 @@
  */
 
 define( 'GP_VERSION', '4.1.0' );
-define( 'GP_DB_VERSION', '980' );
+define( 'GP_DB_VERSION', '990' );
 define( 'GP_CACHE_VERSION', '3.0' );
 define( 'GP_ROUTING', true );
 define( 'GP_PLUGIN_FILE', __FILE__ );

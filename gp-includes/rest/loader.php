@@ -2,10 +2,7 @@
 /**
  * GlotPress REST API bootstrap.
  *
- * Registers the controllers on `rest_api_init`. Controllers are loaded inside the callback
- * rather than at plugin bootstrap: GlotPress supports WordPress 4.6, and
- * `WP_REST_Controller` does not exist before 4.7. Loading a class that extends it while the
- * plugin bootstrap runs would be a fatal error on 4.6.
+ * Registers the controllers on the WordPress REST server.
  *
  * @package GlotPress
  * @subpackage REST
@@ -31,7 +28,6 @@ function gp_rest_get_controllers() {
 		'GP_REST_Translations_Controller',
 		'GP_REST_Glossaries_Controller',
 		'GP_REST_Glossary_Entries_Controller',
-		'GP_REST_Meta_Controller',
 		'GP_REST_Settings_Controller',
 		'GP_REST_Permissions_Controller',
 	);
@@ -40,13 +36,15 @@ function gp_rest_get_controllers() {
 /**
  * Loads the REST controllers and registers their routes.
  *
- * Runs on `rest_api_init`, which does not exist before WordPress 4.7, so this function is
- * never called on a WordPress version that lacks the REST infrastructure.
+ * Loads the compatibility code and the base controller before the resource controllers.
  *
  * @since 4.2.0
  */
 function gp_rest_load_controllers() {
 	require_once __DIR__ . '/rest-errors.php';
+	require_once __DIR__ . '/rest-compat.php';
+
+	require_once __DIR__ . '/class-gp-rest-controller-base.php';
 	require_once __DIR__ . '/class-gp-rest-controller.php';
 	require_once __DIR__ . '/class-gp-rest-formats-controller.php';
 	require_once __DIR__ . '/class-gp-rest-locales-controller.php';
@@ -56,7 +54,6 @@ function gp_rest_load_controllers() {
 	require_once __DIR__ . '/class-gp-rest-translations-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossaries-controller.php';
 	require_once __DIR__ . '/class-gp-rest-glossary-entries-controller.php';
-	require_once __DIR__ . '/class-gp-rest-meta-controller.php';
 	require_once __DIR__ . '/class-gp-rest-settings-controller.php';
 	require_once __DIR__ . '/class-gp-rest-permissions-controller.php';
 

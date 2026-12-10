@@ -31,7 +31,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -51,7 +51,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -83,7 +83,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/branch',
 			array(
@@ -97,7 +97,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/import-originals',
 			array(
@@ -111,7 +111,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/import-originals-file',
 			array(
@@ -204,15 +204,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_projects} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$projects = GP::$project->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT * FROM {$wpdb->gp_projects} WHERE 1=1 {$where} ORDER BY path ASC, id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign (LIKE), so
+		// the LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit    = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$projects = GP::$project->many( "SELECT * FROM {$wpdb->gp_projects} WHERE 1=1 {$where} ORDER BY path ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$data = array();
 		foreach ( $projects as $project ) {
@@ -235,10 +230,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function get_item( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $project, $request ) );
@@ -266,15 +261,9 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			$params[ $field ]['default'] = $default;
 		}
 
-		return array(
-			'name' => array(
-				'description'       => __( 'Name of the project.', 'glotpress' ),
-				'type'              => 'string',
-				'required'          => true,
-				'sanitize_callback' => 'rest_sanitize_request_arg',
-				'validate_callback' => 'rest_validate_request_arg',
-			),
-		) + $params;
+		$params['name']['required'] = true;
+
+		return $params;
 	}
 
 	/**
@@ -289,6 +278,12 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 */
 	public function get_content_params() {
 		return array(
+			'name'                => array(
+				'description'       => __( 'Name of the project.', 'glotpress' ),
+				'type'              => 'string',
+				'sanitize_callback' => 'rest_sanitize_request_arg',
+				'validate_callback' => 'rest_validate_request_arg',
+			),
 			'slug'                => array(
 				'description'       => __( 'Slug of the project. Defaults to the sanitized name.', 'glotpress' ),
 				'type'              => 'string',
@@ -423,10 +418,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return $auth;
 		}
 
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $project->id );
@@ -447,10 +442,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return $auth;
 		}
 
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return $this->check_permission( 'delete', 'project', (int) $project->id );
@@ -465,7 +460,13 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function create_item( $request ) {
-		$project = GP::$project->create_and_select( $this->project_args( $request ) );
+		$project = new GP_Project( $this->project_args( $request ) );
+
+		if ( ! $project->validate() ) {
+			return gp_rest_error( 'glotpress_invalid_project', __( 'The project failed validation.', 'glotpress' ) );
+		}
+
+		$project = GP::$project->create_and_select( $project );
 
 		if ( ! $project ) {
 			return gp_rest_error(
@@ -494,10 +495,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function update_item( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$params        = $request->get_params();
@@ -505,7 +506,9 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		$parent        = $has_parent ? $params['parent_project_id'] : null;
 		$new_parent_id = null !== $parent ? (int) $parent : null;
 
-		$parent_changed = $has_parent && $new_parent_id !== (int) $project->parent_project_id;
+		// Null and 0 both mean top level, so a client PATCHing back a top-level project's
+		// `parent_project_id: null` is not a move.
+		$parent_changed = $has_parent && (int) $new_parent_id !== (int) $project->parent_project_id;
 
 		if ( $parent_changed ) {
 			if ( $new_parent_id > 0 ) {
@@ -548,6 +551,11 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			$project->parent_project_id = $new_parent_id;
 		}
 
+		$project->set_fields( $project->fields() );
+		if ( ! $project->validate() ) {
+			return gp_rest_error( 'glotpress_invalid_project', __( 'The project failed validation.', 'glotpress' ) );
+		}
+
 		// Save with no arguments runs GP_Project::after_save(), which recomputes the path.
 		$saved = $project->save();
 
@@ -567,8 +575,8 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	/**
 	 * Deletes a project.
 	 *
-	 * Without `force`, a project that has anything under it — sub-projects, originals, or
-	 * translations through its sets — is refused, and the error names the counts. With
+	 * Without `force`, a project that has sub-projects, originals, or translation sets
+	 * is refused, and the error names the counts. With
 	 * `force`, the deletion cascades like the UI's delete button.
 	 *
 	 * @since 4.2.0
@@ -577,19 +585,19 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function delete_item( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		if ( ! $request->get_param( 'force' ) ) {
 			$counts = $this->deletion_blockers( $project );
 
-			if ( $counts['sub_projects'] || $counts['originals'] || $counts['translations'] ) {
+			if ( $counts['sub_projects'] || $counts['originals'] || $counts['translation_sets'] || $counts['translations'] ) {
 				return gp_rest_error(
 					'glotpress_project_has_children',
-					__( 'The project has sub-projects, originals or translations. Send force=true to delete everything under it.', 'glotpress' ),
+					__( 'The project has sub-projects, originals or translation sets. Send force=true to delete everything under it.', 'glotpress' ),
 					array( 'counts' => $counts )
 				);
 			}
@@ -612,7 +620,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 *
 	 * @param GP_Project $project The project.
-	 * @return array The counts of sub-projects, originals and translations.
+	 * @return array The counts of sub-projects, originals, translation sets and translations.
 	 */
 	protected function deletion_blockers( $project ) {
 		global $wpdb;
@@ -625,6 +633,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			$wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE project_id = %d", $project->id )
 		);
 
+		$translation_sets = (int) $wpdb->get_var(
+			$wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->gp_translation_sets} WHERE project_id = %d", $project->id )
+		);
+
 		$translations = (int) $wpdb->get_var(
 			$wpdb->prepare(
 				"SELECT COUNT(*)
@@ -635,7 +647,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			)
 		);
 
-		return compact( 'sub_projects', 'originals', 'translations' );
+		return compact( 'sub_projects', 'originals', 'translation_sets', 'translations' );
 	}
 
 	/**
@@ -733,10 +745,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return $auth;
 		}
 
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$parent_id = $request->get_param( 'parent_project_id' );
@@ -780,10 +792,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function branch_item( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$data = array(
@@ -903,10 +915,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		$project = $this->get_project( (int) $id );
+		$project = $this->get_project_or_error( (int) $id );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $project->id );
@@ -925,10 +937,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function import_originals( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$format_key = (string) $request->get_param( 'format' );
@@ -936,28 +948,15 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		// The request's file text goes through a temp file, like the legacy import's upload;
 		// WP_Filesystem is not loaded for REST requests.
-		$file = tempnam( get_temp_dir(), 'gp-originals-import' );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		if ( ! $file || false === file_put_contents( $file, (string) $request->get_param( 'content' ) ) ) {
-			if ( $file ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
-				unlink( $file );
-			}
-
-			return gp_rest_error(
-				'glotpress_project_storage_failed',
-				__( 'Error in reading the file!', 'glotpress' )
-			);
-
-		}
-
-		$report = $this->run_originals_import( $project, $file, $format, $format_key );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- wp_delete_file() is an admin-only helper.
-		unlink( $file );
-
-		return $report;
+		return $this->with_temp_file(
+			(string) $request->get_param( 'content' ),
+			function ( $file ) use ( $project, $format, $format_key ) {
+				return $this->run_originals_import( $project, $file, $format, $format_key );
+			},
+			'glotpress_project_storage_failed',
+			__( 'Error in reading the file!', 'glotpress' ),
+			'gp-originals-import'
+		);
 	}
 
 	/**
@@ -969,27 +968,20 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function import_originals_from_file( $request ) {
-		$project = $this->get_project( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->project_not_found();
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
-		$file_params = $request->get_file_params();
-		$file        = isset( $file_params['file'] ) && is_array( $file_params['file'] ) ? $file_params['file'] : null;
+		$file = $this->validate_uploaded_file(
+			$request,
+			'file',
+			__( 'The file argument is required and must be an uploaded originals file.', 'glotpress' )
+		);
 
-		if (
-			! isset( $file['tmp_name'] ) ||
-			! is_string( $file['tmp_name'] ) ||
-			'' === $file['tmp_name'] ||
-			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
-			! is_readable( $file['tmp_name'] )
-		) {
-			return gp_rest_error(
-				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded originals file.', 'glotpress' )
-			);
-
+		if ( is_wp_error( $file ) ) {
+			return $file;
 		}
 
 		// Without the format argument the format is resolved from the file's name, like the
@@ -1093,27 +1085,6 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	}
 
 	/**
-	 * Fetches a project by ID.
-	 *
-	 * `GP_Project::get()` maps ID 0 to the special locale glossary project, which is an
-	 * implementation detail and not addressable through the API.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param int $id The project ID.
-	 * @return GP_Project|false The project, or false when it does not exist.
-	 */
-	protected function get_project( $id ) {
-		if ( $id < 1 ) {
-			return false;
-		}
-
-		$project = GP::$project->get( $id );
-
-		return $project ? $project : false;
-	}
-
-	/**
 	 * Builds the WHERE clause for the collection query.
 	 *
 	 * Every value is escaped for the query it belongs to; the clause is built as a string
@@ -1176,18 +1147,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response The response.
 	 */
 	public function prepare_item_for_response( $item, $request ) {
-		$parent_id = (int) $item->parent_project_id;
-
-		$data = array(
-			'id'                  => (int) $item->id,
-			'name'                => (string) $item->name,
-			'slug'                => (string) $item->slug,
-			'path'                => (string) $item->path,
-			'description'         => (string) $item->description,
-			'parent_project_id'   => $parent_id > 0 ? $parent_id : null,
-			'source_url_template' => (string) $item->source_url_template,
-			'active'              => (bool) $item->active,
-		);
+		$data = $this->prepare_project_summary( $item );
 
 		$response = rest_ensure_response( $data );
 
@@ -1209,20 +1169,6 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		}
 
 		return $response;
-	}
-
-	/**
-	 * Creates the error returned for a project that does not exist.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @return WP_Error The error.
-	 */
-	protected function project_not_found() {
-		return $this->not_found_error(
-			'project',
-			__( 'Invalid project ID.', 'glotpress' )
-		);
 	}
 
 	/**

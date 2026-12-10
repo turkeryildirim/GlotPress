@@ -182,6 +182,24 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * A term (which carries literal percent signs in its LIKE) still lists rows, and the
+	 * total matches the rows. Guards the nested prepare() on WordPress older than 4.8.3.
+	 */
+	public function test_get_items_term_lists_rows_with_a_matching_total() {
+		$project = $this->factory->project->create();
+
+		$this->factory->original->create( array( 'project_id' => $project->id, 'singular' => 'Hello world' ) );
+		$this->factory->original->create( array( 'project_id' => $project->id, 'singular' => 'Hello again' ) );
+		$this->factory->original->create( array( 'project_id' => $project->id, 'singular' => 'Goodbye' ) );
+
+		$response = $this->dispatch( 'GET', '/originals', array( 'project_id' => $project->id, 'term' => 'Hello' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 2, $response->get_data() );
+		$this->assertSame( '2', (string) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/**
 	 * Sad path: LIKE wildcards in term are treated literally.
 	 */
 	public function test_get_items_term_escapes_wildcards() {
@@ -835,6 +853,40 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertStatus( 400, $response );
 		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Sad path: a batch of more than 100 IDs is refused.
+	 */
+	public function test_batch_rejects_more_than_the_maximum_ids() {
+		$project = $this->factory->project->create();
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => range( 1, 101 ),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		$response = $this->dispatch(
+			'POST',
+			'/originals/batch',
+			array(
+				'project_id' => $project->id,
+				'ids'        => range( 1, 100 ),
+				'priority'   => 1,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
 	}
 
 	/**

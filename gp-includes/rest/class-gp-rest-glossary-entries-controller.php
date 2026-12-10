@@ -28,7 +28,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -48,7 +48,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -86,7 +86,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/import',
 			array(
@@ -100,7 +100,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/import-file',
 			array(
@@ -114,7 +114,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/export',
 			array(
@@ -128,7 +128,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/export-file',
 			array(
@@ -245,19 +245,14 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			$where .= $wpdb->prepare( ' AND LOWER(term) = LOWER(%s)', $term );
 		}
 
-		$total = (int) $wpdb->get_var(
-			$wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->gp_glossary_entries} WHERE glossary_id = %d {$where}", $glossary->id ) // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		);
+		$where = $wpdb->prepare( 'glossary_id = %d', $glossary->id ) . $where;
 
-		$entries = GP::$glossary_entry->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT * FROM {$wpdb->gp_glossary_entries} WHERE glossary_id = %d {$where} ORDER BY term ASC, part_of_speech ASC, id ASC LIMIT %d OFFSET %d",
-				$glossary->id,
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_glossary_entries} WHERE {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		// The WHERE clause is already prepared and may hold a literal percent sign, so the
+		// LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit   = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$entries = GP::$glossary_entry->many( "SELECT * FROM {$wpdb->gp_glossary_entries} WHERE {$where} ORDER BY term ASC, part_of_speech ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$data = array();
 		foreach ( $entries as $entry ) {
@@ -287,13 +282,10 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	protected function get_extended_items( $set_id, $term, $pagination, $request ) {
-		$set = $set_id > 0 ? GP::$translation_set->get( $set_id ) : false;
+		$set = $this->get_translation_set_or_error( $set_id );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$project = (int) $set->project_id > 0 ? GP::$project->get( (int) $set->project_id ) : null;
@@ -604,24 +596,7 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			);
 		}
 
-		$duplicate = GP::$glossary_entry->find_one(
-			array(
-				'glossary_id'    => $glossary->id,
-				'term'           => (string) $request->get_param( 'term' ),
-				'translation'    => (string) $request->get_param( 'translation' ),
-				'part_of_speech' => (string) $request->get_param( 'part_of_speech' ),
-			)
-		);
-
-		if ( $duplicate ) {
-			return gp_rest_error(
-				'glotpress_duplicate_glossary_entry',
-				__( 'Identical glossary entry already exists.', 'glotpress' )
-			);
-
-		}
-
-		$entry = GP::$glossary_entry->create_and_select(
+		$entry = new GP_Glossary_Entry(
 			array(
 				'glossary_id'    => $glossary->id,
 				'term'           => (string) $request->get_param( 'term' ),
@@ -632,10 +607,21 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			)
 		);
 
-		if ( ! $entry || ! $entry->validate() ) {
-			if ( $entry ) {
-				$entry->delete();
-			}
+		if ( ! $entry->validate() ) {
+			return gp_rest_error( 'rest_invalid_param', __( 'Invalid glossary entry.', 'glotpress' ) );
+		}
+
+		$duplicate = $entry->find_duplicate();
+		if ( $duplicate ) {
+			return gp_rest_error(
+				'glotpress_duplicate_glossary_entry',
+				__( 'Identical glossary entry already exists.', 'glotpress' )
+			);
+
+		}
+
+		$entry = GP::$glossary_entry->create_and_select( $entry );
+		if ( ! $entry ) {
 
 			return gp_rest_error(
 				'glotpress_glossary_entry_storage_failed',
@@ -679,8 +665,17 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		$entry->last_edited_by = get_current_user_id();
+		$entry->set_fields( $entry->fields() );
 
-		$saved = $entry->validate() ? $entry->save() : false;
+		if ( ! $entry->validate() ) {
+			return gp_rest_error( 'rest_invalid_param', __( 'Invalid glossary entry.', 'glotpress' ) );
+		}
+
+		if ( $entry->find_duplicate() ) {
+			return gp_rest_error( 'glotpress_duplicate_glossary_entry', __( 'Identical glossary entry already exists.', 'glotpress' ) );
+		}
+
+		$saved = $entry->save();
 
 		if ( null === $saved || false === $saved ) {
 			return gp_rest_error(
@@ -820,31 +815,16 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			);
 		}
 
-		// The request's CSV text goes through a temp file, like the legacy import's upload;
-		// WP_Filesystem is not loaded for REST requests and wp_tempnam() is an admin-only
-		// helper, so the plain temp-file API is used.
-		$file = tempnam( get_temp_dir(), 'gp-glossary-import' );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		if ( ! $file || false === file_put_contents( $file, (string) $request->get_param( 'content' ) ) ) {
-			if ( $file ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
-				unlink( $file );
-			}
-
-			return gp_rest_error(
-				'glotpress_glossary_entry_storage_failed',
-				__( 'Error in reading glossary entries!', 'glotpress' )
-			);
-
-		}
-
-		$report = $this->import_from_csv_file( $file, $glossary, $set );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- wp_delete_file() is an admin-only helper.
-		unlink( $file );
-
-		return $report;
+		// The request's CSV text goes through a temp file, like the legacy import's upload.
+		return $this->with_temp_file(
+			(string) $request->get_param( 'content' ),
+			function ( $file ) use ( $glossary, $set ) {
+				return $this->import_from_csv_file( $file, $glossary, $set );
+			},
+			'glotpress_glossary_entry_storage_failed',
+			__( 'Error in reading glossary entries!', 'glotpress' ),
+			'gp-glossary-import'
+		);
 	}
 
 	/**
@@ -874,21 +854,14 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 			);
 		}
 
-		$file_params = $request->get_file_params();
-		$file        = isset( $file_params['file'] ) && is_array( $file_params['file'] ) ? $file_params['file'] : null;
+		$file = $this->validate_uploaded_file(
+			$request,
+			'file',
+			__( 'The file argument is required and must be an uploaded CSV file.', 'glotpress' )
+		);
 
-		if (
-			! isset( $file['tmp_name'] ) ||
-			! is_string( $file['tmp_name'] ) ||
-			'' === $file['tmp_name'] ||
-			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
-			! is_readable( $file['tmp_name'] )
-		) {
-			return gp_rest_error(
-				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded CSV file.', 'glotpress' )
-			);
-
+		if ( is_wp_error( $file ) ) {
+			return $file;
 		}
 
 		return $this->import_from_csv_file( $file['tmp_name'], $glossary, $set );
@@ -1004,20 +977,17 @@ class GP_REST_Glossary_Entries_Controller extends GP_REST_Controller {
 		}
 
 		if ( (int) $set->project_id > 0 ) {
-			$project = GP::$project->get( (int) $set->project_id );
+			$project = $this->get_project_or_error( $set->project_id );
 
-			if ( ! $project ) {
-				return $this->not_found_error(
-					'project',
-					__( 'Invalid project ID.', 'glotpress' )
-				);
+			if ( is_wp_error( $project ) ) {
+				return $project;
 			}
 
-			$url      = home_url( gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), array( 'glossary', '-export' ) ) );
+			$url      = $this->absolute_url( gp_url_join( gp_url_project_locale( $project->path, $set->locale, $set->slug ), array( 'glossary', '-export' ) ) );
 			$filename = sprintf( '%s-%s-glossary.csv', str_replace( '/', '-', $project->path ), $set->locale );
 		} else {
 			// A locale glossary exports through the languages route.
-			$url      = home_url( gp_url( gp_url_join( 'languages', $set->locale, $set->slug, 'glossary', '-export' ) ) );
+			$url      = $this->absolute_url( gp_url( gp_url_join( 'languages', $set->locale, $set->slug, 'glossary', '-export' ) ) );
 			$filename = sprintf( '%s-glossary.csv', $set->locale );
 		}
 

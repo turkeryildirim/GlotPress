@@ -48,7 +48,7 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -68,7 +68,7 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -226,8 +226,8 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 	 * Checks whether the current user may grant a permission.
 	 *
 	 * The gate follows the target: a GlotPress administrator may grant anything; a
-	 * project writer may grant the permissions that target their project, like the legacy
-	 * permissions page; the global `admin` right always requires an administrator.
+	 * project writer may grant validator approve permissions like the legacy permissions
+	 * page; all other permissions require an administrator.
 	 *
 	 * @since 4.2.0
 	 *
@@ -244,7 +244,8 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 		return $this->check_target_permission(
 			(string) $request->get_param( 'action' ),
 			$request->get_param( 'object_type' ),
-			$request->get_param( 'object_id' )
+			$request->get_param( 'object_id' ),
+			true
 		);
 	}
 
@@ -272,81 +273,95 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			);
 		}
 
-		return $this->check_target_permission(
+		$result = $this->check_target_permission(
 			(string) $permission->action,
 			$permission->object_type,
 			$permission->object_id
 		);
+
+		if ( ! is_wp_error( $result ) || $this->can_view_permission( $permission ) ) {
+			return $result;
+		}
+
+		// Permission rows are not public: a caller who could not even list the row learns
+		// nothing about it, so the refusal is the same 404 a missing row gets.
+		return $this->not_found_error(
+			'permission',
+			__( 'Invalid permission ID.', 'glotpress' )
+		);
+	}
+
+	/**
+	 * Checks whether the current user may see a permission row.
+	 *
+	 * Mirrors who `GET /permissions` serves: administrators see every row, and a project
+	 * writer sees the project's own rows and the validator rows granted for it.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Permission $permission The permission.
+	 * @return bool Whether the row is visible to the current user.
+	 */
+	protected function can_view_permission( $permission ) {
+		if ( GP::$permission->current_user_can( 'admin' ) ) {
+			return true;
+		}
+
+		$project_id = 0;
+
+		if ( 'project' === $permission->object_type ) {
+			$project_id = (int) $permission->object_id;
+		} elseif ( GP::$validator_permission->object_type === $permission->object_type && null !== $permission->object_id ) {
+			$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $permission->object_id );
+
+			if ( ctype_digit( $parts[0] ) ) {
+				$project_id = (int) $parts[0];
+			}
+		}
+
+		return $project_id > 0 && GP::$permission->current_user_can( 'write', 'project', $project_id );
 	}
 
 	/**
 	 * Checks the right for one permission's target.
 	 *
-	 * A permission targets a project through its `project` object rows, through the
-	 * project part of a validator's `project|locale|set-slug` object ID, or through the
-	 * project of a translation set — and a project writer may manage those, like the
-	 * legacy permissions page. Anything else, including the global `admin` right and
-	 * object-less permissions, requires a GlotPress administrator.
+	 * Project writers may manage validator approve rows for their projects, as on the
+	 * legacy permissions page. All other permissions require an administrator.
 	 *
 	 * @since 4.2.0
 	 *
 	 * @param string      $action      The permission's action.
 	 * @param string|null $object_type The permission's object type.
 	 * @param string|null $object_id   The permission's object ID.
+	 * @param bool        $creating    Whether creation will validate the complete scope.
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
-	protected function check_target_permission( $action, $object_type, $object_id ) {
-		if ( 'admin' === $action || null === $object_type || null === $object_id ) {
+	protected function check_target_permission( $action, $object_type, $object_id, $creating = false ) {
+		// Administrators can also remove orphaned or malformed existing rows.
+		if ( GP::$permission->current_user_can( 'admin' ) ) {
+			return true;
+		}
+
+		if ( 'approve' !== $action || GP::$validator_permission->object_type !== $object_type || null === $object_id ) {
 			return $this->require_admin();
 		}
 
-		if ( 'project' === $object_type ) {
-			$project = GP::$project->get( (int) $object_id );
+		$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $object_id );
 
-			if ( ! $project ) {
-				return $this->not_found_error(
-					'project',
-					__( 'Invalid project ID.', 'glotpress' )
-				);
-			}
-
-			return $this->check_permission( 'write', 'project', (int) $project->id );
+		if ( ! ctype_digit( $parts[0] ) || (int) $parts[0] < 1 || ( ! $creating && ( 3 !== count( $parts ) || '' === $parts[1] || '' === $parts[2] ) ) ) {
+			return $this->require_admin();
 		}
 
-		if ( GP::$validator_permission->object_type === $object_type ) {
-			$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $object_id );
+		$project = GP::$project->get( (int) $parts[0] );
 
-			if ( ! isset( $parts[0] ) || ! is_numeric( $parts[0] ) ) {
-				return $this->require_admin();
-			}
-
-			$project = GP::$project->get( (int) $parts[0] );
-
-			if ( ! $project ) {
-				return $this->not_found_error(
-					'project',
-					__( 'Invalid project ID.', 'glotpress' )
-				);
-			}
-
-			return $this->check_permission( 'write', 'project', (int) $project->id );
+		if ( ! $project ) {
+			return $this->not_found_error(
+				'project',
+				__( 'Invalid project ID.', 'glotpress' )
+			);
 		}
 
-		if ( 'translation-set' === $object_type ) {
-			$set = GP::$translation_set->get( (int) $object_id );
-
-			if ( ! $set ) {
-				return $this->not_found_error(
-					'translation_set',
-					__( 'Invalid translation set ID.', 'glotpress' )
-				);
-			}
-
-			return $this->check_permission( 'write', 'project', (int) $set->project_id );
-		}
-
-		// Any other object type is plugin territory and stays with administrators.
-		return $this->require_admin();
+		return $this->check_permission( 'write', 'project', (int) $project->id );
 	}
 
 	/**
@@ -384,14 +399,10 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_permissions} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$permissions = GP::$permission->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT * FROM {$wpdb->gp_permissions} WHERE 1=1 {$where} ORDER BY id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign (the validator
+		// LIKE), so the LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit       = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$permissions = GP::$permission->many( "SELECT * FROM {$wpdb->gp_permissions} WHERE 1=1 {$where} ORDER BY id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$data = array();
 		foreach ( $permissions as $permission ) {
@@ -485,6 +496,39 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 				__( 'object_type and object_id must be sent together.', 'glotpress' )
 			);
 
+		}
+
+		// Creation checks target existence; deletion deliberately permits admin cleanup of orphans.
+		if ( 'project' === $object_type && ! GP::$project->get( (int) $object_id ) ) {
+			return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
+		}
+
+		if ( 'translation-set' === $object_type && ! GP::$translation_set->get( (int) $object_id ) ) {
+			return $this->not_found_error( 'translation_set', __( 'Invalid translation set ID.', 'glotpress' ) );
+		}
+
+		if ( 'approve' === $request->get_param( 'action' ) && GP::$validator_permission->object_type === $object_type ) {
+			$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $object_id );
+
+			if ( 3 !== count( $parts ) || ! ctype_digit( $parts[0] ) || (int) $parts[0] < 1 ) {
+				return $this->invalid_param_error( __( 'Invalid validator scope.', 'glotpress' ) );
+			}
+
+			$validator = new GP_Validator_Permission(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'approve',
+					'project_id'  => $parts[0],
+					'locale_slug' => $parts[1],
+					'set_slug'    => $parts[2],
+				)
+			);
+			if ( ! $validator->validate() ) {
+				return $this->invalid_param_error( __( 'Invalid validator scope.', 'glotpress' ) );
+			}
+			if ( ! GP::$project->get( (int) $parts[0] ) ) {
+				return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
+			}
 		}
 
 		$args = array(

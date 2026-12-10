@@ -79,7 +79,6 @@ SCHEMA_NAMES = {
     'glotpress_glossary_entry': 'GlossaryEntry',
     'glotpress_glossary_entry_import_report': 'GlossaryEntryImportReport',
     'glotpress_glossary_entry_export_file': 'GlossaryExportFile',
-    'glotpress_meta': 'MetaMap',
     'glotpress_settings': 'Settings',
     'glotpress_permission': 'Permission',
 }
@@ -135,8 +134,6 @@ SUCCESS = {
     ('/glossary-entries/import-file', 'post'): (200, 'GlossaryEntryImportReport', False),
     ('/glossary-entries/export', 'get'): (200, 'GlossaryEntry', False),
     ('/glossary-entries/export-file', 'get'): (200, 'GlossaryExportFile', False),
-    ('/meta', 'get'): (200, 'MetaMap', False),
-    ('/meta', 'put'): (200, 'MetaValue', False),
     ('/settings', 'get'): (200, 'Settings', False),
     ('/settings', 'patch'): (200, 'Settings', False),
     ('/permissions', 'get'): (200, 'Permission', True),
@@ -194,8 +191,6 @@ OPERATION_IDS = {
     ('/glossary-entries/import-file', 'post'): 'importGlossaryEntriesFile',
     ('/glossary-entries/export', 'get'): 'exportGlossaryEntries',
     ('/glossary-entries/export-file', 'get'): 'getGlossaryExportFile',
-    ('/meta', 'get'): 'getMeta',
-    ('/meta', 'put'): 'putMeta',
     ('/settings', 'get'): 'getSettings',
     ('/settings', 'patch'): 'updateSettings',
     ('/permissions', 'get'): 'listPermissions',
@@ -213,7 +208,6 @@ TAGS = [
     ('/glossaries', 'Glossaries'),
     ('/glossary-entries', 'Glossary entries'),
     ('/permissions', 'Permissions'),
-    ('/meta', 'Meta'),
     ('/settings', 'Settings'),
 ]
 
@@ -233,12 +227,35 @@ AUTHENTICATED_READS = {
     ('/permissions', 'get'),
 }
 
-# The multipart upload endpoints; their `file` argument is not part of the JSON args.
+# The multipart upload endpoints; their `file` argument is not part of the registered args.
+# The last item names where the accepted formats come from: the `format` enum of the JSON
+# import route that is the file endpoint's twin, so a format a plugin registers (or drops)
+# follows into the document, or a literal list when the endpoint has no `format` argument.
 MULTIPART = {
-    '/projects/{id}/import-originals-file': ('file', 'The originals file, multipart.', 'po, mo, android, strings, properties, json, jed1x, ngx, resx'),
-    '/translation-sets/{id}/import-file': ('file', 'The translations file, multipart.', 'po, mo, android, strings, properties, json, jed1x, ngx, resx'),
-    '/glossary-entries/import-file': ('file', 'The glossary CSV file, multipart.', 'csv'),
+    '/projects/{id}/import-originals-file': ('file', 'The originals file, multipart.', ('route', '/projects/{id}/import-originals')),
+    '/translation-sets/{id}/import-file': ('file', 'The translations file, multipart.', ('route', '/translation-sets/{id}/import')),
+    '/glossary-entries/import-file': ('file', 'The glossary CSV file, multipart.', ('literal', 'csv')),
 }
+
+def route_args(template, method):
+    """The registered arguments of one operation, as the live route index reports them."""
+    for route, defn in discovery['routes'].items():
+        if template_of(route) != template:
+            continue
+        for endpoint in defn['endpoints']:
+            if method.upper() in endpoint['methods']:
+                args = endpoint['args']
+                return {} if isinstance(args, list) else args
+    raise SystemExit(f'no route {method.upper()} {template} in the live route index')
+
+def multipart_formats(source):
+    kind, value = source
+    if kind == 'literal':
+        return value
+    formats = route_args(value, 'post').get('format', {}).get('enum')
+    if not formats:
+        raise SystemExit(f'{value} registers no format enum; cannot list the formats of its file twin')
+    return ', '.join(formats)
 
 # ---------------------------------------------------------------------------
 # README extraction: section summaries and error tables
@@ -313,24 +330,27 @@ def to_oas3(node, drop_titles=False):
             if nullable:
                 out['nullable'] = True
         elif rest:
-            # OpenAPI 3.0 has no type unions: fall back to oneOf.
+            # JSON Schema types can overlap (integer is also number).
             out.pop('type', None)
-            out['oneOf'] = [{'type': t} for t in rest]
+            out['anyOf'] = [{'type': t, **({'items': {}} if t == 'array' else {})} for t in rest]
             if nullable:
-                out['nullable'] = True
-    enum = out.get('enum')
-    if enum is not None and out.get('nullable'):
-        out['enum'] = [v for v in enum if v is not None]
+                out['anyOf'].append({'type': 'string', 'nullable': True, 'enum': [None]})
+    properties = node.get('properties')
+    if isinstance(properties, dict):
+        required = set(out.get('required', []))
+        required.update(name for name, prop in properties.items()
+                        if isinstance(prop, dict) and prop.get('required') is True)
+        if required:
+            out['required'] = sorted(required)
     return out
 
 def arg_to_schema(arg):
     """A discovery argument -> an OpenAPI schema object."""
     schema = {}
-    for key in ('type', 'enum', 'minimum', 'maximum', 'default', 'items', 'minItems'):
+    for key in ('type', 'enum', 'minimum', 'maximum', 'default', 'items', 'minItems', 'maxItems', 'properties', 'additionalProperties'):
         if key in arg and arg[key] is not None:
-            schema[key] = to_oas3(arg[key]) if key == 'items' else arg[key]
-    if isinstance(schema.get('type'), list):
-        schema = to_oas3(schema)
+            schema[key] = arg[key]
+    schema = to_oas3(schema)
     if 'description' in arg:
         schema['description'] = arg['description']
     return schema
@@ -366,20 +386,11 @@ component_schemas['Error'] = {
                 'status': {'type': 'integer', 'description': 'The HTTP status the error was served with.'},
                 'params': {'type': 'object', 'description': 'Present for `rest_invalid_param`: the offending arguments, keyed by name.'},
                 'messages': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Present for `glotpress_invalid_translation`: every blocking check message.'},
-                'counts': {'type': 'object', 'description': 'Present for `glotpress_project_has_children`: sub-project, original and translation counts.'},
+                'counts': {'type': 'object', 'description': 'Present for `glotpress_project_has_children`: sub-project, original, translation set and translation counts.'},
             },
         },
     },
     'example': {'code': 'glotpress_project_not_found', 'message': 'Invalid project ID.', 'data': {'status': 404}},
-}
-
-component_schemas['MetaValue'] = {
-    'type': 'object',
-    'description': 'The stored meta value: the sanitized key and the value it was stored under.',
-    'properties': {
-        'key': {'type': 'string'},
-        'value': {'description': 'The scalar that was stored.', 'nullable': True},
-    },
 }
 
 component_schemas['ExportEntry'] = {
@@ -553,6 +564,7 @@ for route, defn in discovery['routes'].items():
             else:
                 if template in MULTIPART:
                     file_name, file_desc, file_formats = MULTIPART[template]
+                    file_formats = multipart_formats(file_formats)
                     props = {file_name: {'type': 'string', 'format': 'binary', 'description': file_desc + ' Formats: ' + file_formats + '.'}}
                     required = [file_name]
                     for name, arg in body_args.items():
@@ -578,7 +590,7 @@ for route, defn in discovery['routes'].items():
                 resp = {'description': 'Success.'}
                 if schema_name:
                     resp['content'] = {'application/json': {'schema': {'$ref': f'#/components/schemas/{schema_name}'}}}
-                    if paginated:
+                    if paginated or key in {('/translation-sets/{id}/export', 'get'), ('/glossary-entries/export', 'get')}:
                         resp['content']['application/json']['schema'] = {
                             'type': 'array', 'items': {'$ref': f'#/components/schemas/{schema_name}'}
                         }
@@ -631,15 +643,15 @@ self-scoped `/settings` pair follows the WordPress convention instead and answer
 
 Success responses are bare objects or arrays. Collections report their totals in
 the `X-WP-Total` and `X-WP-TotalPages` headers and paginate through the RFC 5988
-`Link` header; `per_page` defaults to 10 and is capped at 100. `page` and
-`offset` describe the same thing and cannot be combined.
+`Link` header when the request is paged by `page` (the default; a request that uses
+`offset` gets no `Link` header); `per_page` defaults to 10 and is capped at 100.
+`page` and `offset` describe the same thing and cannot be combined.
 
 Errors use the WordPress error shape: `{ code, message, data: { status } }` with
 stable, `glotpress_`-prefixed codes. Originals with priority -2 (hidden) are
 omitted from collections and answer `404` on item routes for callers who cannot
 write to the project. The `export-file` endpoints return the URL of the legacy
-non-REST download route, which stays alive for them. `GET /meta` is public for
-every readable object: do not store secrets in GlotPress meta."""
+non-REST download route, which stays alive for them."""
 
 spec = {
     'openapi': '3.0.3',
@@ -659,7 +671,6 @@ spec = {
         ('Glossaries', 'Glossaries.'),
         ('Glossary entries', 'Glossary entries, their imports and exports.'),
         ('Permissions', 'GlotPress permission grants.'),
-        ('Meta', 'The object meta map.'),
         ('Settings', 'The calling user\'s editor settings.'),
     ]],
     'security': [{'applicationPassword': []}, {'cookieNonce': []}],
@@ -669,7 +680,7 @@ spec = {
             'applicationPassword': {
                 'type': 'http',
                 'scheme': 'basic',
-                'description': 'A WordPress Application Password of a user with the '
+                'description': 'A WordPress Application Password (available in WordPress 5.6 and later) of a user with the '
                                'matching GlotPress right. Every write endpoint accepts it.',
             },
             'cookieNonce': {
@@ -708,7 +719,7 @@ spec = {
                 'schema': {'type': 'integer'},
             },
             'Link': {
-                'description': 'RFC 5988 pagination links: `first`, `prev`, `next` and `last` where they exist. The URLs keep the request\'s filters. Omitted when the collection was paginated with `offset`.',
+                'description': 'RFC 5988 pagination links: `first`, `prev`, `next` and `last` where they exist. The URLs keep the request\'s filters. Present when the request is paged by `page` (the default) and at least one link applies: a request that uses `offset` gets no `Link` header, and neither does a single-page collection.',
                 'schema': {'type': 'string'},
             },
             'Location': {
@@ -730,7 +741,7 @@ def str_presenter(dumper, data):
 
 Dumper.add_representer(str, str_presenter)
 
-text = yaml.dump(spec, Dumper=Dumper, sort_keys=False, default_flow_style=False, width=100, allow_unicode=True)
+text = yaml.dump(spec, Dumper=Dumper, sort_keys=False, default_flow_style=False, width=1 << 30, allow_unicode=True)
 OUT.write_text('# GlotPress REST API — OpenAPI 3.0.3 contract\n'
                '#\n'
                '# Generated from the live route index, the per-route schemas and\n'

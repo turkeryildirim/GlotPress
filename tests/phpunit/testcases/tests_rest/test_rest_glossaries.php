@@ -576,6 +576,35 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Sad path: an unknown locale answers the code the locale filter answers.
+	 */
+	public function test_post_item_rejects_an_unknown_locale_like_the_filter() {
+		$this->act_as_admin();
+
+		$create = $this->dispatch( 'POST', '/glossaries', array( 'locale' => 'zzz', 'scope' => 'locale' ) );
+		$filter = $this->dispatch( 'GET', '/glossaries', array( 'locale' => 'zzz' ) );
+
+		$this->assertStatus( 400, $create );
+		$this->assertStatus( 400, $filter );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $create );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $filter );
+	}
+
+	/**
+	 * A GlotPress administrator holds every right, the locale glossary's validator right
+	 * included: `GP_Permission::user_can()` grants everything to an `admin` permission.
+	 */
+	public function test_post_item_lets_administrators_create_locale_glossaries() {
+		$this->act_as_admin();
+
+		$this->assertTrue( gp_can_create_locale_glossary( 'de', 'default' ) );
+
+		$response = $this->dispatch( 'POST', '/glossaries', array( 'locale' => 'de', 'scope' => 'locale' ) );
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
 	 * Sad path: a scope without a locale makes no sense.
 	 */
 	public function test_post_item_rejects_a_scope_without_a_locale() {

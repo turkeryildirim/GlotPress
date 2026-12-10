@@ -426,6 +426,119 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Writers cannot grant or revoke other permission types, even on their project.
+	 */
+	public function test_project_writer_cannot_manage_other_permissions() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id ) );
+		$targets = array(
+			array( 'write', 'project', (string) $project->id ),
+			array( 'approve', 'translation-set', (string) $set->id ),
+			array( 'write', 'project|locale|set-slug', $project->id . '|de|default' ),
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		foreach ( $targets as $target ) {
+			$args = array(
+				'user_id'     => $grantee,
+				'action'      => $target[0],
+				'object_type' => $target[1],
+				'object_id'   => $target[2],
+			);
+			$response = $this->dispatch( 'POST', '/permissions', $args );
+			$this->assertStatus( 403, $response );
+			$this->assertErrorCode( 'glotpress_forbidden', $response );
+
+			$permission = GP::$permission->create( $args );
+			$response   = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+			// Rows the writer can list (project rows, validator rows) answer 403; a translation-set
+			// row is invisible to them, so it answers like a missing row.
+			$this->assertStatus( 'translation-set' === $target[1] ? 404 : 403, $response );
+			$this->assertNotFalse( GP::$permission->get( $permission->id ) );
+		}
+	}
+
+	/**
+	 * Inherited project write permission permits validator grants and revocations.
+	 */
+	public function test_inherited_project_writer_manages_validator_permissions() {
+		$parent  = $this->factory->project->create();
+		$project = $this->factory->project->create( array( 'parent_project_id' => $parent->id ) );
+		$grantee = $this->factory->user->create();
+		$this->act_as_writer_of( array( $parent->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'approve',
+				'object_type' => 'project|locale|set-slug',
+				'object_id'   => $project->id . '|de|default',
+			)
+		);
+		$this->assertStatus( 201, $response );
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $response->get_data()['id'] );
+		$this->assertStatus( 204, $response );
+	}
+
+	/**
+	 * A project writer cannot manage validator permissions for another project.
+	 */
+	public function test_project_writer_cannot_manage_other_projects_validators() {
+		$project = $this->factory->project->create();
+		$other   = $this->factory->project->create();
+		$args    = array(
+			'user_id'     => $this->factory->user->create(),
+			'action'      => 'approve',
+			'object_type' => 'project|locale|set-slug',
+			'object_id'   => $other->id . '|de|default',
+		);
+		$permission = GP::$permission->create( $args );
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$this->assertStatus( 403, $this->dispatch( 'POST', '/permissions', $args ) );
+		// Another project's validator row is not visible to this writer: 404, like a missing row.
+		$this->assertStatus( 404, $this->dispatch( 'DELETE', '/permissions/' . $permission->id ) );
+		$this->assertNotFalse( GP::$permission->get( $permission->id ) );
+	}
+
+	/**
+	 * Capability filters can authorize validator permission management.
+	 */
+	public function test_filtered_project_write_manages_validator_permissions() {
+		$project = $this->factory->project->create();
+		$grantee = $this->factory->user->create();
+		wp_set_current_user( $this->factory->user->create() );
+		$filter = static function ( $verdict, $args ) use ( $project ) {
+			if ( 'write' === $args['action'] && 'project' === $args['object_type'] && (int) $project->id === (int) $args['object_id'] ) {
+				return true;
+			}
+			return $verdict;
+		};
+		add_filter( 'gp_pre_can_user', $filter, 10, 2 );
+		try {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id'     => $grantee,
+					'action'      => 'approve',
+					'object_type' => 'project|locale|set-slug',
+					'object_id'   => $project->id . '|de|default',
+				)
+			);
+			$this->assertStatus( 201, $response );
+			$response = $this->dispatch( 'DELETE', '/permissions/' . $response->get_data()['id'] );
+			$this->assertStatus( 204, $response );
+		} finally {
+			remove_filter( 'gp_pre_can_user', $filter, 10 );
+		}
+	}
+
+	/**
 	 * Sad path: a project writer may only grant for their own project.
 	 */
 	public function test_post_item_allows_project_writers_for_their_project_only() {
@@ -542,6 +655,112 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Creation requires known project and translation set targets, even for admins.
+	 */
+	public function test_post_item_rejects_missing_known_targets() {
+		$this->act_as_admin();
+		$user_id = $this->factory->user->create();
+		foreach ( array( 'project' => 'project', 'translation-set' => 'translation_set' ) as $type => $resource ) {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'write',
+					'object_type' => $type,
+					'object_id'   => '999999',
+				)
+			);
+			$this->assertStatus( 404, $response );
+			$this->assertErrorCode( 'glotpress_' . $resource . '_not_found', $response );
+		}
+	}
+
+	/**
+	 * Missing target checks do not disclose resources to unauthorized writers.
+	 */
+	public function test_post_item_authorizes_before_checking_known_targets() {
+		$project = $this->factory->project->create();
+		$this->act_as_writer_of( array( $project->id ) );
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $this->factory->user->create(),
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => '999999',
+			)
+		);
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Validator scopes are validated before creation and require an existing project.
+	 */
+	public function test_post_item_validates_validator_scope() {
+		$this->act_as_admin();
+		$project = $this->factory->project->create();
+		$args    = array(
+			'user_id'     => $this->factory->user->create(),
+			'action'      => 'approve',
+			'object_type' => 'project|locale|set-slug',
+		);
+		foreach ( array( '', 'abc|de|default', '0|de|default', $project->id . '|de', $project->id . '||default', $project->id . '|de|', $project->id . '|de|default|extra' ) as $scope ) {
+			$args['object_id'] = $scope;
+			$response          = $this->dispatch( 'POST', '/permissions', $args );
+			$this->assertStatus( 400, $response );
+			$this->assertErrorCode( 'rest_invalid_param', $response );
+		}
+		$args['object_id'] = '999999|de|default';
+		$response          = $this->dispatch( 'POST', '/permissions', $args );
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_project_not_found', $response );
+	}
+
+	/**
+	 * A project writer receives validation errors after the project write check.
+	 */
+	public function test_project_writer_receives_invalid_validator_scope_error() {
+		$project = $this->factory->project->create();
+		$this->act_as_writer_of( array( $project->id ) );
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $this->factory->user->create(),
+				'action'      => 'approve',
+				'object_type' => 'project|locale|set-slug',
+				'object_id'   => $project->id . '|de|',
+			)
+		);
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * Administrators can remove old rows even if their target no longer exists.
+	 */
+	public function test_delete_item_allows_admin_to_remove_orphaned_permissions() {
+		$this->act_as_admin();
+		$user_id = $this->factory->user->create();
+		foreach ( array( 'project' => '999999', 'translation-set' => '999999', 'project|locale|set-slug' => '999999|de|default' ) as $type => $id ) {
+			$permission = GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'approve',
+					'object_type' => $type,
+					'object_id'   => $id,
+				)
+			);
+			$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+			$this->assertStatus( 204, $response );
+			$this->assertFalse( GP::$permission->get( $permission->id ) );
+		}
+	}
+
+	/**
 	 * Sad path: the required arguments must be sent.
 	 */
 	public function test_post_item_rejects_missing_arguments() {
@@ -644,8 +863,95 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 
 		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
 
+		// The row is not visible to this caller, so the answer matches a missing row.
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_permission_not_found', $response );
+		$this->assertNotFalse( GP::$permission->get( $permission->id ) );
+	}
+
+	/**
+	 * Sad path: a caller who can see the row (a project writer, for a project row of their
+	 * project) still gets the real 403 when they may not delete it.
+	 */
+	public function test_delete_item_forbids_a_visible_row_the_caller_may_not_delete() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+
+		$permission = GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+
 		$this->assertStatus( 403, $response );
 		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	/**
+	 * Sad path: an existing row and a missing row are indistinguishable to a caller who
+	 * cannot see permission rows.
+	 */
+	public function test_delete_item_existing_and_missing_rows_look_the_same() {
+		$permission = GP::$permission->create(
+			array(
+				'user_id' => $this->factory->user->create(),
+				'action'  => 'admin',
+			)
+		);
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$existing = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
+		$missing  = $this->dispatch( 'DELETE', '/permissions/999999' );
+
+		$this->assertStatus( 404, $existing );
+		$this->assertSame( $missing->get_status(), $existing->get_status() );
+		$this->assertSame( $missing->get_data(), $existing->get_data() );
+	}
+
+	/**
+	 * Sad path: page and offset together are refused.
+	 */
+	public function test_get_items_rejects_page_and_offset_together() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'page' => 1, 'offset' => 1 ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'glotpress_invalid_pagination', $response );
+	}
+
+	/**
+	 * The project filter's validator LIKE still lists rows, and the total matches the rows.
+	 * Guards the nested prepare() on WordPress older than 4.8.3.
+	 */
+	public function test_get_items_project_filter_lists_rows_with_a_matching_total() {
+		$project = $this->factory->project->create();
+
+		GP::$validator_permission->create(
+			array(
+				'user_id'     => $this->factory->user->create(),
+				'action'      => 'approve',
+				'project_id'  => $project->id,
+				'locale_slug' => 'de',
+				'set_slug'    => 'default',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'project_id' => $project->id ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 1, $response->get_data() );
+		$this->assertSame( '1', (string) $response->get_headers()['X-WP-Total'] );
 	}
 
 	/**
@@ -666,8 +972,8 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 
 		$response = $this->dispatch( 'DELETE', '/permissions/' . $permission->id );
 
-		$this->assertStatus( 403, $response );
-		$this->assertErrorCode( 'glotpress_forbidden', $response );
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_permission_not_found', $response );
 	}
 
 	/**

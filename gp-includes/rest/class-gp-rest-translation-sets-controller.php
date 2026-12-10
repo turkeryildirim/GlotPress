@@ -28,7 +28,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -48,7 +48,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/batch',
 			array(
@@ -62,7 +62,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -100,7 +100,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/import',
 			array(
@@ -114,7 +114,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/import-file',
 			array(
@@ -128,7 +128,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/export',
 			array(
@@ -142,7 +142,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/export-file',
 			array(
@@ -217,14 +217,12 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_translation_sets} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$sets = GP::$translation_set->many(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT * FROM {$wpdb->gp_translation_sets} WHERE 1=1 {$where} ORDER BY project_id ASC, name ASC, id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The WHERE clause is already prepared and may hold a literal percent sign, so the
+		// LIMIT and OFFSET are appended as integers instead of preparing the query again.
+		$limit = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+		$sets  = GP::$translation_set->many( "SELECT * FROM {$wpdb->gp_translation_sets} WHERE 1=1 {$where} ORDER BY project_id ASC, name ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		$this->prime_last_modified( $sets );
 
 		$data = array();
 		foreach ( $sets as $set ) {
@@ -239,6 +237,48 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	}
 
 	/**
+	 * Loads the last-modified dates of a page of sets with one query.
+	 *
+	 * `GP_Translation::last_modified()` runs one query per set and caches the answer; this
+	 * fills the same cache — the newest `date_modified` of the set's current translations,
+	 * an empty string when it has none — so the per-row calls that follow are cache hits.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set[] $sets The sets of the page.
+	 */
+	protected function prime_last_modified( $sets ) {
+		global $wpdb;
+
+		$ids = array();
+		foreach ( $sets as $set ) {
+			if ( false === wp_cache_get( $set->id, 'translation_set_last_modified' ) ) {
+				$ids[] = (int) $set->id;
+			}
+		}
+
+		if ( ! $ids ) {
+			return;
+		}
+
+		$id_list = implode( ',', array_map( 'absint', $ids ) );
+
+		$rows = $wpdb->get_results(
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+			"SELECT translation_set_id, MAX(date_modified) AS last_modified FROM {$wpdb->gp_translations} WHERE status = 'current' AND translation_set_id IN ({$id_list}) GROUP BY translation_set_id"
+		);
+
+		$found = array();
+		foreach ( (array) $rows as $row ) {
+			$found[ (int) $row->translation_set_id ] = (string) $row->last_modified;
+		}
+
+		foreach ( $ids as $id ) {
+			wp_cache_set( $id, isset( $found[ $id ] ) ? $found[ $id ] : '', 'translation_set_last_modified' );
+		}
+	}
+
+	/**
 	 * Returns a single translation set.
 	 *
 	 * @since 4.2.0
@@ -247,28 +287,13 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function get_item( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
-	}
-
-	/**
-	 * Fetches a translation set by ID.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param int $id The set ID.
-	 * @return GP_Translation_Set|false The set, or false when it does not exist.
-	 */
-	protected function get_set( $id ) {
-		return $id > 0 ? GP::$translation_set->get( $id ) : false;
 	}
 
 	/**
@@ -293,7 +318,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				'type'              => 'string',
 				'required'          => true,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
-				'validate_callback' => array( $this, 'validate_locale' ),
+				'validate_callback' => 'rest_validate_request_arg',
 			),
 			'name'       => array(
 				'description'       => __( 'Name of the set. Defaults to the locale\'s English name.', 'glotpress' ),
@@ -365,11 +390,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		if ( ! GP::$project->get( (int) $project_id ) ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		$project = $this->get_project_or_error( $project_id );
+
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $project_id );
@@ -392,13 +416,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return $auth;
 		}
 
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $set->project_id );
@@ -419,13 +440,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return $auth;
 		}
 
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		return $this->check_permission( 'delete', 'project', (int) $set->project_id );
@@ -443,35 +461,41 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function create_item( $request ) {
-		$project = GP::$project->get( (int) $request->get_param( 'project_id' ) );
+		// Checked here, not in the argument's validate_callback, which core would wrap in
+		// `rest_invalid_param`; the filter answers the same `glotpress_invalid_locale`.
+		$locale = GP_Locales::by_slug( (string) $request->get_param( 'locale' ) );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( ! $locale ) {
+			return $this->invalid_locale_error();
 		}
 
-		$locale = GP_Locales::by_slug( (string) $request->get_param( 'locale' ) );
-		$slug   = (string) $request->get_param( 'slug' );
-		$name   = (string) $request->get_param( 'name' );
+		$project = $this->get_project_or_error( $request->get_param( 'project_id' ) );
 
-		if ( GP::$translation_set->by_project_id_slug_and_locale( $project->id, $slug, $locale->slug ) ) {
+		if ( is_wp_error( $project ) ) {
+			return $project;
+		}
+
+		$set = new GP_Translation_Set(
+			array(
+				'project_id' => $project->id,
+				'locale'     => $locale->slug,
+				'slug'       => (string) $request->get_param( 'slug' ),
+				'name'       => (string) $request->get_param( 'name' ),
+			)
+		);
+
+		if ( ! $set->validate() ) {
+			return gp_rest_error( 'rest_invalid_param', __( 'Invalid translation set.', 'glotpress' ) );
+		}
+
+		if ( GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale ) ) {
 			return gp_rest_error(
 				'glotpress_duplicate_translation_set',
 				__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
 			);
-
 		}
 
-		$set = GP::$translation_set->create_and_select(
-			array(
-				'project_id' => $project->id,
-				'locale'     => $locale->slug,
-				'slug'       => $slug,
-				'name'       => '' === $name ? $locale->english_name : $name,
-			)
-		);
+		$set = GP::$translation_set->create_and_select( $set );
 
 		if ( ! $set ) {
 			return gp_rest_error(
@@ -575,11 +599,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		if ( ! GP::$project->get( (int) $project_id ) ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		$project = $this->get_project_or_error( $project_id );
+
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $project_id );
@@ -598,13 +621,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function batch_items( $request ) {
-		$project = GP::$project->get( (int) $request->get_param( 'project_id' ) );
+		$project = $this->get_project_or_error( $request->get_param( 'project_id' ) );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$use_locales = null !== $request->get_param( 'locales' );
@@ -671,10 +691,25 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				continue;
 			}
 
-			$result['name'] = null === $entry['name'] ? $locale->english_name : $entry['name'];
+			$candidate      = new GP_Translation_Set(
+				array(
+					'project_id' => $project->id,
+					'locale'     => $locale->slug,
+					'slug'       => $entry['slug'],
+					'name'       => null === $entry['name'] ? '' : $entry['name'],
+				)
+			);
+			$result['slug'] = $candidate->slug;
+			$result['name'] = $candidate->name;
+
+			if ( ! $candidate->validate() ) {
+				$result['result'] = 'error';
+				$results[]        = $result;
+				continue;
+			}
 
 			// A repeated request entry, or a set that already exists, is reported and skipped.
-			$pair = $locale->slug . '|' . $entry['slug'];
+			$pair = $candidate->locale . '|' . $candidate->slug;
 
 			if ( isset( $seen[ $pair ] ) ) {
 				$result['result'] = 'exists';
@@ -688,7 +723,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				continue;
 			}
 
-			$existing = GP::$translation_set->by_project_id_slug_and_locale( $project->id, $entry['slug'], $locale->slug );
+			$existing = GP::$translation_set->by_project_id_slug_and_locale( $project->id, $candidate->slug, $candidate->locale );
 
 			if ( $existing ) {
 				$seen[ $pair ]    = (int) $existing->id;
@@ -705,14 +740,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				continue;
 			}
 
-			$set = GP::$translation_set->create(
-				array(
-					'project_id' => $project->id,
-					'locale'     => $locale->slug,
-					'slug'       => $entry['slug'],
-					'name'       => $result['name'],
-				)
-			);
+			$set = GP::$translation_set->create( $candidate );
 
 			if ( ! $set ) {
 				$result['result'] = 'error';
@@ -744,19 +772,28 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function update_item( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
-		$slug = $request->get_param( 'slug' );
+		$original_slug = $set->slug;
+		$fields        = array( 'locale' => $set->locale );
+		foreach ( array( 'name', 'slug' ) as $field ) {
+			$value = $request->get_param( $field );
+			if ( null !== $value ) {
+				$fields[ $field ] = $value;
+			}
+		}
+		$set->set_fields( $fields );
 
-		if ( null !== $slug && (string) $slug !== (string) $set->slug ) {
-			$duplicate = GP::$translation_set->by_project_id_slug_and_locale( (int) $set->project_id, (string) $slug, (string) $set->locale );
+		if ( ! $set->validate() ) {
+			return gp_rest_error( 'rest_invalid_param', __( 'Invalid translation set.', 'glotpress' ) );
+		}
+
+		if ( $original_slug !== $set->slug ) {
+			$duplicate = GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale );
 
 			if ( $duplicate && (int) $duplicate->id !== (int) $set->id ) {
 				return gp_rest_error(
@@ -767,15 +804,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			}
 		}
 
-		if ( null !== $request->get_param( 'name' ) ) {
-			$set->name = (string) $request->get_param( 'name' );
-		}
-
-		if ( null !== $slug ) {
-			$set->slug = (string) $slug;
-		}
-
-		$saved = $set->validate() ? $set->save() : false;
+		$saved = $set->save();
 
 		if ( null === $saved || false === $saved ) {
 			return gp_rest_error(
@@ -797,13 +826,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function delete_item( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		if ( ! $set->delete() ) {
@@ -965,13 +991,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		$set = $this->get_set( (int) $id );
+		$set = $this->get_translation_set_or_error( $id );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$can_import_current = GP::$permission->current_user_can( 'approve', 'translation-set', (int) $set->id );
@@ -1006,42 +1029,25 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function import_items( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$format_key = (string) $request->get_param( 'format' );
 		$format     = gp_array_get( GP::$formats, $format_key, null );
 
-		// The request's file text goes through a temp file, like the legacy import's upload;
-		// WP_Filesystem is not loaded for REST requests.
-		$file = tempnam( get_temp_dir(), 'gp-translations-import' );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
-		if ( ! $file || false === file_put_contents( $file, (string) $request->get_param( 'content' ) ) ) {
-			if ( $file ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink
-				unlink( $file );
-			}
-
-			return gp_rest_error(
-				'glotpress_translation_set_storage_failed',
-				__( 'Error in reading the file!', 'glotpress' )
-			);
-
-		}
-
-		$report = $this->import_from_file( $set, $file, $format, $format_key, (string) $request->get_param( 'status' ) );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- wp_delete_file() is an admin-only helper.
-		unlink( $file );
-
-		return $report;
+		// The request's file text goes through a temp file, like the legacy import's upload.
+		return $this->with_temp_file(
+			(string) $request->get_param( 'content' ),
+			function ( $file ) use ( $set, $format, $format_key, $request ) {
+				return $this->import_from_file( $set, $file, $format, $format_key, (string) $request->get_param( 'status' ) );
+			},
+			'glotpress_translation_set_storage_failed',
+			__( 'Error in reading the file!', 'glotpress' ),
+			'gp-translations-import'
+		);
 	}
 
 	/**
@@ -1053,30 +1059,20 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function import_items_from_file( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
-		$file_params = $request->get_file_params();
-		$file        = isset( $file_params['file'] ) && is_array( $file_params['file'] ) ? $file_params['file'] : null;
+		$file = $this->validate_uploaded_file(
+			$request,
+			'file',
+			__( 'The file argument is required and must be an uploaded translations file.', 'glotpress' )
+		);
 
-		if (
-			! isset( $file['tmp_name'] ) ||
-			! is_string( $file['tmp_name'] ) ||
-			'' === $file['tmp_name'] ||
-			( isset( $file['error'] ) && UPLOAD_ERR_OK !== $file['error'] ) ||
-			! is_readable( $file['tmp_name'] )
-		) {
-			return gp_rest_error(
-				'rest_invalid_param',
-				__( 'The file argument is required and must be an uploaded translations file.', 'glotpress' )
-			);
-
+		if ( is_wp_error( $file ) ) {
+			return $file;
 		}
 
 		// Without the format argument the format is resolved from the file's name, like the
@@ -1110,13 +1106,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	protected function import_from_file( $set, $file, $format, $format_key, $status ) {
-		$project = GP::$project->get( (int) $set->project_id );
+		$project = $this->get_project_or_error( $set->project_id );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$translations = $format->read_translations_from_file( $file, $project );
@@ -1161,22 +1154,16 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function export_items( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
-		$project = GP::$project->get( (int) $set->project_id );
+		$project = $this->get_project_or_error( $set->project_id );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$entries = GP::$translation->for_export(
@@ -1215,22 +1202,16 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function export_file_item( $request ) {
-		$set = $this->get_set( (int) $request->get_param( 'id' ) );
+		$set = $this->get_translation_set_or_error( $request->get_param( 'id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
-		$project = GP::$project->get( (int) $set->project_id );
+		$project = $this->get_project_or_error( $set->project_id );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$locale = GP_Locales::by_slug( $set->locale );
@@ -1262,7 +1243,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		/** This filter is documented in gp-includes/routes/translation.php. */
 		$filename = apply_filters( 'gp_export_translations_filename', $filename, $format, $locale, $project, $set );
 
-		$url = home_url( gp_url_project_locale( $project->path, $set->locale, $set->slug . '/export-translations' ) );
+		$url = $this->absolute_url( gp_url_project_locale( $project->path, $set->locale, $set->slug . '/export-translations' ) );
 		$url = add_query_arg( 'format', rawurlencode( $format_key ), $url );
 
 		return $this->export_file_response( $url, $format_key, $filename );

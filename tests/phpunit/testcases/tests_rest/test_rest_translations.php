@@ -855,6 +855,36 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Extra forms cannot be silently stored outside the locale's plural count.
+	 */
+	public function test_post_item_rejects_excess_plural_forms() {
+		list( $project, $set ) = $this->write_set( 'de' );
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'One file',
+				'plural'     => 'Many files',
+				'status'     => '+active',
+			)
+		);
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Eine Datei', 'Viele Dateien', 'Extra' ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertEmpty( GP::$translation->find_many( array( 'original_id' => $original->id ) ) );
+	}
+
+	/**
 	 * A validator may submit straight to current, superseding the previous one.
 	 */
 	public function test_post_item_allows_a_validator_to_store_current() {
@@ -2248,13 +2278,76 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		)->get_data();
 
 		$this->assertSame( 'out_of_scope', $data['results'][0]['result'] );
+		$this->assertSame( $other_original->id . '-' . $other->id, $data['results'][0]['row_id'] );
 		$this->assertSame( 'waiting', GP::$translation->get( $other->id )->status );
+	}
+
+	/**
+	 * Cross-project visibility is checked against the original's own project.
+	 */
+	public function test_batch_cross_project_visibility() {
+		list( $project, $set ) = $this->write_set();
+		list( $other_project, $other_set ) = $this->write_set( 'fr' );
+		$hidden = $this->factory->original->create(
+			array(
+				'project_id' => $other_project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+		$visible = $this->factory->original->create(
+			array(
+				'project_id' => $other_project->id,
+				'singular'   => 'Public',
+				'status'     => '+active',
+			)
+		);
+		$hidden_translation  = $this->translation_of( $other_set, $hidden, array( 'status' => 'waiting' ) );
+		$visible_translation = $this->translation_of( $other_set, $visible, array( 'status' => 'waiting' ) );
+		$user_id             = $this->act_as_validator( $set );
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => $project->id,
+			)
+		);
+
+		$status = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => array( $hidden_translation->id ),
+			)
+		)->get_data();
+		$this->assertSame( array( 'input' => (string) $hidden_translation->id, 'id' => (int) $hidden_translation->id, 'result' => 'not_found' ), $status['results'][0] );
+
+		$copy = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'copy-original',
+				'ids'                => array( $hidden->id . '-', $hidden_translation->id, $visible->id . '-', $visible_translation->id ),
+			)
+		)->get_data();
+		$this->assertSame( array( 'input' => $hidden->id . '-', 'result' => 'not_found' ), $copy['results'][0] );
+		$this->assertSame( array( 'input' => (string) $hidden_translation->id, 'result' => 'not_found' ), $copy['results'][1] );
+		$this->assertSame( 'out_of_scope', $copy['results'][2]['result'] );
+		$this->assertSame( $visible->id . '-', $copy['results'][2]['row_id'] );
+		$this->assertSame( 'out_of_scope', $copy['results'][3]['result'] );
+		$this->assertSame( 'waiting', GP::$translation->get( $hidden_translation->id )->status );
+		$this->assertSame( 'waiting', GP::$translation->get( $visible_translation->id )->status );
 	}
 
 	/**
 	 * Translations of hidden originals stay out of scope for non-writers.
 	 */
-	public function test_batch_reports_hidden_translations_as_out_of_scope() {
+	public function test_batch_reports_hidden_translations_as_not_found() {
 		list( $project, $set ) = $this->write_set();
 		$original = $this->factory->original->create(
 			array(
@@ -2279,7 +2372,41 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 			)
 		)->get_data();
 
-		$this->assertSame( 'out_of_scope', $data['results'][0]['result'] );
+		$this->assertSame( 'not_found', $data['results'][0]['result'] );
+		$this->assertArrayNotHasKey( 'row_id', $data['results'][0] );
+		$this->assertArrayNotHasKey( 'status', $data['results'][0] );
+		$this->assertSame( 'waiting', GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * Copying a hidden original reveals neither its row nor its translation state.
+	 */
+	public function test_batch_copy_hidden_original_is_not_found() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'singular'   => 'Internal',
+				'status'     => '+active',
+				'priority'   => -2,
+			)
+		);
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting' ) );
+		$this->act_as_validator( $set );
+
+		$data = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'copy-original',
+				'ids'                => array( $original->id . '-', $translation->id ),
+			)
+		)->get_data();
+
+		$this->assertSame( array( 'input' => $original->id . '-', 'result' => 'not_found' ), $data['results'][0] );
+		$this->assertSame( array( 'input' => (string) $translation->id, 'result' => 'not_found' ), $data['results'][1] );
+		$this->assertSame( 'waiting', GP::$translation->get( $translation->id )->status );
 	}
 
 	/**
@@ -3068,5 +3195,493 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		}
 
 		$this->assertSame( GP_REST_Translations_Controller::STRINGS_FILTERS, $data['endpoints'][0]['args']['filter']['enum'] );
+	}
+
+	/**
+	 * Creates an active original in a project.
+	 *
+	 * @param GP_Project $project The project.
+	 * @param array      $args    Extra arguments.
+	 * @return GP_Original The original.
+	 */
+	private function original_in( $project, $args = array() ) {
+		return $this->factory->original->create(
+			$args + array(
+				'project_id' => $project->id,
+				'singular'   => 'Source ' . rand_str(),
+				'status'     => '+active',
+			)
+		);
+	}
+
+	/**
+	 * Returns the targets of a Link header keyed by relation.
+	 *
+	 * @param string $link The Link header.
+	 * @return string[] URLs by `rel`.
+	 */
+	private function parse_link_header( $link ) {
+		preg_match_all( '/<([^>]+)>;\s*rel="(\w+)"/', $link, $matches, PREG_SET_ORDER );
+
+		$urls = array();
+		foreach ( $matches as $match ) {
+			$urls[ $match[2] ] = $match[1];
+		}
+
+		return $urls;
+	}
+
+	/**
+	 * The collection with a term filter returns the rows together with the matching total,
+	 * which guards the LIMIT/OFFSET query against re-preparing the LIKE fragment.
+	 */
+	public function test_get_items_term_filter_returns_rows_with_a_matching_total() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$this->make_translation( $set, array( 'translation_0' => 'Hallo Welt' ) );
+		$this->make_translation( $set, array( 'translation_0' => 'Hallo Erde' ) );
+		$this->make_translation( $set, array( 'translation_0' => 'Tschuess' ) );
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'term'               => 'Hallo',
+			)
+		);
+		$headers  = $response->get_headers();
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 2, $response->get_data() );
+		$this->assertSame( 2, (int) $headers['X-WP-Total'] );
+	}
+
+	/**
+	 * Every user summary has exactly these keys.
+	 *
+	 * @return string[] The keys.
+	 */
+	private function user_summary_keys() {
+		return array( 'id', 'user_login', 'display_name', 'user_nicename' );
+	}
+
+	/**
+	 * The user summary key set is pinned on every endpoint that serialises a user.
+	 */
+	public function test_user_summary_keys_are_pinned_on_every_endpoint() {
+		$expected = $this->user_summary_keys();
+
+		list( $project, $set ) = $this->write_set();
+		$author                = $this->factory->user->create();
+
+		$original = $this->original_in( $project );
+		$existing = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'user_id' => $author ) );
+
+		// Item GET.
+		$item = $this->dispatch( 'GET', '/translations/' . $existing->id )->get_data();
+		$this->assertSame( $expected, array_keys( $item['user'] ) );
+
+		// Collection GET.
+		$items = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $set->id ) )->get_data();
+		$this->assertSame( $expected, array_keys( $items[0]['user'] ) );
+
+		// Project strings rows.
+		$rows = $this->dispatch( 'GET', '/projects/' . $project->id . '/strings', array( 'locale' => 'de', 'filter' => 'waiting' ) )->get_data();
+		$this->assertSame( $expected, array_keys( $rows[0]['user'] ) );
+
+		// POST response.
+		$other = $this->original_in( $project );
+		wp_set_current_user( $author );
+		$created = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $other->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo' ),
+			)
+		);
+		$this->assertStatus( 201, $created );
+		$this->assertSame( $expected, array_keys( $created->get_data()['user'] ) );
+
+		// PATCH response, with a last-modified user set by the validator.
+		$this->act_as_validator( $set );
+		$patched = $this->dispatch( 'PATCH', '/translations/' . $existing->id, array( 'status' => 'current' ) );
+		$this->assertStatus( 200, $patched );
+		$this->assertSame( $expected, array_keys( $patched->get_data()['user'] ) );
+		$this->assertSame( $expected, array_keys( $patched->get_data()['user_last_modified'] ) );
+	}
+
+	/**
+	 * Serialising a collection loads its authors with one users query, not one per row.
+	 */
+	public function test_get_items_warms_the_user_cache_for_the_collection() {
+		global $wpdb;
+
+		$set   = $this->factory->translation_set->create_with_project_and_locale();
+		$users = array();
+
+		for ( $i = 0; $i < 3; $i++ ) {
+			$users[] = $this->factory->user->create();
+			$this->make_translation( $set, array( 'user_id' => $users[ $i ] ) );
+		}
+
+		foreach ( $users as $user_id ) {
+			clean_user_cache( $user_id );
+		}
+
+		$queries = 0;
+		$counter = function ( $query ) use ( &$queries, $wpdb ) {
+			if ( false !== strpos( $query, "FROM {$wpdb->users}" ) ) {
+				++$queries;
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $counter );
+		$response = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $set->id ) );
+		remove_filter( 'query', $counter );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 3, $response->get_data() );
+		$this->assertLessThanOrEqual( 1, $queries );
+	}
+
+	/**
+	 * The pagination links keep the value of every filter, on each relation.
+	 */
+	public function test_get_items_link_header_preserves_filter_values() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->make_translation( $set, array( 'status' => 'current', 'translation_0' => 'Hallo ' . $i ) );
+		}
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'status'             => 'current',
+				'term'               => 'Hallo',
+				'per_page'           => 1,
+				'page'               => 2,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+
+		$urls = $this->parse_link_header( $response->get_headers()['Link'] );
+
+		$this->assertSame( array( 'first', 'prev', 'next', 'last' ), array_values( array_intersect( array( 'first', 'prev', 'next', 'last' ), array_keys( $urls ) ) ) );
+
+		foreach ( $urls as $rel => $url ) {
+			$query = array();
+			wp_parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $query );
+
+			$this->assertSame( 'current', $query['status'], "status is kept in $rel" );
+			$this->assertSame( 'Hallo', $query['term'], "term is kept in $rel" );
+			$this->assertSame( (string) $set->id, (string) $query['translation_set_id'], "set is kept in $rel" );
+		}
+	}
+
+	/**
+	 * Offset pagination sends no Link header.
+	 */
+	public function test_get_items_offset_pagination_sends_no_link_header() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		for ( $i = 0; $i < 3; $i++ ) {
+			$this->make_translation( $set );
+		}
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'per_page'           => 1,
+				'offset'             => 1,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertArrayNotHasKey( 'Link', $response->get_headers() );
+		$this->assertArrayHasKey( 'X-WP-Total', $response->get_headers() );
+	}
+
+	/**
+	 * The project strings Link header keeps the filter values too.
+	 */
+	public function test_get_project_strings_link_header_preserves_filter_values() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$this->string_unit( $dev, 'waiting' );
+		$this->string_unit( $stable, 'waiting' );
+
+		$response = $this->dispatch(
+			'GET',
+			'/projects/' . $plugin->id . '/strings',
+			array(
+				'locale'   => 'de',
+				'filter'   => 'waiting',
+				'per_page' => 1,
+			)
+		);
+
+		$urls = $this->parse_link_header( $response->get_headers()['Link'] );
+
+		$this->assertArrayHasKey( 'next', $urls );
+
+		$query = array();
+		wp_parse_str( (string) wp_parse_url( $urls['next'], PHP_URL_QUERY ), $query );
+
+		$this->assertSame( 'waiting', $query['filter'] );
+		$this->assertSame( 'de', $query['locale'] );
+	}
+
+	/**
+	 * A row without a translation has no self link, since there is nothing to address.
+	 */
+	public function test_get_project_strings_untranslated_rows_have_no_self_link() {
+		list( $plugin, $dev ) = $this->strings_project();
+
+		$this->original_in( GP::$project->get( $dev->project_id ) );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'filter' => 'untranslated' ) );
+		$rows     = $response->get_data();
+
+		$this->assertCount( 1, $rows );
+		$this->assertNull( $rows[0]['id'] );
+		$this->assertArrayNotHasKey( 'self', $rows[0]['_links'] );
+		$this->assertArrayHasKey( 'collection', $rows[0]['_links'] );
+		$this->assertArrayHasKey( 'original', $rows[0]['_links'] );
+	}
+
+	/**
+	 * A hidden original of another project answers 404 exactly like a missing one.
+	 */
+	public function test_post_item_hidden_original_of_another_project_is_not_found() {
+		list( , $set ) = $this->write_set();
+
+		$other_project = $this->factory->project->create();
+		$hidden        = $this->original_in( $other_project, array( 'priority' => -2 ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $hidden->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Geheim' ),
+			)
+		);
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_original_not_found', $response );
+
+		$missing = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => 999999,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Geheim' ),
+			)
+		);
+
+		$this->assertSame( $missing->get_status(), $response->get_status() );
+		$this->assertSame( $missing->as_error()->get_error_message(), $response->as_error()->get_error_message() );
+	}
+
+	/**
+	 * A visible original of another project is still a 400.
+	 */
+	public function test_post_item_visible_original_of_another_project_stays_a_bad_request() {
+		list( , $set ) = $this->write_set();
+
+		$visible = $this->original_in( $this->factory->project->create() );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $visible->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Irgendwo' ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+	}
+
+	/**
+	 * Sad path: a translation identical to a fuzzy one is a conflict.
+	 */
+	public function test_post_item_rejects_identical_fuzzy_translations() {
+		list( $project, $set ) = $this->write_set();
+		$original              = $this->original_in( $project );
+
+		$this->translation_of( $set, $original, array( 'status' => 'fuzzy', 'translation_0' => 'Hallo Welt' ) );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( 'Hallo Welt' ),
+			)
+		);
+
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_translation', $response );
+	}
+
+	/**
+	 * The author of a waiting suggestion may re-flag it as fuzzy, as the legacy gate allows.
+	 */
+	public function test_patch_item_allows_the_author_to_flag_their_waiting_suggestion_fuzzy() {
+		list( $project, $set ) = $this->write_set();
+		$original              = $this->original_in( $project );
+		$author                = $this->factory->user->create();
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'user_id' => $author ) );
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'fuzzy' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'fuzzy', $response->get_data()['status'] );
+	}
+
+	/**
+	 * Sad path: a translation of a hidden original cannot be patched by a stranger.
+	 */
+	public function test_patch_item_hidden_translation_returns_not_found_for_strangers() {
+		list( $project, $set ) = $this->write_set();
+		$original              = $this->original_in( $project, array( 'priority' => -2 ) );
+		$author                = $this->factory->user->create();
+
+		$translation = $this->translation_of( $set, $original, array( 'status' => 'waiting', 'user_id' => $author ) );
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'rejected' ) );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+		$this->assertSame( 'waiting', GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * Sad path: the warnings of a hidden original's translation cannot be discarded by a stranger.
+	 */
+	public function test_delete_warning_hidden_translation_returns_not_found_for_strangers() {
+		list( $project, $set ) = $this->write_set();
+		$original              = $this->original_in( $project, array( 'priority' => -2 ) );
+		$author                = $this->factory->user->create();
+
+		$translation = $this->warned_translation( $set, $original, array( 0 => array( 'placeholders' => 'Missing' ) ), $author );
+
+		wp_set_current_user( $author );
+
+		$response = $this->dispatch( 'DELETE', '/translations/' . $translation->id . '/warnings/placeholders' );
+
+		$this->assertStatus( 404, $response );
+		$this->assertErrorCode( 'glotpress_translation_not_found', $response );
+	}
+
+	/**
+	 * Sad path: an anonymous status change with an invalid status is never accepted.
+	 *
+	 * WordPress validates the arguments before it runs the permission callback, so over HTTP
+	 * the invalid status answers 400 first.
+	 */
+	public function test_patch_item_with_an_invalid_status_is_refused_for_anonymous_callers() {
+		$set         = $this->factory->translation_set->create_with_project_and_locale();
+		$translation = $this->make_translation( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => 'old' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertNotSame( 'old', GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * The permission callback checks authentication before it looks at the status.
+	 */
+	public function test_check_update_permission_requires_authentication_for_an_invalid_status() {
+		$controller = new GP_REST_Translations_Controller();
+		$request    = new WP_REST_Request( 'PATCH', '/' . GP_REST_NAMESPACE . '/translations/1' );
+
+		$request->set_param( 'id', 1 );
+		$request->set_param( 'status', 'old' );
+
+		$result = $controller->check_update_permission( $request );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'rest_forbidden', $result->get_error_code() );
+		$this->assertSame( 401, $result->get_error_data()['status'] );
+	}
+
+	/**
+	 * Sad path: more than 100 IDs in a batch are rejected.
+	 */
+	public function test_batch_rejects_more_than_one_hundred_ids() {
+		list( , $set ) = $this->write_set();
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => range( 1, 101 ),
+			)
+		);
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+
+		$ok = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'approve',
+				'ids'                => range( 1, 100 ),
+			)
+		);
+
+		$this->assertStatus( 200, $ok );
+	}
+
+	/**
+	 * The status endpoint documents the refused `translations` argument as a list of strings.
+	 */
+	public function test_patch_options_document_the_translations_argument_items() {
+		$data = $this->dispatch( 'OPTIONS', '/translations/1' )->get_data();
+
+		foreach ( $data['endpoints'] as $endpoint ) {
+			if ( in_array( 'PATCH', $endpoint['methods'], true ) ) {
+				$this->assertSame( array( 'type' => 'string' ), $endpoint['args']['translations']['items'] );
+				return;
+			}
+		}
+
+		$this->fail( 'No PATCH endpoint documented.' );
 	}
 }

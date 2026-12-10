@@ -76,7 +76,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 */
 	public function register_routes() {
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base,
 			array(
@@ -96,7 +96,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)',
 			array(
@@ -134,7 +134,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/batch',
 			array(
@@ -148,7 +148,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/' . $this->rest_base . '/(?P<id>\d+)/warnings/(?P<key>[A-Za-z0-9_-]+)',
 			array(
@@ -173,7 +173,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			)
 		);
 
-		register_rest_route(
+		gp_rest_register_route(
 			$this->namespace,
 			'/projects/(?P<id>\d+)/strings',
 			array(
@@ -287,7 +287,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		);
 
 		$params['before_date_added'] = array(
-			'description'       => __( 'Only return translations added after this MySQL datetime.', 'glotpress' ),
+			'description'       => __( 'Only return translations added AFTER this MySQL datetime (`date_added` is greater than the value). Despite the name, this is not an upper bound: it mirrors the legacy `before_date_added` filter of `GP_Translation::for_translation()`, which has the same meaning.', 'glotpress' ),
 			'type'              => 'string',
 			'sanitize_callback' => 'rest_sanitize_request_arg',
 			'validate_callback' => 'rest_validate_request_arg',
@@ -378,13 +378,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return $pagination;
 		}
 
-		$project = GP::$project->get( (int) $request->get_param( 'id' ) );
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
 
-		if ( ! $project ) {
-			return $this->not_found_error(
-				'project',
-				__( 'Invalid project ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $project ) ) {
+			return $project;
 		}
 
 		$locale   = (string) $request->get_param( 'locale' );
@@ -408,13 +405,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 
 		if ( null !== $requested_set_id ) {
 			// One set of the tree: the caller resolved the set once and filters per set.
-			$requested_set = GP::$translation_set->get( (int) $requested_set_id );
+			$requested_set = $this->get_translation_set_or_error( (int) $requested_set_id );
 
-			if ( ! $requested_set ) {
-				return $this->not_found_error(
-					'translation_set',
-					__( 'Invalid translation set ID.', 'glotpress' )
-				);
+			if ( is_wp_error( $requested_set ) ) {
+				return $requested_set;
 			}
 
 			if (
@@ -462,9 +456,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		// Hidden originals are disclosed only to writers of the addressed project — the
 		// same rule the set-scoped collection applies, judged on the project the caller
 		// chose to address.
-		if ( ! GP::$permission->current_user_can( 'write', 'project', (int) $project->id ) ) {
-			$where .= ' AND o.priority > -2';
-		}
+		$where .= $this->hidden_originals_sql( (int) $project->id );
 
 		$filter = (string) $request->get_param( 'filter' );
 
@@ -500,16 +492,17 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		$from  = "FROM {$wpdb->gp_originals} AS o {$join}";
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				// The `o.id AS original_id` alias follows `t.*`, so the original's own ID
-				// wins for every row — for an untranslated row `t.*` is entirely null.
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT t.*, o.id AS original_id, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added, o.project_id {$from} WHERE 1=1 {$where} ORDER BY o.id ASC, t.id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The LIMIT and OFFSET are interpolated as integers: the WHERE fragment is already
+		// prepared and may hold literal percent signs, which a second prepare() would misread.
+		$limit = absint( $pagination['per_page'] );
+		$start = absint( $pagination['offset'] );
+
+		// The `o.id AS original_id` alias follows `t.*`, so the original's own ID wins for
+		// every row — for an untranslated row `t.*` is entirely null.
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $wpdb->get_results( "SELECT t.*, o.id AS original_id, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added, o.project_id {$from} WHERE 1=1 {$where} ORDER BY o.id ASC, t.id ASC LIMIT {$limit} OFFSET {$start}" );
+
+		$this->warm_user_cache( $rows );
 
 		// An untranslated row carries no translation, so its set is not on the row: it is
 		// the set of the original's own project, which the listed sets identify.
@@ -567,15 +560,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return $pagination;
 		}
 
-		$set_id = (int) $request->get_param( 'translation_set_id' );
+		$set = $this->get_translation_set_or_error( (int) $request->get_param( 'translation_set_id' ) );
 
-		$set = $set_id > 0 ? GP::$translation_set->get( $set_id ) : false;
-
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$where = $this->build_where( $request, $set );
@@ -586,14 +574,15 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT t.*, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added {$from} WHERE 1=1 {$where} ORDER BY t.id ASC LIMIT %d OFFSET %d",
-				$pagination['per_page'],
-				$pagination['offset']
-			)
-		);
+		// The LIMIT and OFFSET are interpolated as integers: the WHERE fragment is already
+		// prepared and may hold literal percent signs, which a second prepare() would misread.
+		$limit = absint( $pagination['per_page'] );
+		$start = absint( $pagination['offset'] );
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $wpdb->get_results( "SELECT t.*, o.singular, o.plural, o.context, o.references, o.comment, o.priority, o.status AS original_status, o.date_added AS original_added {$from} WHERE 1=1 {$where} ORDER BY t.id ASC LIMIT {$limit} OFFSET {$start}" );
+
+		$this->warm_user_cache( $rows );
 
 		$data = array();
 		foreach ( $rows as $row ) {
@@ -731,6 +720,9 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			'translations' => array(
 				'description'       => __( 'Not supported. Changing the text is a new submission: use POST /translations.', 'glotpress' ),
 				'type'              => 'array',
+				'items'             => array(
+					'type' => 'string',
+				),
 				'validate_callback' => array( $this, 'reject_translations_arg' ),
 			),
 		);
@@ -778,13 +770,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		$set = GP::$translation_set->get( (int) $set_id );
+		$set = $this->get_translation_set_or_error( (int) $set_id );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		// The `status=current` approval gate is checked in the callback, where the original
@@ -806,18 +795,17 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function create_item( $request ) {
-		$set = GP::$translation_set->get( (int) $request->get_param( 'translation_set_id' ) );
+		$set = $this->get_translation_set_or_error( (int) $request->get_param( 'translation_set_id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$original = GP::$original->get( (int) $request->get_param( 'original_id' ) );
 
-		if ( ! $original ) {
+		// Hidden originals stay hidden to callers who cannot write to the original's own
+		// project, and answer exactly like a missing one, before any other check can tell them apart.
+		if ( ! $original || ! $this->can_view_original( $original ) ) {
 			return $this->not_found_error(
 				'original',
 				__( 'Invalid original ID.', 'glotpress' )
@@ -842,16 +830,24 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 
 		}
 
-		// Hidden originals stay hidden to callers who cannot write to the project.
-		if ( -2 === (int) $original->priority && ! GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id ) ) {
-			return $this->not_found_error(
-				'original',
-				__( 'Invalid original ID.', 'glotpress' )
+		$forms = array_values( (array) $request->get_param( 'translations' ) );
+		$forms = array_map( 'strval', $forms );
+
+		if ( count( $forms ) > min( (int) $locale->nplurals, (int) GP::$translation->get_static( 'number_of_plural_translations' ) ) ) {
+			return gp_rest_error(
+				'rest_invalid_param',
+				__( 'Too many translation forms for this locale.', 'glotpress' )
 			);
 		}
 
-		$forms = array_values( (array) $request->get_param( 'translations' ) );
-		$forms = array_map( 'strval', $forms );
+		foreach ( array_keys( $forms ) as $index ) {
+			if ( ! in_array( "translation_{$index}", GP::$translation->field_names, true ) ) {
+				return gp_rest_error(
+					'rest_invalid_param',
+					__( 'Too many translation forms for this locale.', 'glotpress' )
+				);
+			}
+		}
 
 		if ( '' === trim( implode( '', $forms ) ) ) {
 			return gp_rest_error(
@@ -989,16 +985,16 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return true|WP_Error True when permitted, an error otherwise.
 	 */
 	public function check_update_permission( $request ) {
-		$status = $request->get_param( 'status' );
-
-		if ( null === $status || ! is_string( $status ) || ! in_array( $status, self::SETTABLE_STATUSES, true ) ) {
-			return true;
-		}
-
 		$auth = $this->check_authenticated();
 
 		if ( is_wp_error( $auth ) ) {
 			return $auth;
+		}
+
+		$status = $request->get_param( 'status' );
+
+		if ( null === $status || ! is_string( $status ) || ! in_array( $status, self::SETTABLE_STATUSES, true ) ) {
+			return true;
 		}
 
 		$row = $this->get_translation_row( (int) $request->get_param( 'id' ) );
@@ -1169,6 +1165,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 					'type' => array( 'integer', 'string' ),
 				),
 				'minItems'          => 1,
+				'maxItems'          => self::MAX_PER_PAGE,
 				'required'          => true,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
@@ -1200,13 +1197,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return true;
 		}
 
-		$set = GP::$translation_set->get( (int) $set_id );
+		$set = $this->get_translation_set_or_error( (int) $set_id );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		return $this->check_permission( 'approve', 'translation-set', (int) $set->id );
@@ -1227,13 +1221,10 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
 	public function batch_items( $request ) {
-		$set = GP::$translation_set->get( (int) $request->get_param( 'translation_set_id' ) );
+		$set = $this->get_translation_set_or_error( (int) $request->get_param( 'translation_set_id' ) );
 
-		if ( ! $set ) {
-			return $this->not_found_error(
-				'translation_set',
-				__( 'Invalid translation set ID.', 'glotpress' )
-			);
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$action = (string) $request->get_param( 'action' );
@@ -1322,9 +1313,13 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return $entry;
 		}
 
-		$entry['row_id'] = (int) $translation->original_id . '-' . (int) $translation->id;
+		$original = GP::$original->get( (int) $translation->original_id );
+		if ( ! $original || ! $this->can_view_original( $original ) ) {
+			return $entry;
+		}
 
-		if ( ! $this->translation_is_in_set( $set, $translation ) ) {
+		$entry['row_id'] = (int) $translation->original_id . '-' . (int) $translation->id;
+		if ( (int) $translation->translation_set_id !== (int) $set->id ) {
 			$entry['result'] = 'out_of_scope';
 			return $entry;
 		}
@@ -1369,7 +1364,11 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 				return $entry;
 			}
 
-			if ( ! $this->translation_is_in_set( $set, $translation ) ) {
+			$original = GP::$original->get( (int) $translation->original_id );
+			if ( ! $original || ! $this->can_view_original( $original ) ) {
+				return $entry;
+			}
+			if ( (int) $translation->translation_set_id !== (int) $set->id ) {
 				$entry['result'] = 'out_of_scope';
 				return $entry;
 			}
@@ -1383,9 +1382,12 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 			return $entry;
 		}
 
-		$entry['row_id'] = (int) $original->id . '-';
+		if ( ! $this->can_view_original( $original ) ) {
+			return $entry;
+		}
 
-		if ( (int) $original->project_id !== (int) $set->project_id || ! $this->original_is_visible( $set, $original ) ) {
+		$entry['row_id'] = (int) $original->id . '-';
+		if ( (int) $original->project_id !== (int) $set->project_id ) {
 			$entry['result'] = 'out_of_scope';
 			return $entry;
 		}
@@ -1452,38 +1454,6 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		$entry['status']         = (string) $translation->status;
 
 		return $entry;
-	}
-
-	/**
-	 * Checks whether a translation belongs to a set and its original is visible.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param GP_Translation_Set $set         The translation set.
-	 * @param GP_Translation     $translation The translation.
-	 * @return bool Whether the batch may touch the translation.
-	 */
-	protected function translation_is_in_set( $set, $translation ) {
-		if ( (int) $translation->translation_set_id !== (int) $set->id ) {
-			return false;
-		}
-
-		$original = GP::$original->get( (int) $translation->original_id );
-
-		return $original && $this->original_is_visible( $set, $original );
-	}
-
-	/**
-	 * Checks whether an original is visible to the current caller.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param GP_Translation_Set $set      The translation set the request is scoped to.
-	 * @param GP_Original        $original The original.
-	 * @return bool Whether the original is visible.
-	 */
-	protected function original_is_visible( $set, $original ) {
-		return $this->can_view_original( $original, (int) $set->project_id );
 	}
 
 	/**
@@ -1733,9 +1703,7 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		}
 
 		// Hidden originals are not disclosed to callers without write access.
-		if ( ! GP::$permission->current_user_can( 'write', 'project', (int) $set->project_id ) ) {
-			$where .= ' AND o.priority > -2';
-		}
+		$where .= $this->hidden_originals_sql( (int) $set->project_id );
 
 		return $where;
 	}
@@ -1833,10 +1801,13 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 
 		$response = rest_ensure_response( $data );
 
-		$response->add_link(
-			'self',
-			rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $data['id'] )
-		);
+		// A row without a translation (an untranslated string) has nothing to address.
+		if ( null !== $data['id'] ) {
+			$response->add_link(
+				'self',
+				rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $data['id'] )
+			);
+		}
 
 		$response->add_link(
 			'collection',
@@ -1854,6 +1825,32 @@ class GP_REST_Translations_Controller extends GP_REST_Controller {
 		);
 
 		return $response;
+	}
+
+	/**
+	 * Loads the users of a set of rows into the object cache with one query.
+	 *
+	 * Rows serialise their author and last editor through `get_userdata()`, which would
+	 * otherwise query once per user per row.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param object[] $rows Rows with `user_id` and `user_id_last_modified`.
+	 */
+	protected function warm_user_cache( $rows ) {
+		$ids = array();
+
+		foreach ( (array) $rows as $row ) {
+			foreach ( array( 'user_id', 'user_id_last_modified' ) as $field ) {
+				if ( isset( $row->$field ) && (int) $row->$field > 0 ) {
+					$ids[ (int) $row->$field ] = (int) $row->$field;
+				}
+			}
+		}
+
+		if ( $ids ) {
+			cache_users( array_values( $ids ) );
+		}
 	}
 
 	/**

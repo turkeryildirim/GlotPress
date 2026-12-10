@@ -161,4 +161,555 @@ class GP_Test_REST_Contract extends GP_UnitTestCase_REST {
 			$this->assertSame( 1, preg_match( '/^  ' . preg_quote( $template, '/' ) . ':$/m', $yaml ) );
 		}
 	}
+
+	/**
+	 * Collection exports have array bodies but no pagination headers.
+	 */
+	public function test_openapi_export_responses_are_unpaginated_arrays() {
+		$yaml = file_get_contents( dirname( __DIR__, 4 ) . '/docs/rest-api/openapi.yaml' );
+		foreach ( array( '/translation-sets/{id}/export' => 'ExportEntry', '/glossary-entries/export' => 'GlossaryEntry' ) as $path => $component ) {
+			$this->assertSame( 1, preg_match( '/^  ' . preg_quote( $path, '/' ) . ':$(.*?)(?=^  \/|^components:)/ms', $yaml, $match ) );
+			$this->assertMatchesRegularExpression( '/schema:\\n                type: array\\n                items:\\n                  \\$ref: \'#\/components\/schemas\/' . $component . '\'/', $match[1] );
+			$this->assertStringNotContainsString( 'X-WP-Total', $match[1] );
+		}
+	}
+
+	/**
+	 * Nested object arguments retain their properties and required fields.
+	 */
+	public function test_openapi_preserves_nested_request_schemas() {
+		$yaml = file_get_contents( dirname( __DIR__, 4 ) . '/docs/rest-api/openapi.yaml' );
+		$this->assertSame( 1, preg_match( '/^  \/translation-sets\/batch:$(.*?)(?=^  \/|^components:)/ms', $yaml, $batch ) );
+		$this->assertMatchesRegularExpression( '/sets:\\n                  type: array\\n                  items:\\n                    type: object\\n                    properties:.*?^                    required:\\n                    - locale$/ms', $batch[1] );
+		$this->assertSame( 1, preg_match( '/^  \/settings:$(.*?)(?=^  \/|^components:)/ms', $yaml, $settings ) );
+		$this->assertMatchesRegularExpression( '/default_sort:\\n                  type: object\\n                  properties:\\n                    by:.*?^                    how:/ms', $settings[1] );
+	}
+
+	/**
+	 * Every operation documents the arguments its route registers, with the same constraints.
+	 *
+	 * The registered side is the route index as clients see it (`WP_REST_Server::get_data_for_route()`,
+	 * the data the generator reads from the live site). The documented side is wherever the
+	 * generator puts an argument: path and query parameters (including the shared
+	 * `page`/`per_page`/`offset` components) and the request body schema. For each argument the
+	 * names, `required`, `type`, `enum`, `default`, `minimum`, `maximum`, `minItems`, `maxItems`
+	 * and the array `items` must agree, so a constraint changed in a controller fails here until
+	 * `bin/openapi-generate.py` is rerun.
+	 */
+	public function test_openapi_arguments_match_the_registered_route_arguments() {
+		$document = $this->load_openapi_document();
+		$prefix   = '/' . GP_REST_NAMESPACE;
+		$compared = 0;
+
+		foreach ( $this->server->get_routes() as $route => $handlers ) {
+			if ( 0 !== strpos( $route, $prefix . '/' ) ) {
+				continue;
+			}
+
+			$template = substr( preg_replace( '/\(\?P<(\w+)>[^)]*\)/', '{$1}', $route ), strlen( $prefix ) );
+			$data     = $this->server->get_data_for_route( $route, $handlers, 'help' );
+
+			foreach ( $data['endpoints'] as $endpoint ) {
+				$args = is_array( $endpoint['args'] ) ? $endpoint['args'] : array();
+
+				foreach ( $endpoint['methods'] as $method ) {
+					$method = strtolower( $method );
+
+					if ( in_array( $method, array( 'options', 'head' ), true ) ) {
+						continue;
+					}
+
+					$this->assertArrayHasKey( $template, $document['paths'], "{$template} is documented." );
+					$this->assertArrayHasKey( $method, $document['paths'][ $template ], "{$method} {$template} is documented." );
+
+					$this->assert_operation_arguments_match(
+						strtoupper( $method ) . ' ' . $template,
+						$args,
+						$document['paths'][ $template ][ $method ],
+						$document,
+						$template
+					);
+					++$compared;
+				}
+			}
+		}
+
+		$this->assertGreaterThan( 0, $compared );
+	}
+
+	/**
+	 * Compares one operation's registered arguments with its documented ones.
+	 *
+	 * @param string $label    Operation label for the failure messages.
+	 * @param array  $args     The registered arguments, as the route index reports them.
+	 * @param array  $op       The documented operation.
+	 * @param array  $document The whole document, to resolve `$ref`s.
+	 * @param string $template The path template.
+	 */
+	protected function assert_operation_arguments_match( $label, $args, $op, $document, $template ) {
+		$documented = array();
+
+		foreach ( isset( $op['parameters'] ) ? $op['parameters'] : array() as $parameter ) {
+			if ( isset( $parameter['$ref'] ) ) {
+				$this->assertSame( 0, strpos( $parameter['$ref'], '#/components/parameters/' ), "{$label}: unexpected parameter reference." );
+				$name = substr( $parameter['$ref'], strlen( '#/components/parameters/' ) );
+				$this->assertArrayHasKey( $name, $document['components']['parameters'], "{$label}: the {$name} parameter component exists." );
+				$parameter = $document['components']['parameters'][ $name ];
+			}
+
+			$documented[ $parameter['name'] ] = array(
+				'in'       => $parameter['in'],
+				'required' => ! empty( $parameter['required'] ),
+				'schema'   => isset( $parameter['schema'] ) ? $parameter['schema'] : array(),
+			);
+		}
+
+		if ( isset( $op['requestBody']['content'] ) ) {
+			foreach ( $op['requestBody']['content'] as $content_type => $content ) {
+				$schema   = $content['schema'];
+				$required = isset( $schema['required'] ) ? $schema['required'] : array();
+
+				foreach ( isset( $schema['properties'] ) ? $schema['properties'] : array() as $name => $property ) {
+					// The uploaded file is a multipart part, not a registered argument.
+					if ( 'multipart/form-data' === $content_type && 'file' === $name && ! isset( $args['file'] ) ) {
+						continue;
+					}
+
+					$documented[ $name ] = array(
+						'in'       => 'body',
+						'required' => in_array( $name, $required, true ),
+						'schema'   => $property,
+					);
+				}
+			}
+		}
+
+		// Path arguments named only in the pattern are documented as plain required strings.
+		foreach ( $documented as $name => $doc ) {
+			if ( 'path' === $doc['in'] && ! isset( $args[ $name ] ) ) {
+				$this->assertStringContainsString( '{' . $name . '}', $template, "{$label}: path parameter {$name} is in the template." );
+				unset( $documented[ $name ] );
+			}
+		}
+
+		$registered_names = array_map( 'strval', array_keys( $args ) );
+		$documented_names = array_map( 'strval', array_keys( $documented ) );
+		sort( $registered_names );
+		sort( $documented_names );
+
+		$this->assertSame( $registered_names, $documented_names, "{$label}: the documented argument names must match the registered ones." );
+
+		foreach ( $args as $name => $arg ) {
+			$doc = $documented[ $name ];
+
+			$this->assertSame( ! empty( $arg['required'] ), $doc['required'], "{$label}: `{$name}` required." );
+
+			$expected = $this->schema_facts( $arg );
+			$actual   = $this->schema_facts( $doc['schema'] );
+
+			foreach ( array_unique( array_merge( array_keys( $expected ), array_keys( $actual ) ) ) as $key ) {
+				$this->assertSame(
+					isset( $expected[ $key ] ) ? $expected[ $key ] : '(none)',
+					isset( $actual[ $key ] ) ? $actual[ $key ] : '(none)',
+					"{$label}: `{$name}` {$key}."
+				);
+			}
+		}
+	}
+
+	/**
+	 * Reduces a schema to the facts the contract promises: type, enum, default, bounds and,
+	 * recursively, the array items and object properties.
+	 *
+	 * The OpenAPI side spells a nullable or multi-type argument with `nullable` and `anyOf`, so
+	 * both sides are normalized to a sorted list of type names.
+	 *
+	 * @param array $schema A registered argument or a documented schema.
+	 * @return array The facts.
+	 */
+	protected function schema_facts( $schema ) {
+		$facts = array( 'type' => $this->schema_types( $schema ) );
+
+		foreach ( array( 'enum', 'default', 'minimum', 'maximum', 'minItems', 'maxItems' ) as $key ) {
+			if ( array_key_exists( $key, $schema ) ) {
+				$facts[ $key ] = $schema[ $key ];
+			}
+		}
+
+		if ( ! empty( $schema['items'] ) ) {
+			$facts['items'] = $this->schema_facts( $schema['items'] );
+		}
+
+		if ( ! empty( $schema['properties'] ) ) {
+			$properties = array();
+
+			foreach ( $schema['properties'] as $name => $property ) {
+				$properties[ $name ] = $this->schema_facts( $property );
+			}
+
+			ksort( $properties );
+			$facts['properties'] = $properties;
+		}
+
+		return $facts;
+	}
+
+	/**
+	 * Lists the type names of a schema, sorted, with `null` for a nullable one.
+	 *
+	 * @param array $schema A registered argument or a documented schema.
+	 * @return string[] The type names.
+	 */
+	protected function schema_types( $schema ) {
+		$types = array();
+
+		if ( isset( $schema['type'] ) ) {
+			$types = (array) $schema['type'];
+		} elseif ( isset( $schema['anyOf'] ) ) {
+			foreach ( $schema['anyOf'] as $option ) {
+				if ( isset( $option['enum'] ) && array( null ) === $option['enum'] ) {
+					$types[] = 'null';
+					continue;
+				}
+
+				$types = array_merge( $types, $this->schema_types( $option ) );
+			}
+		}
+
+		if ( ! empty( $schema['nullable'] ) ) {
+			$types[] = 'null';
+		}
+
+		$types = array_values( array_unique( $types ) );
+		sort( $types );
+
+		return $types;
+	}
+
+	/**
+	 * Every error code in a README status table is a code the API can return.
+	 *
+	 * A code must be registered in `gp_rest_error_registry()`, be a WordPress core code the
+	 * routes reuse, or follow the `glotpress_<resource>_not_found` rule, and the table's status
+	 * must be the one the code is served with.
+	 */
+	public function test_readme_status_tables_use_registered_error_codes() {
+		$readme = file_get_contents( dirname( __DIR__, 4 ) . '/docs/rest-api/README.md' );
+		$core   = array(
+			'rest_no_route'               => 404,
+			'rest_invalid_param'          => 400,
+			'rest_missing_callback_param' => 400,
+			'rest_forbidden'              => 401,
+			'rest_not_logged_in'          => 401,
+		);
+
+		$registry = gp_rest_error_registry();
+		$found    = 0;
+
+		preg_match_all( '/^\| `(\d{3})` \| `([^`]+)` \|/m', $readme, $rows, PREG_SET_ORDER );
+
+		foreach ( $rows as $row ) {
+			list( , $status, $code ) = $row;
+
+			// A placeholder in braces names a family of codes, which the prose spells out.
+			if ( false !== strpos( $code, '{' ) ) {
+				continue;
+			}
+
+			if ( isset( $registry[ $code ] ) ) {
+				$expected = $registry[ $code ]['status'];
+			} elseif ( isset( $core[ $code ] ) ) {
+				$expected = $core[ $code ];
+			} elseif ( preg_match( '/^glotpress_[a-z_]+_not_found$/', $code ) ) {
+				$expected = 404;
+			} else {
+				$this->fail( "The README documents `{$code}`, which is neither registered nor a core code." );
+			}
+
+			$this->assertSame( $expected, (int) $status, "The README documents `{$code}` with the wrong status." );
+			++$found;
+		}
+
+		$this->assertGreaterThan( 50, $found );
+	}
+
+	/**
+	 * Loads docs/rest-api/openapi.yaml.
+	 *
+	 * @return array The document.
+	 */
+	protected function load_openapi_document() {
+		$path = dirname( __DIR__, 4 ) . '/docs/rest-api/openapi.yaml';
+
+		$this->assertFileExists( $path );
+
+		return $this->parse_yaml( file_get_contents( $path ) );
+	}
+
+	/**
+	 * Parses the YAML subset `bin/openapi-generate.py` writes.
+	 *
+	 * The suite cannot rely on a YAML extension or library, so this reads the block style
+	 * PyYAML emits: nested mappings, sequences (indented or not), plain, single- and
+	 * double-quoted scalars, `|` block literals and empty `{}`/`[]`. Anything else throws, so a
+	 * change in the generator's output style fails loudly instead of being misread.
+	 *
+	 * @param string $source The YAML text.
+	 * @return array The parsed document.
+	 */
+	protected function parse_yaml( $source ) {
+		$lines = explode( "\n", $source );
+		$pos   = 0;
+
+		return $this->yaml_block( $lines, $pos, 0 );
+	}
+
+	/**
+	 * Moves to the next significant line and returns its indentation, or null at the end.
+	 *
+	 * @param string[] $lines The lines.
+	 * @param int      $pos   The position, advanced past blank and comment lines.
+	 * @return int|null The indentation.
+	 */
+	protected function yaml_peek( $lines, &$pos ) {
+		$count = count( $lines );
+
+		while ( $pos < $count ) {
+			$trimmed = trim( $lines[ $pos ] );
+
+			if ( '' !== $trimmed && '#' !== $trimmed[0] ) {
+				return strlen( $lines[ $pos ] ) - strlen( ltrim( $lines[ $pos ] ) );
+			}
+
+			++$pos;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Parses the block starting at the current line.
+	 *
+	 * @param string[] $lines      The lines.
+	 * @param int      $pos        The position.
+	 * @param int      $min_indent The least indentation the block may have.
+	 * @return mixed The parsed block, or null when there is none.
+	 */
+	protected function yaml_block( &$lines, &$pos, $min_indent ) {
+		$indent = $this->yaml_peek( $lines, $pos );
+
+		if ( null === $indent || $indent < $min_indent ) {
+			return null;
+		}
+
+		if ( $this->yaml_is_sequence_item( ltrim( $lines[ $pos ] ) ) ) {
+			return $this->yaml_sequence( $lines, $pos, $indent );
+		}
+
+		return $this->yaml_mapping( $lines, $pos, $indent );
+	}
+
+	/**
+	 * Tells whether a trimmed line starts a sequence item.
+	 *
+	 * @param string $text The trimmed line.
+	 * @return bool Whether it is a sequence item.
+	 */
+	protected function yaml_is_sequence_item( $text ) {
+		return '-' === $text || 0 === strpos( $text, '- ' );
+	}
+
+	/**
+	 * Parses a block sequence.
+	 *
+	 * @param string[] $lines  The lines.
+	 * @param int      $pos    The position.
+	 * @param int      $indent The sequence's indentation.
+	 * @return array The items.
+	 */
+	protected function yaml_sequence( &$lines, &$pos, $indent ) {
+		$items = array();
+
+		while ( $indent === $this->yaml_peek( $lines, $pos ) ) {
+			$text = ltrim( $lines[ $pos ] );
+
+			if ( ! $this->yaml_is_sequence_item( $text ) ) {
+				break;
+			}
+
+			$content = ltrim( substr( $text, 1 ) );
+
+			if ( '' === $content ) {
+				++$pos;
+				$items[] = $this->yaml_block( $lines, $pos, $indent + 1 );
+			} elseif ( $this->yaml_is_sequence_item( $content ) ) {
+				throw new RuntimeException( 'Nested sequence items are not supported: ' . $text );
+			} elseif ( preg_match( self::YAML_KEY, $content ) ) {
+				// A mapping that starts on the item's line: re-seat the line at its real column.
+				$column         = $indent + strlen( $text ) - strlen( $content );
+				$lines[ $pos ] = str_repeat( ' ', $column ) . $content;
+				$items[]        = $this->yaml_mapping( $lines, $pos, $column );
+			} else {
+				++$pos;
+				$items[] = $this->yaml_scalar( $content );
+			}
+		}
+
+		return $items;
+	}
+
+	/**
+	 * The shape of a `key: value` line: a quoted or plain key, then the rest.
+	 */
+	const YAML_KEY = '/^(\'(?:[^\']|\'\')*\'|"(?:[^"\\\\]|\\\\.)*"|[^\s\'"][^:]*?)\s*:(?:\s+(.*))?$/';
+
+	/**
+	 * Parses a block mapping.
+	 *
+	 * @param string[] $lines  The lines.
+	 * @param int      $pos    The position.
+	 * @param int      $indent The mapping's indentation.
+	 * @return array The mapping.
+	 */
+	protected function yaml_mapping( &$lines, &$pos, $indent ) {
+		$map = array();
+
+		while ( $indent === $this->yaml_peek( $lines, $pos ) ) {
+			$text = substr( $lines[ $pos ], $indent );
+
+			if ( $this->yaml_is_sequence_item( $text ) ) {
+				break;
+			}
+
+			if ( ! preg_match( self::YAML_KEY, $text, $match ) ) {
+				throw new RuntimeException( 'Unsupported YAML at line ' . ( $pos + 1 ) . ': ' . $text );
+			}
+
+			$key  = $this->yaml_scalar( $match[1] );
+			$rest = isset( $match[2] ) ? trim( $match[2] ) : '';
+			++$pos;
+
+			if ( '' === $rest ) {
+				$next = $this->yaml_peek( $lines, $pos );
+
+				if ( null !== $next && $next > $indent ) {
+					$map[ $key ] = $this->yaml_block( $lines, $pos, $indent + 1 );
+				} elseif ( $indent === $next && $this->yaml_is_sequence_item( ltrim( $lines[ $pos ] ) ) ) {
+					// A sequence written at its key's indentation.
+					$map[ $key ] = $this->yaml_sequence( $lines, $pos, $indent );
+				} else {
+					$map[ $key ] = null;
+				}
+			} elseif ( preg_match( '/^[|>][+-]?$/', $rest ) ) {
+				$map[ $key ] = $this->yaml_literal( $lines, $pos, $indent, $rest );
+			} else {
+				$map[ $key ] = $this->yaml_scalar( $rest );
+			}
+		}
+
+		return $map;
+	}
+
+	/**
+	 * Reads a `|` block literal.
+	 *
+	 * @param string[] $lines  The lines.
+	 * @param int      $pos    The position, after the header line.
+	 * @param int      $indent The indentation of the owning key.
+	 * @param string   $header The block header, `|`, `|-` or `|+`.
+	 * @return string The text.
+	 */
+	protected function yaml_literal( $lines, &$pos, $indent, $header ) {
+		if ( '|' !== $header[0] ) {
+			throw new RuntimeException( 'Folded block scalars are not supported.' );
+		}
+
+		$body         = array();
+		$block_indent = null;
+		$count        = count( $lines );
+
+		while ( $pos < $count ) {
+			$line = $lines[ $pos ];
+
+			if ( '' === trim( $line ) ) {
+				$body[] = '';
+				++$pos;
+				continue;
+			}
+
+			$line_indent = strlen( $line ) - strlen( ltrim( $line ) );
+
+			if ( $line_indent <= $indent ) {
+				break;
+			}
+
+			if ( null === $block_indent ) {
+				$block_indent = $line_indent;
+			}
+
+			$body[] = substr( $line, $block_indent );
+			++$pos;
+		}
+
+		while ( $body && '' === end( $body ) ) {
+			array_pop( $body );
+		}
+
+		return implode( "\n", $body ) . ( '|-' === $header ? '' : "\n" );
+	}
+
+	/**
+	 * Converts a scalar to its PHP value.
+	 *
+	 * @param string $text The scalar's text.
+	 * @return mixed The value.
+	 */
+	protected function yaml_scalar( $text ) {
+		$text = trim( $text );
+
+		if ( '{}' === $text || '[]' === $text ) {
+			return array();
+		}
+
+		if ( '' !== $text && "'" === $text[0] ) {
+			if ( strlen( $text ) < 2 || "'" !== substr( $text, -1 ) ) {
+				throw new RuntimeException( 'Unterminated quoted scalar: ' . $text );
+			}
+
+			return str_replace( "''", "'", substr( $text, 1, -1 ) );
+		}
+
+		if ( '' !== $text && '"' === $text[0] ) {
+			$value = json_decode( $text );
+
+			if ( ! is_string( $value ) ) {
+				throw new RuntimeException( 'Unsupported double-quoted scalar: ' . $text );
+			}
+
+			return $value;
+		}
+
+		if ( 'null' === $text || '~' === $text ) {
+			return null;
+		}
+
+		if ( 'true' === $text || 'false' === $text ) {
+			return 'true' === $text;
+		}
+
+		if ( preg_match( '/^-?\d+$/', $text ) ) {
+			return (int) $text;
+		}
+
+		if ( preg_match( '/^-?\d+\.\d+$/', $text ) ) {
+			return (float) $text;
+		}
+
+		if ( preg_match( '/^[\[{]/', $text ) ) {
+			throw new RuntimeException( 'Flow collections are not supported: ' . $text );
+		}
+
+		return $text;
+	}
+
 }
