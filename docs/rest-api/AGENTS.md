@@ -51,7 +51,7 @@ Shape conventions the whole API keeps:
 | Contract generator | `bin/openapi-generate.py` — run against a live WordPress (see Commands). |
 | Endpoint tests | `tests/phpunit/testcases/tests_rest/test_rest_<resource>.php`, one file per controller, plus `test_rest_contract.php` for the wire-level and OpenAPI drift assertions. |
 | Test base class | `GP_UnitTestCase_REST` (`tests/phpunit/lib/testcase-rest.php`): `dispatch()` for response objects, `serve()` for a full `WP_REST_Server::serve_request()` pass over a `Spy_REST_Server`, `assertStatus()`, `assertErrorCode()`, `assertJsonContentType()`. |
-| Live smoke environment | `bin/integration/` on the `rest-api-integration` branch: `setup.sh --reset` reseeds WordPress, `smoke.sh` walks every endpoint over real HTTP. |
+| Live smoke environment | `bin/integration/`: `setup.sh --reset` reseeds WordPress, `smoke.sh` walks every endpoint over real HTTP. |
 
 Helpers every controller inherits from the base class — reuse these before writing a
 new one:
@@ -85,7 +85,7 @@ WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib vendor/bin/phpunit --group locale
 # Lint — the gate; the REST layer itself is warning-free, keep it that way:
 composer lint
 
-# Live environment (integration branch):
+# Live environment:
 bin/integration/setup.sh --reset
 bin/integration/smoke.sh
 
@@ -116,8 +116,7 @@ with the status the table gives. It does not check descriptions, summaries, resp
 schemas or which error codes an operation lists, so those need a regeneration and a read
 of the diff.
 
-Branches: code, tests and documentation live on `rest-api-v1`; `rest-api-integration`
-carries only the smoke environment and merges `rest-api-v1` in.
+Branches: code, tests, documentation and the smoke environment all live on `rest-api-v1`.
 
 ## Contract rules that must not drift
 
@@ -263,6 +262,5 @@ following the site.
    changed; a stale opcache or a different mount serves old routes). The generator lists the
    accepted file formats of the multipart endpoints from the `format` enum of their JSON
    twins, so a format registered by a plugin needs no edit there.
-6. Run the full suite and `composer lint`, reset and run the smoke environment on the
-   integration branch, and commit code, tests and documentation together on
-   `rest-api-v1`.
+6. Run the full suite and `composer lint`, reset and run the smoke environment, and
+   commit code, tests and documentation together on `rest-api-v1`.
