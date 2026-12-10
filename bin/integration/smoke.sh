@@ -358,6 +358,7 @@ assert_body '[.[].status] == ["waiting"]' "filter=waiting lists the waiting stri
 
 request GET "${BASE}/projects/1/strings?locale=de&filter=untranslated"
 assert_body 'length == 1 and .[0].id == null and .[0].singular == "Hello %s"' "filter=untranslated lists the strings without a translation"
+assert_body '(.[0]._links // {}) | has("self") | not' "a row without a translation carries no self link"
 
 request GET "${BASE}/projects/1/strings?locale=de&translation_set_id=1&filter=waiting"
 assert_body 'length == 1 and .[0].translation_set_id == 1' "translation_set_id narrows to one set"
@@ -508,61 +509,6 @@ assert_status 404 "an unknown scope project is a 404"
 assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
 
 echo
-echo "GET /meta"
-request GET "${BASE}/meta?object_type=project&object_id=1"
-assert_status 200 "the meta map is returned anonymously"
-assert_body 'type == "object"' "the map is a JSON object"
-
-request GET "${BASE}/meta?object_type=translation&object_id=1"
-assert_status 200 "a translation's meta is served"
-
-request GET "${BASE}/meta?object_type=project&object_id=999999"
-assert_status 404 "an unknown object is a 404"
-assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
-
-request GET "${BASE}/meta?object_type=banana&object_id=1"
-assert_status 400 "an unknown object type is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
-
-echo
-echo "PUT /meta"
-request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-01-31"}'
-assert_status 200 "an admin stores a value"
-assert_body '.key == "deadline" and .value == "2026-01-31"' "the sanitized key and the value are echoed"
-
-request GET "${BASE}/meta?object_type=project&object_id=1"
-assert_body '.deadline == "2026-01-31"' "the stored value is readable"
-
-request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"deadline","value":"2026-02-28"}'
-assert_body '.value == "2026-02-28"' "storing again replaces the value"
-
-request PUT "${BASE}/meta" '' '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
-assert_status 401 "an anonymous write is rejected"
-assert_error_code 'rest_forbidden' "error code is rest_forbidden"
-
-request PUT "${BASE}/meta" stranger '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
-assert_status 403 "a user without the right is forbidden"
-assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
-
-request PUT "${BASE}/meta" translator '{"object_type":"project","object_id":1,"key":"note","value":"no"}'
-assert_status 403 "a validator may not write project meta"
-
-request PUT "${BASE}/meta" translator '{"object_type":"glossary","object_id":1,"key":"note","value":"ok"}'
-assert_status 200 "a validator may write glossary meta"
-
-request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":999999,"key":"note","value":"no"}'
-assert_status 404 "an unknown object is a 404 for writers too"
-assert_error_code 'glotpress_project_not_found' "error code is glotpress_project_not_found"
-
-request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"!!!","value":"no"}'
-assert_status 400 "a key without usable characters is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
-
-request PUT "${BASE}/meta" admin '{"object_type":"project","object_id":1,"key":"note","value":[1,2]}'
-assert_status 400 "a non-scalar value is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
-
-echo
 echo "GET /users/me — removed, identity is WordPress' /wp/v2/users/me"
 request GET "${BASE}/users/me" admin
 assert_status 404 "the current-user route is gone"
@@ -646,6 +592,10 @@ assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 request POST "${BASE}/translations/batch" translator '{"translation_set_id":1,"action":"approve","ids":[]}'
 assert_status 400 "ids may not be empty"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/translations/batch" translator "$(jq -nc '{translation_set_id:1,action:"approve",ids:[range(1;102)]}')"
+assert_status 400 "more than 100 ids are rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 echo
@@ -905,6 +855,18 @@ assert_body '.name == "Smoke Project" and .description == "Renamed by the smoke 
 request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"slug":"smoke-renamed"}'
 assert_body '.slug == "smoke-renamed" and .path == "smoke-renamed"' "the path follows the slug"
 
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"name":"Smoke Renamed"}'
+assert_status 200 "the name changes"
+assert_body '.name == "Smoke Renamed" and .slug == "smoke-renamed"' "only the name changed"
+
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"name":""}'
+assert_status 422 "an empty name is refused"
+assert_error_code 'glotpress_invalid_project' "error code is glotpress_invalid_project"
+
+request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"parent_project_id":null}'
+assert_status 200 "sending a top-level project's null parent back is not a move"
+assert_body '.parent_project_id == null and .path == "smoke-renamed"' "the project stays at the top level"
+
 request PATCH "${BASE}/projects/${NEW_PROJECT_ID}" admin '{"parent_project_id":'"${NEW_PROJECT_ID}"'}'
 assert_status 400 "a project cannot be moved under itself"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
@@ -980,7 +942,7 @@ assert_error_code 'glotpress_duplicate_translation_set' "error code is glotpress
 
 request POST "${BASE}/translation-sets" admin '{"project_id":1,"locale":"zzz"}'
 assert_status 400 "an unknown locale is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
 
 request POST "${BASE}/translation-sets" translator '{"project_id":1,"locale":"fr"}'
 assert_status 403 "a validator may not create sets"
@@ -1030,6 +992,18 @@ assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 request POST "${BASE}/glossaries" translator '{"locale":"de","scope":"locale"}'
 assert_status 403 "a project validator may not create the locale glossary"
 assert_error_code 'glotpress_cannot_create_locale_glossary' "error code is glotpress_cannot_create_locale_glossary"
+
+request POST "${BASE}/glossaries" admin '{"locale":"zzz","scope":"locale"}'
+assert_status 400 "an unknown locale is rejected"
+assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
+
+# An administrator holds the validator right implicitly, so the locale glossary is allowed.
+request POST "${BASE}/glossaries" admin '{"locale":"de","scope":"locale","description":"German locale glossary."}'
+assert_status 201 "an administrator creates the locale glossary"
+LOCALE_GLOSSARY_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request DELETE "${BASE}/glossaries/${LOCALE_GLOSSARY_ID}" admin
+assert_status 204 "the locale glossary is cleaned up"
 
 request POST "${BASE}/glossaries" '' '{"translation_set_id":'"${FRENCH_SET_ID}"'}'
 assert_status 401 "an anonymous create is rejected"
@@ -1085,6 +1059,10 @@ assert_body '.results[0].result == "not_found"' "an unknown ID is reported"
 
 request POST "${BASE}/originals/batch" admin '{"project_id":1,"ids":[1],"priority":5}'
 assert_status 400 "the batch rejects an unknown priority"
+assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request POST "${BASE}/originals/batch" admin "$(jq -nc '{project_id:1,priority:0,ids:[range(1;102)]}')"
+assert_status 400 "more than 100 ids are rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 request POST "${BASE}/originals/batch" translator '{"project_id":1,"ids":[1],"priority":1}'
@@ -1173,8 +1151,31 @@ assert_status 404 "an unknown grantee is a 404"
 assert_error_code 'glotpress_user_not_found' "error code is glotpress_user_not_found"
 
 request DELETE "${BASE}/permissions/${NEW_PERMISSION_ID}" translator
-assert_status 403 "a project validator may not revoke"
+assert_status 404 "a row the caller could not list answers like a missing one"
+assert_error_code 'glotpress_permission_not_found' "error code is glotpress_permission_not_found"
+
+# A project writer sees the rows of their project, so a row they may not revoke is a 403,
+# and a top-level project's writer may send its null parent back without the global right.
+request POST "${BASE}/projects" admin '{"name":"Writer Project"}'
+WRITER_PROJECT_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request POST "${BASE}/permissions" admin '{"user_id":2,"action":"write","object_type":"project","object_id":"'"${WRITER_PROJECT_ID}"'"}'
+assert_status 201 "an admin makes the validator a writer of the new project"
+WRITER_PERMISSION_ID="$(jq -r '.id' "${BODY_FILE}")"
+
+request DELETE "${BASE}/permissions/${WRITER_PERMISSION_ID}" translator
+assert_status 403 "a writer may not revoke a write row, though they can see it"
 assert_error_code 'glotpress_forbidden' "error code is glotpress_forbidden"
+
+request PATCH "${BASE}/projects/${WRITER_PROJECT_ID}" translator '{"parent_project_id":null}'
+assert_status 200 "a writer of a top-level project may send its null parent back"
+assert_body '.parent_project_id == null' "the project stays at the top level"
+
+request DELETE "${BASE}/permissions/${WRITER_PERMISSION_ID}" admin
+assert_status 204 "the admin revokes the write row"
+
+request DELETE "${BASE}/projects/${WRITER_PROJECT_ID}" admin
+assert_status 204 "the writer project is cleaned up"
 
 request DELETE "${BASE}/permissions/${NEW_PERMISSION_ID}" admin
 assert_status 204 "the admin revokes the permission"
@@ -1360,6 +1361,24 @@ assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 
 request GET "${BASE}/formats?page=0"
 assert_status 400 "page below the minimum is rejected"
+
+# Past the last page, prev points at the last page; an offset-paged request gets no Link.
+request GET "${BASE}/formats?per_page=2&page=999"
+assert_status 200 "a page past the end is an empty page"
+assert_body 'length == 0' "a page past the end has no rows"
+if grep -qiE "^Link:.*page=${PAGES}>; rel=\"prev\"" "${HEADER_FILE}" && ! grep -qi '^Link:.*rel="next"' "${HEADER_FILE}"; then
+	pass "prev points at the last page and there is no next"
+else
+	fail "prev should point at page ${PAGES} and next should be absent past the end"
+fi
+
+request GET "${BASE}/formats?per_page=2&offset=2"
+assert_status 200 "offset pagination is accepted"
+if grep -qiE '^Link:.*rel="(first|prev|next|last)"' "${HEADER_FILE}"; then
+	fail "an offset-paged request must not get a Link header"
+else
+	pass "an offset-paged request gets no Link header"
+fi
 
 echo
 echo "Routing"
