@@ -14,9 +14,6 @@
  * vocabulary lives in one place instead of being repeated at each call site. Codes are
  * stable and part of the public contract; see `docs/rest-api/README.md`.
  *
- * Resource-scoped `glotpress_{resource}_not_found` codes are resolved by pattern in
- * `gp_rest_error()` because the resource name is only known at call time.
- *
  * @since 4.2.0
  *
  * @return array<string,array{status:int}> Error codes mapped to their metadata.
@@ -30,7 +27,9 @@ function gp_rest_error_registry() {
 		'glotpress_duplicate_translation'          => array( 'status' => 409 ),
 		'glotpress_duplicate_translation_set'      => array( 'status' => 409 ),
 		'glotpress_forbidden'                      => array( 'status' => 403 ),
+		'glotpress_glossary_entry_not_found'       => array( 'status' => 404 ),
 		'glotpress_glossary_entry_storage_failed'  => array( 'status' => 500 ),
+		'glotpress_glossary_not_found'             => array( 'status' => 404 ),
 		'glotpress_glossary_storage_failed'        => array( 'status' => 500 ),
 		'glotpress_import_failed'                  => array( 'status' => 422 ),
 		'glotpress_invalid_format'                 => array( 'status' => 400 ),
@@ -38,12 +37,20 @@ function gp_rest_error_registry() {
 		'glotpress_invalid_pagination'             => array( 'status' => 400 ),
 		'glotpress_invalid_project'                => array( 'status' => 422 ),
 		'glotpress_invalid_translation'            => array( 'status' => 422 ),
+		'glotpress_locale_not_found'               => array( 'status' => 404 ),
+		'glotpress_original_not_found'             => array( 'status' => 404 ),
 		'glotpress_original_storage_failed'        => array( 'status' => 500 ),
+		'glotpress_permission_not_found'           => array( 'status' => 404 ),
 		'glotpress_permission_storage_failed'      => array( 'status' => 500 ),
 		'glotpress_project_has_children'           => array( 'status' => 409 ),
+		'glotpress_project_not_found'              => array( 'status' => 404 ),
 		'glotpress_project_storage_failed'         => array( 'status' => 500 ),
+		'glotpress_settings_storage_failed'        => array( 'status' => 500 ),
+		'glotpress_translation_not_found'          => array( 'status' => 404 ),
+		'glotpress_translation_set_not_found'      => array( 'status' => 404 ),
 		'glotpress_translation_set_storage_failed' => array( 'status' => 500 ),
 		'glotpress_translation_storage_failed'     => array( 'status' => 500 ),
+		'glotpress_user_not_found'                 => array( 'status' => 404 ),
 		'glotpress_warning_not_found'              => array( 'status' => 404 ),
 		'rest_forbidden'                           => array( 'status' => 401 ),
 		'rest_invalid_json'                        => array( 'status' => 400 ),
@@ -56,11 +63,10 @@ function gp_rest_error_registry() {
  * Creates a REST error, resolving its status from the registry.
  *
  * The signature matches `new WP_Error( $code, $message, $data )` so call sites read the
- * same way. Passed `$data` is preserved; `status` is always taken from the registry (or
- * from the `not_found` naming rule) rather than repeated at the call site. A code that is
- * in neither is a programming error: it is reported through `_doing_it_wrong()` and answers
- * `500`. The message is not defaulted from the registry; when none is given, a generic one
- * is used.
+ * same way. Passed `$data` is preserved; `status` is always taken from the registry rather
+ * than repeated at the call site. A code that is not registered is a programming error: it is
+ * reported through `_doing_it_wrong()` and answers `500`. The message is not defaulted from
+ * the registry; when none is given, a generic one is used.
  *
  * @since 4.2.0
  *
@@ -75,8 +81,6 @@ function gp_rest_error( $code, $message = '', $data = array() ) {
 
 	if ( isset( $registry[ $code ] ) ) {
 		$status = $registry[ $code ]['status'];
-	} elseif ( preg_match( '/^glotpress_[a-z_]+_not_found$/', $code ) ) {
-		$status = 404;
 	}
 
 	if ( ! is_array( $data ) ) {

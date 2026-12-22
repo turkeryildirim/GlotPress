@@ -88,13 +88,15 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 				'description'       => __( 'Number of items per page in the translation editor.', 'glotpress' ),
 				'type'              => 'integer',
 				'minimum'           => 1,
+				'maximum'           => 500,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
 			),
 			'default_sort' => array(
-				'description'       => __( 'How the translation editor sorts strings by default. Both keys are optional; an omitted key keeps its current value.', 'glotpress' ),
-				'type'              => 'object',
-				'properties'        => array(
+				'description'          => __( 'How the translation editor sorts strings by default. Both keys are optional; an omitted key keeps its current value.', 'glotpress' ),
+				'type'                 => 'object',
+				'additionalProperties' => false,
+				'properties'           => array(
 					'by'  => array(
 						'description' => __( 'Field to sort by.', 'glotpress' ),
 						'type'        => 'string',
@@ -106,8 +108,8 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 						'enum'        => array( 'asc', 'desc' ),
 					),
 				),
-				'sanitize_callback' => 'rest_sanitize_request_arg',
-				'validate_callback' => 'rest_validate_request_arg',
+				'sanitize_callback'    => 'rest_sanitize_request_arg',
+				'validate_callback'    => 'rest_validate_request_arg',
 			),
 			'timezone'     => array(
 				'description'       => __( 'Timezone the user sees dates in. An empty string, or the site timezone, follows the site.', 'glotpress' ),
@@ -140,13 +142,15 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 	 * @since 4.2.0
 	 *
 	 * @param WP_REST_Request $request The request.
-	 * @return WP_REST_Response The response.
+	 * @return WP_REST_Response|WP_Error The response or a storage error.
 	 */
 	public function update_item( $request ) {
-		$user_id = get_current_user_id();
+		$user_id  = get_current_user_id();
+		$expected = array();
 
 		if ( null !== $request->get_param( 'per_page' ) ) {
-			update_user_option( $user_id, 'gp_per_page', (int) $request->get_param( 'per_page' ) );
+			$expected['gp_per_page'] = (int) $request->get_param( 'per_page' );
+			update_user_option( $user_id, 'gp_per_page', $expected['gp_per_page'] );
 		}
 
 		$default_sort = $request->get_param( 'default_sort' );
@@ -157,20 +161,35 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 				$current = self::DEFAULT_SORT;
 			}
 
-			update_user_option(
-				$user_id,
-				'gp_default_sort',
-				wp_parse_args( is_array( $default_sort ) ? $default_sort : array(), $current )
-			);
+			$expected['gp_default_sort'] = wp_parse_args( is_array( $default_sort ) ? $default_sort : array(), $current );
+			update_user_option( $user_id, 'gp_default_sort', $expected['gp_default_sort'] );
 		}
 
 		if ( null !== $request->get_param( 'timezone' ) ) {
 			$timezone = gp_sanitize_timezone( (string) $request->get_param( 'timezone' ) );
 
 			if ( '' === $timezone || gp_get_site_timezone_choice() === $timezone ) {
-				delete_user_option( $user_id, 'gp_timezone' );
+				// An unprefixed user option would surface again after deleting the site option.
+				if ( metadata_exists( 'user', $user_id, 'gp_timezone' ) ) {
+					update_user_option( $user_id, 'gp_timezone', '' );
+					$expected['gp_timezone'] = '';
+				} else {
+					delete_user_option( $user_id, 'gp_timezone' );
+					$expected['gp_timezone'] = false;
+				}
 			} else {
 				update_user_option( $user_id, 'gp_timezone', $timezone );
+				$expected['gp_timezone'] = $timezone;
+			}
+		}
+
+		foreach ( $expected as $option => $value ) {
+			$stored = get_user_option( $option, $user_id );
+			if ( 'gp_per_page' === $option && false !== $stored ) {
+				$stored = (int) $stored;
+			}
+			if ( $stored !== $value ) {
+				return gp_rest_error( 'glotpress_settings_storage_failed', __( 'Could not save the settings.', 'glotpress' ) );
 			}
 		}
 
@@ -231,6 +250,8 @@ class GP_REST_Settings_Controller extends GP_REST_Controller {
 	 * @return WP_REST_Response The response.
 	 */
 	public function prepare_item_for_response( $settings, $request ) {
+		$settings = $this->add_additional_fields_to_object( $settings, $request, 'glotpress_settings' );
+
 		$response = rest_ensure_response( $settings );
 
 		$response->add_link(

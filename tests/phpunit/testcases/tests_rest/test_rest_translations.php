@@ -1272,7 +1272,7 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
-	 * Sad path: a refused approval does not leave the new row behind.
+	 * Sad path: a status change refused once the row exists does not leave the row behind.
 	 */
 	public function test_post_item_does_not_leave_a_row_when_approval_is_refused() {
 		list( $project, $set ) = $this->write_set();
@@ -1287,7 +1287,11 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 
 		wp_set_current_user( $this->factory->user->create_admin() );
 
-		add_filter( 'gp_pre_can_set_translation_status', '__return_false' );
+		// Only the stored row is refused, so the check made before storing still passes.
+		$refuse_stored = static function ( $verdict, $translation ) {
+			return $translation->id ? false : $verdict;
+		};
+		add_filter( 'gp_pre_can_set_translation_status', $refuse_stored, 10, 2 );
 
 		$response = $this->dispatch(
 			'POST',
@@ -1300,7 +1304,7 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 			)
 		);
 
-		remove_filter( 'gp_pre_can_set_translation_status', '__return_false' );
+		remove_filter( 'gp_pre_can_set_translation_status', $refuse_stored );
 
 		$this->assertStatus( 500, $response );
 		$this->assertErrorCode( 'glotpress_translation_storage_failed', $response );
@@ -3122,8 +3126,7 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'zzz' ) );
 
 		$this->assertStatus( 400, $response );
-		$this->assertErrorCode( 'rest_invalid_param', $response );
-		$this->assertArrayHasKey( 'locale', $response->get_data()['data']['params'] );
+		$this->assertErrorCode( 'glotpress_invalid_locale', $response );
 	}
 
 	/**
@@ -3683,5 +3686,1043 @@ class GP_Test_REST_Translations_Controller extends GP_UnitTestCase_REST {
 		}
 
 		$this->fail( 'No PATCH endpoint documented.' );
+	}
+
+	/**
+	 * Submits a translation through the REST API.
+	 *
+	 * @param GP_Translation_Set $set      The translation set.
+	 * @param GP_Original        $original The original.
+	 * @param string             $form     The translated text.
+	 * @param string             $status   The requested status.
+	 * @return WP_REST_Response The response.
+	 */
+	private function submit( $set, $original, $form, $status = 'waiting' ) {
+		return $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'translations'       => array( $form ),
+				'status'             => $status,
+			)
+		);
+	}
+
+	/**
+	 * Returns the name of the database lock of one original in one set.
+	 *
+	 * @param GP_Translation_Set $set      The translation set.
+	 * @param GP_Original        $original The original.
+	 * @return string The lock name.
+	 */
+	private function submission_lock( $set, $original ) {
+		global $wpdb;
+
+		return 'gp_rest_' . md5( DB_NAME . ':' . $wpdb->gp_projects . ':translation:' . $set->id . ':' . $original->id );
+	}
+
+	/**
+	 * A project writer without the approve right is refused before anything is stored.
+	 */
+	public function test_post_item_current_by_a_writer_without_approve_stores_nothing() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->original_in( $project );
+
+		$user_id = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => $project->id,
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$created = did_action( 'gp_translation_created' );
+
+		$response = $this->submit( $set, $original, 'Hallo', 'current' );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+		$this->assertSame( $created, did_action( 'gp_translation_created' ) );
+		$this->assertEmpty( GP::$translation->find_many( array( 'original_id' => $original->id ) ) );
+	}
+
+	/**
+	 * The model's post filter can refuse the approval before anything is stored.
+	 */
+	public function test_post_item_current_refused_by_the_post_filter_stores_nothing() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->original_in( $project );
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		add_filter( 'gp_can_set_translation_status', '__return_false' );
+		$response = $this->submit( $set, $original, 'Hallo', 'current' );
+		remove_filter( 'gp_can_set_translation_status', '__return_false' );
+
+		$this->assertStatus( 403, $response );
+		$this->assertEmpty( GP::$translation->find_many( array( 'original_id' => $original->id ) ) );
+	}
+
+	/**
+	 * The status filter of the model can also grant the approval.
+	 */
+	public function test_post_item_current_honours_the_status_filter() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->original_in( $project );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		add_filter( 'gp_pre_can_set_translation_status', '__return_true' );
+		$response = $this->submit( $set, $original, 'Hallo', 'current' );
+		remove_filter( 'gp_pre_can_set_translation_status', '__return_true' );
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( 'current', $response->get_data()['status'] );
+	}
+
+	/**
+	 * The duplicate check and the creation of a submission run under one lock.
+	 */
+	public function test_post_item_stores_under_a_lock() {
+		global $wpdb;
+
+		list( $project, $set ) = $this->write_set();
+		$original = $this->original_in( $project );
+		$lock     = $this->submission_lock( $set, $original );
+
+		wp_set_current_user( $this->factory->user->create() );
+
+		$held = null;
+		add_action(
+			'gp_translation_created',
+			static function () use ( &$held, $wpdb, $lock ) {
+				$held = $wpdb->get_var( $wpdb->prepare( 'SELECT IS_USED_LOCK(%s)', $lock ) );
+			}
+		);
+
+		$this->assertStatus( 201, $this->submit( $set, $original, 'Hallo' ) );
+		$this->assertNotNull( $held );
+		$this->assertSame( '1', (string) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', $lock ) ) );
+	}
+
+	/**
+	 * A busy lock stops a submission and a copy before they write.
+	 */
+	public function test_busy_lock_stores_nothing() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->original_in( $project );
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$busy = static function ( $query ) {
+			return false !== strpos( $query, 'SELECT GET_LOCK(' ) ? 'SELECT 0' : $query;
+		};
+		add_filter( 'query', $busy );
+		$response = $this->submit( $set, $original, 'Hallo' );
+		$batch    = $this->batch( $set, 'copy-original', array( $original->id . '-' ) );
+		remove_filter( 'query', $busy );
+
+		$this->assertStatus( 500, $response );
+		$this->assertErrorCode( 'glotpress_translation_storage_failed', $response );
+		$this->assertSame( 'error', $batch->get_data()['results'][0]['result'] );
+		$this->assertEmpty( GP::$translation->find_many( array( 'original_id' => $original->id ) ) );
+	}
+
+	/**
+	 * Runs a batch request.
+	 *
+	 * @param GP_Translation_Set $set    The translation set.
+	 * @param string             $action The action.
+	 * @param array              $ids    The IDs.
+	 * @return WP_REST_Response The response.
+	 */
+	private function batch( $set, $action, $ids ) {
+		return $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => $action,
+				'ids'                => $ids,
+			)
+		);
+	}
+
+	/**
+	 * Discarding a warning leaves a status changed in the meantime alone.
+	 */
+	public function test_delete_warning_writes_only_the_warnings() {
+		global $wpdb;
+
+		list( $project, $set ) = $this->write_set();
+		$translation = $this->warned_translation( $set, $this->original_in( $project ), array( 0 => array( 'placeholder' => 'Missing.' ) ) );
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		// Stands for a request that changes the status after this one has read the row.
+		add_action(
+			'gp_warning_discarded',
+			static function () use ( $wpdb, $translation ) {
+				$wpdb->update( $wpdb->gp_translations, array( 'status' => 'rejected' ), array( 'id' => $translation->id ) );
+			}
+		);
+		$saved = did_action( 'gp_translation_saved' );
+
+		$response = $this->dispatch( 'DELETE', "/translations/{$translation->id}/warnings/placeholder" );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'rejected', $response->get_data()['status'] );
+		$this->assertNull( $response->get_data()['warnings'] );
+		$this->assertNull( $wpdb->get_var( $wpdb->prepare( "SELECT warnings FROM {$wpdb->gp_translations} WHERE id = %d", $translation->id ) ) );
+		$this->assertSame( $saved + 1, did_action( 'gp_translation_saved' ) );
+	}
+
+	/**
+	 * Every batch report matches the registered schema, whatever the result.
+	 */
+	public function test_batch_reports_match_the_schema() {
+		list( $project, $set )   = $this->write_set();
+		list( $other, $foreign ) = $this->write_set();
+
+		$broken   = $this->translation_of(
+			$set,
+			$this->original_in( $project, array( 'singular' => 'Hello %s' ) ),
+			array(
+				'status'        => 'waiting',
+				'translation_0' => 'Hallo %1$s und %2$s',
+			)
+		);
+		$good     = $this->translation_of( $set, $this->original_in( $project ), array( 'status' => 'waiting' ) );
+		$outside  = $this->translation_of( $foreign, $this->original_in( $other ), array( 'status' => 'waiting' ) );
+		$empty    = $this->original_in( $project );
+		$unusable = $this->original_in( $project, array( 'singular' => 'Hello' . "\x01" . 'world' ) );
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		$schema = $this->dispatch( 'OPTIONS', '/translations/batch' )->get_data()['schema'];
+		$this->assertSame( 'glotpress_translation_batch_report', $schema['title'] );
+		$properties = $schema['properties']['results']['items']['properties'];
+
+		$seen = array();
+		foreach (
+			array(
+				$this->batch( $set, 'approve', array( $broken->id, $good->id, $outside->id, 999999, 'x', $empty->id . '-' ) ),
+				$this->batch( $set, 'copy-original', array( $empty->id . '-', $good->original_id . '-', $unusable->id . '-' ) ),
+			) as $response
+		) {
+			$data = $response->get_data();
+			$this->assertTrue( rest_validate_value_from_schema( $data, $schema ) );
+
+			foreach ( $data['results'] as $entry ) {
+				$this->assertSame( array(), array_diff( array_keys( $entry ), array_keys( $properties ) ) );
+				$seen[] = $entry['result'];
+			}
+		}
+
+		$seen = array_values( array_unique( $seen ) );
+		$this->assertSame( array(), array_diff( $seen, $properties['result']['enum'] ) );
+		// `error` is the one value left, which a busy lock produces.
+		$this->assertSame( array( 'error' ), array_values( array_diff( $properties['result']['enum'], $seen ) ) );
+	}
+
+	/**
+	 * A row ID pairing a translation with another original names no row.
+	 */
+	public function test_batch_refuses_a_mismatched_row_id() {
+		list( $project, $set ) = $this->write_set();
+		$translation = $this->translation_of( $set, $this->original_in( $project ), array( 'status' => 'waiting' ) );
+		$other       = $this->original_in( $project );
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		foreach ( array( 'approve', 'copy-original' ) as $action ) {
+			$data = $this->batch( $set, $action, array( $other->id . '-' . $translation->id ) )->get_data();
+
+			$this->assertSame( 'not_found', $data['results'][0]['result'] );
+
+			// Indistinguishable from a translation that does not exist.
+			$missing = $this->batch( $set, $action, array( $other->id . '-999999' ) )->get_data();
+			$this->assertSame( 'not_found', $missing['results'][0]['result'] );
+			$this->assertSame( array_keys( $missing['results'][0] ), array_keys( $data['results'][0] ) );
+		}
+
+		$this->assertSame( 'waiting', GP::$translation->get( $translation->id )->status );
+		$this->assertCount( 1, GP::$translation->find_many( array( 'translation_set_id' => $set->id ) ) );
+	}
+
+	/**
+	 * Fields registered for translations are served on every read.
+	 */
+	public function test_registered_fields_are_served() {
+		global $wp_rest_additional_fields;
+
+		list( $plugin, $dev ) = $this->strings_project();
+		$translation = $this->string_unit( $dev, 'current' );
+
+		register_rest_field(
+			'glotpress_translation',
+			'test_field',
+			array(
+				'get_callback' => static function ( $data ) {
+					return 'for ' . $data['original_id'];
+				},
+				'schema'       => array( 'type' => 'string' ),
+			)
+		);
+
+		$item    = $this->dispatch( 'GET', "/translations/{$translation->id}" )->get_data();
+		$items   = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $dev->id ) )->get_data();
+		$strings = $this->dispatch( 'GET', "/projects/{$plugin->id}/strings", array( 'locale' => 'de' ) )->get_data();
+
+		unset( $wp_rest_additional_fields['glotpress_translation'] );
+
+		foreach ( array( $item, $items[0], $strings[0] ) as $row ) {
+			$this->assertSame( 'for ' . $translation->original_id, $row['test_field'] );
+		}
+	}
+
+	/**
+	 * The strings collection leaves out inactive sub-projects, never the addressed project.
+	 */
+	public function test_get_project_strings_skips_inactive_sub_projects() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+		$this->string_unit( $dev, 'current' );
+		$kept = $this->string_unit( $stable, 'current' );
+
+		GP::$project->get( $dev->project_id )->save( array( 'active' => 0 ) );
+
+		$route = "/projects/{$plugin->id}/strings";
+		$this->assertSame( array( $kept->id ), $this->ids( $this->dispatch( 'GET', $route, array( 'locale' => 'de' ) ) ) );
+		$this->assertStatus(
+			400,
+			$this->dispatch(
+				'GET',
+				$route,
+				array(
+					'locale'             => 'de',
+					'translation_set_id' => $dev->id,
+				)
+			)
+		);
+		$this->assertStatus( 200, $this->dispatch( 'GET', "/projects/{$dev->project_id}/strings", array( 'locale' => 'de' ) ) );
+	}
+
+	/**
+	 * The sets are resolved in one query, without listing the project tree first.
+	 */
+	public function test_get_project_strings_resolves_the_sets_with_one_query() {
+		list( $plugin ) = $this->strings_project();
+
+		$queries = array();
+		$record  = static function ( $query ) use ( &$queries ) {
+			$queries[] = $query;
+			return $query;
+		};
+		add_filter( 'query', $record );
+		$this->assertStatus( 200, $this->dispatch( 'GET', "/projects/{$plugin->id}/strings", array( 'locale' => 'de' ) ) );
+		remove_filter( 'query', $record );
+
+		$this->assertCount( 0, preg_grep( '/^SELECT id FROM \S*gp_projects/', $queries ) );
+		$this->assertCount( 1, preg_grep( '/INNER JOIN \S*gp_projects/', $queries ) );
+	}
+
+	/**
+	 * Creates strings of every category in two sets of a project tree.
+	 *
+	 * @return array `[ plugin, dev set, stable set, secret translation ]`.
+	 */
+	private function mixed_strings() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		foreach ( array( $dev, $stable ) as $set ) {
+			$this->string_unit( $set, 'current' );
+			$this->string_unit( $set, 'waiting' );
+		}
+		foreach ( array( $dev, $stable ) as $set ) {
+			$this->string_unit( $set, 'fuzzy' );
+			$this->string_unit( $set, 'rejected' );
+			$this->original_in( GP::$project->get( $set->project_id ) );
+			$this->string_unit( $set, 'current', array( 'priority' => -2 ) );
+		}
+
+		$secret = $this->string_unit( $stable, 'current' );
+		GP::$original->get( $secret->original_id )->save( array( 'singular' => 'Secret' ) );
+
+		foreach ( array( $dev, $stable ) as $set ) {
+			$warned = $this->string_unit( $set, 'waiting' );
+			$warned->save( array( 'warnings' => array( 0 => array( 'placeholder' => 'Missing.' ) ) ) );
+		}
+
+		// Several translations of one original, so a page can end between them.
+		$this->translation_of(
+			$stable,
+			GP::$original->get( $secret->original_id ),
+			array( 'status' => 'waiting' )
+		);
+		$this->string_unit( $dev, 'waiting', array( 'singular' => 'Last' ) );
+
+		return array( $plugin, $dev, $stable, $secret );
+	}
+
+	/**
+	 * Returns the row keys and total of every page of a strings category.
+	 *
+	 * @param GP_Project $project The project.
+	 * @param string     $filter  The category.
+	 * @return array The keys in order, and the totals reported.
+	 */
+	private function string_pages( $project, $filter ) {
+		$keys   = array();
+		$totals = array();
+		$page   = 1;
+
+		do {
+			$response = $this->dispatch(
+				'GET',
+				"/projects/{$project->id}/strings",
+				array(
+					'locale'   => 'de',
+					'filter'   => $filter,
+					'per_page' => 3,
+					'page'     => $page++,
+				)
+			);
+			foreach ( $response->get_data() as $row ) {
+				$keys[] = array( $row['original_id'], $row['id'], $row['translation_set_id'], $row['status'], $row['date_added'], $row['original_status'] );
+			}
+			$totals[] = $response->get_headers()['X-WP-Total'];
+		} while ( $response->get_data() );
+
+		return array( $keys, array_unique( $totals ) );
+	}
+
+	/**
+	 * With a legacy query filter the sets are queried one by one, with the same result.
+	 */
+	public function test_get_project_strings_is_unchanged_by_an_idle_legacy_filter() {
+		list( $plugin, $dev, $stable ) = $this->mixed_strings();
+
+		foreach ( array( 'all', 'translated', 'untranslated', 'waiting', 'fuzzy', 'warnings' ) as $filter ) {
+			$plain = $this->string_pages( $plugin, $filter );
+
+			$seen     = array();
+			$identity = static function ( $clauses, $set ) use ( &$seen ) {
+				$seen[ $set->id ] = true;
+				return $clauses;
+			};
+			add_filter( 'gp_for_translation_clauses', $identity, 10, 2 );
+			$filtered = $this->string_pages( $plugin, $filter );
+			remove_filter( 'gp_for_translation_clauses', $identity );
+
+			$this->assertSame( array( $dev->id, $stable->id ), array_keys( $seen ), $filter );
+			$this->assertNotEmpty( $plain[0], $filter );
+			$this->assertSame( $plain, $filtered, $filter );
+			$this->assertSame( array( count( $plain[0] ) ), $plain[1], $filter );
+		}
+	}
+
+	/**
+	 * Every read hides what the legacy where and clauses filters hide.
+	 */
+	public function test_reads_honour_the_legacy_query_filters() {
+		list( $plugin, , $stable, $secret ) = $this->mixed_strings();
+
+		$seen  = array();
+		$where = static function ( $conditions, $set ) use ( &$seen ) {
+			$seen[]       = (int) $set->id;
+			$conditions[] = "o.singular NOT LIKE 'Secret%'";
+			return $conditions;
+		};
+
+		$clauses = static function ( $pieces, $set, $filters, $sort ) {
+			$pieces['where'] .= " AND o.singular <> 'Secret'";
+			return $pieces;
+		};
+
+		$total = function ( $route, $args ) {
+			return $this->dispatch( 'GET', $route, $args + array( 'per_page' => 100 ) )->get_headers()['X-WP-Total'];
+		};
+
+		$strings = array( "/projects/{$plugin->id}/strings", array( 'locale' => 'de' ) );
+		$list    = array( '/translations', array( 'translation_set_id' => $stable->id ) );
+		$before  = array( $total( ...$strings ), $total( ...$list ) );
+
+		foreach ( array(
+			array( 'gp_for_translation_where', $where, 2 ),
+			array( 'gp_for_translation_clauses', $clauses, 4 ),
+		) as list( $hook, $callback, $arguments ) ) {
+			add_filter( $hook, $callback, 10, $arguments );
+
+			// The secret original has a current and a waiting translation.
+			$this->assertSame( array( $before[0] - 2, $before[1] - 2 ), array( $total( ...$strings ), $total( ...$list ) ), $hook );
+			$this->assertNotContains( $secret->id, $this->ids( $this->dispatch( 'GET', $strings[0], $strings[1] + array( 'per_page' => 100 ) ) ), $hook );
+			$this->assertNotContains( $secret->id, $this->ids( $this->dispatch( 'GET', $list[0], $list[1] + array( 'per_page' => 100 ) ) ), $hook );
+			$this->assertStatus( 404, $this->dispatch( 'GET', "/translations/{$secret->id}" ), $hook );
+
+			remove_filter( $hook, $callback );
+		}
+
+		$this->assertContains( (int) $stable->id, $seen );
+		$this->assertStatus( 200, $this->dispatch( 'GET', "/translations/{$secret->id}" ) );
+	}
+
+	/**
+	 * The legacy rows filter gets rows shaped like the editor's, and can drop them.
+	 */
+	public function test_reads_honour_the_legacy_rows_filter() {
+		list( $plugin, , $stable, $secret ) = $this->mixed_strings();
+
+		$shapes = array();
+		$hide   = static function ( $rows, $set ) use ( &$shapes, $secret ) {
+			foreach ( $rows as $row ) {
+				$shapes[] = array_keys( get_object_vars( $row ) );
+			}
+			return array_filter(
+				$rows,
+				static function ( $row ) use ( $secret ) {
+					return (int) $row->original_id !== (int) $secret->original_id;
+				}
+			);
+		};
+		add_filter( 'gp_for_translation_rows', $hide, 10, 2 );
+
+		GP::$translation->for_translation( GP::$project->get( $stable->project_id ), $stable, 'no-limit' );
+		$legacy = $shapes[0];
+		$shapes = array();
+
+		$strings = $this->dispatch(
+			'GET',
+			"/projects/{$plugin->id}/strings",
+			array(
+				'locale'   => 'de',
+				'per_page' => 100,
+			)
+		);
+		$list    = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $stable->id ) );
+		$item    = $this->dispatch( 'GET', "/translations/{$secret->id}" );
+
+		remove_filter( 'gp_for_translation_rows', $hide );
+
+		$this->assertNotContains( $secret->id, $this->ids( $strings ) );
+		$this->assertNotContains( $secret->id, $this->ids( $list ) );
+		$this->assertStatus( 404, $item );
+		foreach ( $shapes as $shape ) {
+			$this->assertSame( $legacy, $shape );
+		}
+		$this->assertSame( 'current', $this->dispatch( 'GET', "/translations/{$secret->id}" )->get_data()['status'] );
+	}
+
+	/**
+	 * Creates a set holding the rows the legacy parity tests act on.
+	 *
+	 * @return array `[ project, set, originals by name, translations by name ]`.
+	 */
+	private function parity_fixture() {
+		list( $project, $set ) = $this->write_set();
+
+		$originals = array(
+			'approve' => $this->original_in( $project, array( 'singular' => 'Approve me' ) ),
+			'broken'  => $this->original_in( $project, array( 'singular' => 'Hello %s' ) ),
+			'empty'   => $this->original_in(
+				$project,
+				array(
+					'singular' => 'One file',
+					'plural'   => 'Many files',
+				)
+			),
+			'taken'   => $this->original_in( $project, array( 'singular' => 'Taken' ) ),
+		);
+		$author    = $this->factory->user->create();
+
+		$translations = array();
+		foreach (
+			array(
+				'old'    => array( 'approve', 'current', 'Alt' ),
+				'new'    => array( 'approve', 'waiting', 'Neu' ),
+				'broken' => array( 'broken', 'waiting', 'Hallo %1$s und %2$s' ),
+				'taken'  => array( 'taken', 'fuzzy', 'Belegt' ),
+			) as $name => list( $original, $status, $form )
+		) {
+			$translations[ $name ] = $this->translation_of(
+				$set,
+				$originals[ $original ],
+				array(
+					'status'        => $status,
+					'translation_0' => $form,
+					'user_id'       => $author,
+				)
+			);
+		}
+
+		return array( $project, $set, $originals, $translations );
+	}
+
+	/**
+	 * Returns what the translations of a set hold, comparable between two fixtures.
+	 *
+	 * @param GP_Translation_Set $set The set.
+	 * @return array[] The rows.
+	 */
+	private function rows_of( $set ) {
+		$rows = array();
+		foreach ( GP::$translation->find_many( array( 'translation_set_id' => $set->id ), 'id ASC' ) as $translation ) {
+			$rows[] = array(
+				GP::$original->get( $translation->original_id )->singular,
+				$translation->status,
+				$translation->translation_0,
+				$translation->translation_1,
+				(int) $translation->user_id === get_current_user_id(),
+				(int) $translation->user_id_last_modified,
+				$translation->warnings,
+			);
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Returns a legacy route handler that does not end the process.
+	 *
+	 * @return GP_Route_Translation The route.
+	 */
+	private function legacy_route() {
+		$route               = new GP_Route_Translation();
+		$route->fake_request = true;
+		$route->errors       = array();
+		$route->notices      = array();
+
+		return $route;
+	}
+
+	/**
+	 * The batch actions leave the rows the legacy bulk route leaves.
+	 */
+	public function test_batch_matches_the_legacy_bulk_route() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+
+		foreach ( array( 'approve', 'reject', 'changesrequested', 'fuzzy', 'copy-original' ) as $action ) {
+			$results = array();
+
+			foreach ( array( 'legacy', 'rest' ) as $side ) {
+				list( $project, $set, $originals, $translations ) = $this->parity_fixture();
+
+				if ( 'copy-original' === $action ) {
+					list( , , , $others ) = $this->parity_fixture();
+
+					// A translation part that names nothing, or a translation of another set, drops the row.
+					$ids = array(
+						$originals['empty']->id . '-999999',
+						$originals['empty']->id . '-' . $others['new']->id,
+						$originals['taken']->id . '-',
+						$originals['broken']->id . '-',
+					);
+				} else {
+					$ids = array(
+						$translations['new']->original_id . '-' . $translations['new']->id,
+						$translations['broken']->original_id . '-' . $translations['broken']->id,
+						// The two parts of this one do not belong together.
+						$originals['empty']->id . '-' . $translations['taken']->id,
+					);
+				}
+
+				if ( 'rest' === $side ) {
+					$this->assertStatus( 200, $this->batch( $set, $action, $ids ) );
+				} else {
+					$_POST['bulk']               = array(
+						'action'      => $action,
+						'row-ids'     => implode( ',', $ids ),
+						'redirect_to' => '/',
+					);
+					$_REQUEST['_gp_route_nonce'] = wp_create_nonce( 'bulk-actions' );
+
+					$this->legacy_route()->bulk_post( $project->path, $set->locale, $set->slug );
+					unset( $_POST['bulk'], $_REQUEST['_gp_route_nonce'] );
+				}
+
+				$results[ $side ] = $this->rows_of( $set );
+			}
+
+			$this->assertSame( $results['legacy'], $results['rest'], $action );
+		}
+	}
+
+	/**
+	 * A submission leaves the rows the legacy submit route leaves, refusals included.
+	 */
+	public function test_post_item_matches_the_legacy_submit_route() {
+		$admin = $this->factory->user->create_admin();
+		$user  = $this->factory->user->create();
+
+		$cases = array(
+			'waiting suggestion'     => array( $user, 'approve', 'Vorschlag', 'waiting' ),
+			'approver submission'    => array( $admin, 'approve', 'Freigegeben', 'current' ),
+			'duplicate of current'   => array( $user, 'approve', 'Alt', 'waiting' ),
+			'duplicate of waiting'   => array( $user, 'approve', 'Neu', 'waiting' ),
+			'duplicate of fuzzy'     => array( $user, 'taken', 'Belegt', 'waiting' ),
+			'resubmitted rejection'  => array( $user, 'empty', 'Abgelehnt', 'waiting' ),
+			'submission with errors' => array( $user, 'broken', 'Nein %1$s %2$s', 'waiting' ),
+		);
+
+		foreach ( $cases as $case => list( $user_id, $name, $form, $status ) ) {
+			$results = array();
+
+			foreach ( array( 'legacy', 'rest' ) as $side ) {
+				list( $project, $set, $originals ) = $this->parity_fixture();
+				$original                          = $originals[ $name ];
+				$this->translation_of(
+					$set,
+					$originals['empty'],
+					array(
+						'status'        => 'rejected',
+						'translation_0' => 'Abgelehnt',
+					)
+				);
+				wp_set_current_user( $user_id );
+
+				if ( 'rest' === $side ) {
+					$this->submit( $set, $original, $form, $status );
+				} else {
+					$_POST                       = array(
+						'original_id' => $original->id,
+						'translation' => array( $original->id => array( $form ) ),
+						'status'      => $status,
+					);
+					$_REQUEST['_gp_route_nonce'] = wp_create_nonce( 'add-translation_' . $original->id );
+
+					ob_start();
+					try {
+						$this->legacy_route()->translations_post( $project->path, $set->locale, $set->slug );
+					} catch ( GP_Route_Exit_Exception $e ) {
+						unset( $e ); // A refusal ends the request.
+					}
+					ob_end_clean();
+					$_POST = array();
+					unset( $_REQUEST['_gp_route_nonce'] );
+				}
+
+				$results[ $side ] = $this->rows_of( $set );
+			}
+
+			$this->assertSame( $results['legacy'], $results['rest'], $case );
+		}
+	}
+
+	/**
+	 * Sad path: a status update the database refuses is reported, not echoed.
+	 */
+	public function test_a_refused_bulk_rejection_is_reported_as_an_error() {
+		global $wpdb;
+
+		wp_set_current_user( $this->factory->user->create_admin() );
+		$set         = $this->factory->translation_set->create_with_project_and_locale();
+		$original    = $this->factory->original->create( array( 'project_id' => $set->project_id ) );
+		$translation = $this->factory->translation->create(
+			array(
+				'original_id'        => $original->id,
+				'translation_set_id' => $set->id,
+				'status'             => 'waiting',
+			)
+		);
+
+		$fail     = static function ( $query ) use ( $wpdb ) {
+			return 0 === strpos( $query, "UPDATE `{$wpdb->gp_translations}`" ) ? 'UPDATE gp_missing_table SET id = 1' : $query;
+		};
+		$suppress = $wpdb->suppress_errors();
+		add_filter( 'query', $fail );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations/batch',
+			array(
+				'translation_set_id' => $set->id,
+				'action'             => 'reject',
+				'ids'                => array( $translation->id ),
+			)
+		);
+
+		remove_filter( 'query', $fail );
+		$wpdb->suppress_errors( $suppress );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'error', $response->get_data()['results'][0]['result'] );
+		$this->assertSame( 'waiting', GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * Projects the `gp_projects` filter hides are left out of the strings of the tree.
+	 */
+	public function test_project_strings_leave_out_hidden_projects() {
+		$root   = $this->factory->project->create( array( 'active' => 1 ) );
+		$locale = $this->factory->locale->create();
+		$ids    = array();
+
+		foreach ( array( 'shown', 'hidden' ) as $name ) {
+			$project      = $this->factory->project->create(
+				array(
+					'name'              => $name,
+					'active'            => 1,
+					'parent_project_id' => $root->id,
+				)
+			);
+			$ids[ $name ] = (int) $project->id;
+			$this->factory->translation_set->create(
+				array(
+					'project_id' => $project->id,
+					'locale'     => $locale->slug,
+				)
+			);
+			$this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'singular'   => $name,
+				)
+			);
+		}
+
+		$hide = static function ( $projects ) use ( $ids ) {
+			return array_filter(
+				$projects,
+				static function ( $project ) use ( $ids ) {
+					return (int) $project->id !== $ids['hidden'];
+				}
+			);
+		};
+		add_filter( 'gp_projects', $hide );
+
+		$tree = $this->dispatch( 'GET', "/projects/{$root->id}/strings", array( 'locale' => $locale->slug ) );
+		$item = $this->dispatch( 'GET', "/projects/{$ids['hidden']}/strings", array( 'locale' => $locale->slug ) );
+
+		remove_filter( 'gp_projects', $hide );
+
+		$this->assertStatus( 200, $tree );
+		$this->assertSame( array( 'shown' ), wp_list_pluck( $tree->get_data(), 'singular' ) );
+		$this->assertStatus( 404, $item );
+		$this->assertErrorCode( 'glotpress_project_not_found', $item );
+	}
+
+	/**
+	 * Data provider: every status.
+	 *
+	 * @return array[]
+	 */
+	public function listed_statuses() {
+		return array(
+			'current'          => array( 'current' ),
+			'waiting'          => array( 'waiting' ),
+			'rejected'         => array( 'rejected' ),
+			'fuzzy'            => array( 'fuzzy' ),
+			'old'              => array( 'old' ),
+			'changesrequested' => array( 'changesrequested' ),
+		);
+	}
+
+	/**
+	 * Each status filter returns only the rows with that status.
+	 *
+	 * @dataProvider listed_statuses
+	 *
+	 * @param string $status The status.
+	 */
+	public function test_get_items_filters_by_each_status( $status ) {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$ids = array();
+		foreach ( array( 'current', 'waiting', 'rejected', 'fuzzy', 'old', 'changesrequested' ) as $each ) {
+			$ids[ $each ] = $this->make_translation( $set, array( 'status' => $each ) )->id;
+		}
+
+		$response = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $set->id, 'status' => $status ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $ids[ $status ] ), $this->ids( $response ) );
+		$this->assertSame( $status, $response->get_data()[0]['status'] );
+	}
+
+	/**
+	 * Data provider: priority filters and the priorities they keep.
+	 *
+	 * @return array[]
+	 */
+	public function translation_priority_filters() {
+		return array(
+			'low'          => array( -1, array( -1 ) ),
+			'normal'       => array( 0, array( 0 ) ),
+			'high and low' => array( array( 1, -1 ), array( -1, 1 ) ),
+		);
+	}
+
+	/**
+	 * priority limits the rows to the originals with any of the values.
+	 *
+	 * @dataProvider translation_priority_filters
+	 *
+	 * @param int|int[] $filter   The priority argument.
+	 * @param int[]     $expected Priorities of the rows returned.
+	 */
+	public function test_get_items_filters_by_each_priority( $filter, $expected ) {
+		list( $project, $set ) = $this->write_set();
+
+		$ids = array();
+		foreach ( array( -1, 0, 1 ) as $priority ) {
+			$original         = $this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'status'     => '+active',
+					'priority'   => $priority,
+				)
+			);
+			$ids[ $priority ] = $this->translation_of( $set, $original )->id;
+		}
+
+		$response = $this->dispatch( 'GET', '/translations', array( 'translation_set_id' => $set->id, 'priority' => $filter ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertEqualSets(
+			array_map(
+				static function ( $priority ) use ( $ids ) {
+					return $ids[ $priority ];
+				},
+				$expected
+			),
+			$this->ids( $response )
+		);
+	}
+
+	/**
+	 * Data provider: a term scope and the field of the original it searches.
+	 *
+	 * @return array[]
+	 */
+	public function original_term_scopes() {
+		return array(
+			'context'    => array( 'context', 'context' ),
+			'references' => array( 'references', 'references' ),
+		);
+	}
+
+	/**
+	 * The context and references scopes search only that field.
+	 *
+	 * @dataProvider original_term_scopes
+	 *
+	 * @param string $scope The term scope.
+	 * @param string $field The original's field that holds the term.
+	 */
+	public function test_get_items_term_searches_the_scoped_field( $scope, $field ) {
+		list( $project, $set ) = $this->write_set();
+
+		$ids = array();
+		foreach ( array( 'singular', 'context', 'references' ) as $holder ) {
+			$original       = $this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'status'     => '+active',
+					$holder      => 'needle',
+				)
+			);
+			$ids[ $holder ] = $this->translation_of( $set, $original )->id;
+		}
+
+		$response = $this->dispatch(
+			'GET',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'term'               => 'needle',
+				'term_scope'         => $scope,
+			)
+		);
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $ids[ $field ] ), $this->ids( $response ) );
+	}
+
+	/**
+	 * status=waiting sent explicitly stores a waiting row, even for a validator.
+	 */
+	public function test_post_item_stores_an_explicit_waiting_status() {
+		list( $project, $set ) = $this->write_set();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translations',
+			array(
+				'translation_set_id' => $set->id,
+				'original_id'        => $original->id,
+				'translations'       => array( 'Hallo' ),
+				'status'             => 'waiting',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( 'waiting', $response->get_data()['status'] );
+		$this->assertSame( 'waiting', GP::$translation->get( $response->get_data()['id'] )->status );
+	}
+
+	/**
+	 * Data provider: a starting status and the status a validator moves the row to.
+	 *
+	 * @return array[]
+	 */
+	public function validator_transitions() {
+		return array(
+			'ask for changes'           => array( 'waiting', 'changesrequested' ),
+			'reopen a rejected row'     => array( 'rejected', 'waiting' ),
+			'send a current row back'   => array( 'current', 'waiting' ),
+		);
+	}
+
+	/**
+	 * A validator asks for changes or puts a row back to waiting.
+	 *
+	 * @dataProvider validator_transitions
+	 *
+	 * @param string $from Starting status.
+	 * @param string $to   New status.
+	 */
+	public function test_patch_item_moves_between_review_statuses( $from, $to ) {
+		list( $project, $set ) = $this->write_set();
+		$original    = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+		$translation = $this->translation_of( $set, $original, array( 'status' => $from ) );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/translations/' . $translation->id, array( 'status' => $to ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $to, $response->get_data()['status'] );
+		$this->assertSame( $to, GP::$translation->get( $translation->id )->status );
+	}
+
+	/**
+	 * set chooses the translation sets by their slug.
+	 */
+	public function test_get_project_strings_filters_by_set_slug() {
+		list( $plugin, $dev, $stable ) = $this->strings_project();
+
+		$formal = $this->factory->translation_set->create(
+			array(
+				'project_id' => $stable->project_id,
+				'locale'     => 'de',
+				'slug'       => 'formal',
+			)
+		);
+
+		$this->string_unit( $dev, 'current' );
+		$wanted = $this->string_unit( $formal, 'current' );
+
+		$response = $this->dispatch( 'GET', '/projects/' . $plugin->id . '/strings', array( 'locale' => 'de', 'set' => 'formal' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $wanted->id ), $this->ids( $response ) );
+		$this->assertSame( array( $formal->id ), wp_list_pluck( $response->get_data(), 'translation_set_id' ) );
 	}
 }

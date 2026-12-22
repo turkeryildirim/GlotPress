@@ -49,7 +49,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
@@ -66,7 +66,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 					'permission_callback' => array( $this, 'check_batch_permission' ),
 					'args'                => $this->get_batch_params(),
 				),
-				'schema' => array( $this, 'get_public_item_schema' ),
+				'schema' => array( $this, 'get_batch_report_schema' ),
 			)
 		);
 
@@ -77,7 +77,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the original.', 'glotpress' ),
@@ -372,11 +372,9 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 			);
 		}
 
-		$original->priority = (int) $request->get_param( 'priority' );
+		$saved = $this->save_priority( $original, (int) $request->get_param( 'priority' ) );
 
-		$saved = $original->validate() ? $original->save() : false;
-
-		if ( null === $saved || false === $saved ) {
+		if ( ! $saved ) {
 			return gp_rest_error(
 				'glotpress_original_storage_failed',
 				__( 'Error in saving original!', 'glotpress' )
@@ -421,7 +419,7 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 
 			$original = $this->get_original( (int) $id );
 
-			if ( ! $original ) {
+			if ( ! $original || ! $this->can_view( $original ) ) {
 				$results[] = $entry;
 				continue;
 			}
@@ -432,11 +430,9 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 				continue;
 			}
 
-			$original->priority = $priority;
+			$saved = $this->save_priority( $original, $priority );
 
-			$saved = $original->validate() ? $original->save() : false;
-
-			if ( null === $saved || false === $saved ) {
+			if ( ! $saved ) {
 				$entry['result'] = 'error';
 			} else {
 				$entry['result']   = 'ok';
@@ -453,6 +449,29 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 				'results'    => $results,
 			)
 		);
+	}
+
+	/**
+	 * Saves the priority of an original.
+	 *
+	 * Only the priority column is written, so that a concurrent import of the original is not
+	 * overwritten with the values read before it. The model's `after_save()` hooks fire.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Original $original The original.
+	 * @param int         $priority The priority.
+	 * @return bool Whether the priority was stored.
+	 */
+	protected function save_priority( $original, $priority ) {
+		$before             = clone $original;
+		$original->priority = $priority;
+
+		if ( ! $original->validate() || ! $original->save( array( 'priority' => $priority ) ) ) {
+			return false;
+		}
+
+		return $this->is_stored( $before, $original );
 	}
 
 	/**
@@ -541,6 +560,57 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 	}
 
 	/**
+	 * Retrieves the batch report schema.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_batch_report_schema() {
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_original_batch_report',
+			'type'       => 'object',
+			'properties' => array(
+				'project_id' => array(
+					'description' => __( 'The project the batch operated on.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'priority'   => array(
+					'description' => __( 'The priority the batch applied.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'results'    => array(
+					'description' => __( 'One result per sent ID, in the order they were sent.', 'glotpress' ),
+					'type'        => 'array',
+					'items'       => array(
+						'type'       => 'object',
+						'properties' => array(
+							'input'    => array(
+								'description' => __( 'The ID as sent.', 'glotpress' ),
+								'type'        => 'string',
+							),
+							'id'       => array(
+								'description' => __( 'ID of the original.', 'glotpress' ),
+								'type'        => 'integer',
+							),
+							'result'   => array(
+								'description' => __( 'What happened to the original.', 'glotpress' ),
+								'type'        => 'string',
+								'enum'        => array( 'ok', 'not_found', 'out_of_scope', 'error' ),
+							),
+							'priority' => array(
+								'description' => __( 'The priority of the original, present when the result is ok.', 'glotpress' ),
+								'type'        => 'integer',
+							),
+						),
+					),
+				),
+			),
+		);
+	}
+
+	/**
 	 * Prepares an original for the response.
 	 *
 	 * @since 4.2.0
@@ -562,6 +632,8 @@ class GP_REST_Originals_Controller extends GP_REST_Controller {
 			'priority'   => (int) $item->priority,
 			'date_added' => (string) $item->date_added,
 		);
+
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_original' );
 
 		$response = rest_ensure_response( $data );
 

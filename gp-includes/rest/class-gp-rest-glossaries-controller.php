@@ -46,7 +46,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				array(
@@ -66,7 +66,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the glossary.', 'glotpress' ),
@@ -172,7 +172,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 			}
 
-			return $this->get_effective_glossary( (int) $set_id, $request );
+			return $this->get_effective_glossary( (int) $set_id, $request, $pagination );
 		}
 
 		if ( null !== $set_id ) {
@@ -219,9 +219,10 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 	 *
 	 * @param int             $set_id  The translation set ID.
 	 * @param WP_REST_Request $request The request.
+	 * @param array           $pagination Pagination data.
 	 * @return WP_REST_Response|WP_Error The response, or an error.
 	 */
-	protected function get_effective_glossary( $set_id, $request ) {
+	protected function get_effective_glossary( $set_id, $request, $pagination ) {
 		$set = $this->get_translation_set_or_error( $set_id );
 
 		if ( is_wp_error( $set ) ) {
@@ -236,7 +237,19 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 		$data = array();
 
-		if ( $glossary ) {
+		$glossary_set = $glossary ? GP::$translation_set->get( $glossary->translation_set_id ) : null;
+		$locale       = $request->get_param( 'locale' );
+		$scope        = $request->get_param( 'scope' );
+
+		if ( $glossary_set && null !== $locale && $locale !== $glossary_set->locale ) {
+			$glossary = null;
+		}
+		if ( $glossary_set && ( ( 'project' === $scope && (int) $glossary_set->project_id <= 0 ) || ( 'locale' === $scope && 0 !== (int) $glossary_set->project_id ) ) ) {
+			$glossary = null;
+		}
+
+		$total = $glossary && $glossary_set ? 1 : 0;
+		if ( $total && 0 === $pagination['offset'] ) {
 			$data[] = $this->prepare_response_for_collection(
 				$this->prepare_item_for_response( $glossary, $request )
 			);
@@ -246,12 +259,8 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 		return $this->add_pagination_headers(
 			$response,
-			count( $data ),
-			array(
-				'per_page' => 1,
-				'page'     => 1,
-				'offset'   => 0,
-			),
+			$total,
+			$pagination,
 			$request
 		);
 	}
@@ -312,7 +321,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 				'validate_callback' => 'rest_validate_request_arg',
 			),
 			'description'        => array(
-				'description'       => __( 'Description of the glossary.', 'glotpress' ),
+				'description'       => __( 'Description of the glossary. Raw text as stored; it may contain HTML, which the client must escape or sanitize before rendering.', 'glotpress' ),
 				'type'              => 'string',
 				'default'           => '',
 				'sanitize_callback' => 'rest_sanitize_request_arg',
@@ -336,7 +345,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 				'required'    => true,
 			),
 			'description' => array(
-				'description'       => __( 'Description of the glossary.', 'glotpress' ),
+				'description'       => __( 'Description of the glossary. Raw text as stored; it may contain HTML, which the client must escape or sanitize before rendering.', 'glotpress' ),
 				'type'              => 'string',
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
@@ -482,12 +491,22 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 		}
 
+		if ( ( null === $set_id ) !== ( 'locale' === $request->get_param( 'scope' ) ) ) {
+			return $this->invalid_param_error( __( 'A locale glossary needs locale and scope=locale; a set glossary takes no scope.', 'glotpress' ) );
+		}
+
+		$description = (string) $request->get_param( 'description' );
+		$set         = null;
+		$new_locale  = null;
+
 		if ( null !== $set_id ) {
 			$set = $this->get_translation_set_or_error( $set_id );
 
 			if ( is_wp_error( $set ) ) {
 				return $set;
 			}
+
+			$lock_name = $this->get_glossary_lock_name( $set->project_id, $set->locale, $set->slug );
 		} else {
 			$locale_object = GP_Locales::by_slug( (string) $locale );
 
@@ -499,50 +518,53 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 
 			}
 
-			// The locale glossary lives on the virtual locale project (id 0).
-			$set = GP::$translation_set->by_project_id_slug_and_locale( 0, 'default', $locale_object->slug );
+			$new_locale = $locale_object;
+			$lock_name  = $this->get_glossary_lock_name( 0, $locale_object->slug, 'default' );
+		}
 
-			if ( ! $set ) {
-				$set = GP::$translation_set->create(
+		// Both modes lock on the set's identity, so they exclude each other for the same set.
+		$glossary = $this->with_lock(
+			$lock_name,
+			function () use ( $set, $new_locale, $description ) {
+				if ( ! $set ) {
+					$set = $this->resolve_locale_set( $new_locale );
+				}
+
+				if ( ! $set ) {
+					return gp_rest_error(
+						'glotpress_glossary_storage_failed',
+						__( 'Error in creating the locale glossary!', 'glotpress' )
+					);
+				}
+
+				if ( GP::$glossary->by_set_id( $set->id ) ) {
+					return gp_rest_error(
+						'glotpress_duplicate_glossary',
+						__( 'The glossary for this translation set already exists.', 'glotpress' )
+					);
+				}
+
+				$glossary = GP::$glossary->create_and_select(
 					array(
-						'project_id' => 0,
-						'name'       => $locale_object->english_name,
-						'slug'       => 'default',
-						'locale'     => $locale_object->slug,
+						'translation_set_id' => $set->id,
+						'description'        => $description,
 					)
 				);
-			}
 
-			if ( ! $set ) {
-				return gp_rest_error(
-					'glotpress_glossary_storage_failed',
-					__( 'Error in creating the locale glossary!', 'glotpress' )
-				);
+				if ( ! $glossary ) {
+					return gp_rest_error(
+						'glotpress_glossary_storage_failed',
+						__( 'Error in creating glossary!', 'glotpress' )
+					);
+				}
 
-			}
-		}
-
-		if ( GP::$glossary->by_set_id( $set->id ) ) {
-			return gp_rest_error(
-				'glotpress_duplicate_glossary',
-				__( 'The glossary for this translation set already exists.', 'glotpress' )
-			);
-
-		}
-
-		$glossary = GP::$glossary->create_and_select(
-			array(
-				'translation_set_id' => $set->id,
-				'description'        => (string) $request->get_param( 'description' ),
-			)
+				return $glossary;
+			},
+			'glotpress_glossary_storage_failed'
 		);
 
-		if ( ! $glossary ) {
-			return gp_rest_error(
-				'glotpress_glossary_storage_failed',
-				__( 'Error in creating glossary!', 'glotpress' )
-			);
-
+		if ( is_wp_error( $glossary ) ) {
+			return $glossary;
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $glossary, $request ) );
@@ -550,6 +572,48 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $glossary->id ) );
 
 		return $response;
+	}
+
+	/**
+	 * Returns the name of the lock that serializes glossary creation for a translation set.
+	 *
+	 * The set is named by its identity, which a locale set has before it exists.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int    $project_id  The project ID, 0 for a locale set.
+	 * @param string $locale_slug The locale slug.
+	 * @param string $set_slug    The set slug.
+	 * @return string The lock name.
+	 */
+	protected function get_glossary_lock_name( $project_id, $locale_slug, $set_slug ) {
+		return 'glossary:' . (int) $project_id . ':' . $locale_slug . ':' . $set_slug;
+	}
+
+	/**
+	 * Returns the virtual set of a locale glossary, creating it when there is none.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Locale $locale The locale.
+	 * @return GP_Translation_Set|false The set, or false when it cannot be created.
+	 */
+	protected function resolve_locale_set( $locale ) {
+		// The locale glossary lives on the virtual locale project (id 0).
+		$set = GP::$translation_set->by_project_id_slug_and_locale( 0, 'default', $locale->slug );
+
+		if ( $set ) {
+			return $set;
+		}
+
+		return GP::$translation_set->create(
+			array(
+				'project_id' => 0,
+				'name'       => $locale->english_name,
+				'slug'       => 'default',
+				'locale'     => $locale->slug,
+			)
+		);
 	}
 
 	/**
@@ -570,13 +634,15 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			);
 		}
 
+		$before = clone $glossary;
+
 		if ( null !== $request->get_param( 'description' ) ) {
 			$glossary->description = (string) $request->get_param( 'description' );
 		}
 
 		$saved = $glossary->validate() ? $glossary->save() : false;
 
-		if ( null === $saved || false === $saved ) {
+		if ( ! $saved || ! $this->is_stored( $before, $glossary ) ) {
 			return gp_rest_error(
 				'glotpress_glossary_storage_failed',
 				__( 'Error in saving glossary!', 'glotpress' )
@@ -677,6 +743,8 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 			'description'        => (string) $item->description,
 		);
 
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_glossary' );
+
 		$response = rest_ensure_response( $data );
 
 		$response->add_link(
@@ -727,7 +795,7 @@ class GP_REST_Glossaries_Controller extends GP_REST_Controller {
 					'readonly'    => true,
 				),
 				'description'        => array(
-					'description' => __( 'Description of the glossary.', 'glotpress' ),
+					'description' => __( 'Description of the glossary. Raw text as stored; it may contain HTML, which the client must escape or sanitize before rendering.', 'glotpress' ),
 					'type'        => 'string',
 					'context'     => array( 'view' ),
 					'readonly'    => true,

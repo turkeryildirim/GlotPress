@@ -293,11 +293,12 @@ class GP_Glossary_Entry extends GP_Thing {
 	 *     @type array $invalid  The invalid rows, each `array( 'term' => string, 'row' => int )`.
 	 *                           A row whose term is blank has an empty term.
 	 *     @type int   $existing The number of rows skipped because identical entries exist.
+	 *     @type array $failed   The valid rows which could not be saved, shaped like `$invalid`.
 	 * }
 	 */
 	public function import_entries_from_csv( $file, $glossary_id, $locale_slug, $user_id ) {
-		// Direct file operations on a request-scoped temp file, like the legacy importer this
-		// code replaces; WP_Filesystem is not loaded for REST requests.
+		// Direct file operations on a request-scoped temp file; WP_Filesystem is not loaded
+		// for REST requests.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
 		$f = fopen( $file, 'r' );
 
@@ -314,7 +315,7 @@ class GP_Glossary_Entry extends GP_Thing {
 		}
 
 		// We're only parsing one locale per file right now.
-		if ( (string) $data[1] !== (string) $locale_slug ) {
+		if ( (string) ( $data[1] ?? '' ) !== (string) $locale_slug ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $f );
 			return false;
@@ -323,6 +324,7 @@ class GP_Glossary_Entry extends GP_Thing {
 		$added    = 0;
 		$invalid  = array();
 		$existing = 0;
+		$failed   = array();
 		$row      = 1;
 
 		// phpcs:ignore Generic.CodeAnalysis.AssignmentInCondition.FoundInWhileCondition -- The legacy importer reads row by row.
@@ -334,13 +336,9 @@ class GP_Glossary_Entry extends GP_Thing {
 				continue;
 			}
 
-			// A row with more columns than the format has cannot be mapped to fields.
+			// We're only parsing one locale per file right now.
 			if ( count( $data ) > 4 ) {
-				$invalid[] = array(
-					'term' => trim( (string) ( $data[0] ?? '' ) ),
-					'row'  => $row,
-				);
-				continue;
+				$data = array_splice( $data, 2, -2 );
 			}
 
 			$entry_data = array(
@@ -375,7 +373,7 @@ class GP_Glossary_Entry extends GP_Thing {
 			if ( $created_glossary_entry ) {
 				++$added;
 			} else {
-				$invalid[] = array(
+				$failed[] = array(
 					'term' => trim( (string) $entry_data['term'] ),
 					'row'  => $row,
 				);
@@ -385,7 +383,7 @@ class GP_Glossary_Entry extends GP_Thing {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 		fclose( $f );
 
-		return compact( 'added', 'invalid', 'existing' );
+		return compact( 'added', 'invalid', 'existing', 'failed' );
 	}
 
 	/**

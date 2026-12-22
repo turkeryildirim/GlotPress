@@ -48,7 +48,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
@@ -62,7 +62,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => array(
 						'slug' => array(
 							'description' => __( 'Slug of the locale.', 'glotpress' ),
@@ -82,7 +82,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_locale_projects_progress' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_locale_projects_progress_params(),
 				),
 				'schema' => array( $this, 'get_locale_projects_progress_schema' ),
@@ -96,7 +96,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_locale_projects' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_locale_projects_params(),
 				),
 				'schema' => array( $this, 'get_locale_projects_schema' ),
@@ -279,7 +279,25 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		$from  = "FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id";
 		$where = $wpdb->prepare( ' WHERE ts.locale = %s AND ts.slug = %s AND p.active = 1', $locale_slug, $set_slug );
 
-		$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		// With a `gp_projects` callback visibility is decided in PHP, so every matching row is
+		// judged before paging; hidden projects then count as missing.
+		$visible_sets = null;
+
+		if ( has_filter( 'gp_projects' ) ) {
+			$rows         = $wpdb->get_results( "SELECT ts.id, ts.project_id {$from} {$where} ORDER BY p.path ASC, ts.id ASC" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+			$visible      = array_flip( $this->visible_project_ids( wp_list_pluck( $rows, 'project_id' ), $request ) );
+			$visible_sets = array();
+
+			foreach ( $rows as $row ) {
+				if ( isset( $visible[ (int) $row->project_id ] ) ) {
+					$visible_sets[] = (int) $row->id;
+				}
+			}
+
+			$total = count( $visible_sets );
+		} else {
+			$total = (int) $wpdb->get_var( "SELECT COUNT(*) {$from} {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		}
 
 		if ( 0 === $total ) {
 			return $this->not_found_error(
@@ -291,7 +309,16 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		// The WHERE clause is already prepared and may hold a literal percent sign, so the
 		// LIMIT and OFFSET are appended as integers instead of preparing the query again.
 		$limit = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
-		$sets  = GP::$translation_set->many( "SELECT ts.* {$from} {$where} ORDER BY p.path ASC, ts.id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		if ( null !== $visible_sets ) {
+			$page_ids = array_slice( $visible_sets, $pagination['offset'], $pagination['per_page'] );
+			$where   .= ' AND ts.id IN (' . ( $page_ids ? implode( ',', $page_ids ) : '0' ) . ')';
+			$limit    = '';
+		}
+
+		$sets = GP::$translation_set->many( "SELECT ts.* {$from} {$where} ORDER BY p.path ASC, ts.id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+
+		$this->prime_set_counts( $sets );
 
 		$projects    = array();
 		$project_ids = array_map( 'intval', array_unique( wp_list_pluck( $sets, 'project_id' ) ) );
@@ -436,6 +463,10 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			return $scope;
 		}
 
+		if ( $scope && ! $this->visible_project_ids( array( $scope->id ), $request ) ) {
+			return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
+		}
+
 		$percent_min = $request->get_param( 'percent_min' );
 		$percent_max = $request->get_param( 'percent_max' );
 
@@ -445,15 +476,62 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			);
 		}
 
+		// A scoped request only needs sets in the active subtree below the scope.
+		// Keep the global existence check below, since an empty subtree is not a missing locale set.
+		$project_filter = '';
+		if ( $scope ) {
+			$descendants = array();
+			$pending     = array( (int) $scope->id );
+			$seen        = array( (int) $scope->id => true );
+
+			while ( $pending ) {
+				$parents = implode( ',', array_map( 'absint', $pending ) );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Parent IDs are integers.
+				$children = $wpdb->get_col( "SELECT id FROM {$wpdb->gp_projects} WHERE active = '1' AND parent_project_id IN ({$parents})" );
+				$pending  = array();
+				foreach ( $children as $child ) {
+					$child = (int) $child;
+					if ( ! isset( $seen[ $child ] ) ) {
+						$seen[ $child ] = true;
+						$descendants[]  = $child;
+						$pending[]      = $child;
+					}
+				}
+			}
+
+			$project_filter = $descendants ? ' AND ts.project_id IN (' . implode( ',', $descendants ) . ')' : ' AND 1 = 0';
+		}
+
 		// Every set of the locale and set slug on an active project, like the locale page.
 		$sets = GP::$translation_set->many(
 			$wpdb->prepare(
-				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				"SELECT ts.* FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id WHERE ts.locale = %s AND ts.slug = %s AND p.active = '1'",
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The optional project filter contains only integer IDs.
+				"SELECT ts.* FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id WHERE ts.locale = %s AND ts.slug = %s AND p.active = '1' {$project_filter}",
 				$locale_slug,
 				$set_slug
 			)
 		);
+
+		$sets = $this->visible_sets( $sets, $request );
+
+		if ( ! $sets && $scope ) {
+			$query = $wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"SELECT ts.project_id FROM {$wpdb->gp_translation_sets} AS ts INNER JOIN {$wpdb->gp_projects} AS p ON p.id = ts.project_id WHERE ts.locale = %s AND ts.slug = %s AND p.active = '1'",
+				$locale_slug,
+				$set_slug
+			);
+
+			// A hidden project's set does not make the locale set exist, so then all are judged.
+			if ( ! has_filter( 'gp_projects' ) ) {
+				$query .= ' LIMIT 1';
+			}
+
+			$exists = $wpdb->get_col( $query ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared above.
+			if ( $this->visible_project_ids( $exists, $request ) ) {
+				return $this->add_pagination_headers( rest_ensure_response( array() ), 0, $pagination, $request );
+			}
+		}
 
 		if ( ! $sets ) {
 			return $this->not_found_error(
@@ -468,6 +546,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		// the way the locale page drops orphan projects.
 		$projects = $this->load_progress_projects( $sets );
 		$rows     = array();
+
+		$this->prime_set_counts( $sets );
 
 		foreach ( $sets as $set ) {
 			$project = $this->progress_project( (int) $set->project_id, $projects );
@@ -609,6 +689,32 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	}
 
 	/**
+	 * Drops the sets of projects the `gp_projects` filter hides.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set[] $sets    The sets.
+	 * @param WP_REST_Request      $request The request.
+	 * @return GP_Translation_Set[] The sets of visible projects.
+	 */
+	protected function visible_sets( $sets, $request ) {
+		if ( ! has_filter( 'gp_projects' ) ) {
+			return $sets;
+		}
+
+		$visible = array_flip( $this->visible_project_ids( array_unique( wp_list_pluck( $sets, 'project_id' ) ), $request ) );
+
+		return array_values(
+			array_filter(
+				$sets,
+				static function ( $set ) use ( $visible ) {
+					return isset( $visible[ (int) $set->project_id ] );
+				}
+			)
+		);
+	}
+
+	/**
 	 * Bulk-loads the projects of the sets and every ancestor the roll-up walks through.
 	 *
 	 * One query per level of the project tree instead of one per project. A parent cycle
@@ -631,8 +737,9 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 		}
 
 		while ( $pending ) {
-			$ids     = array_keys( $pending );
-			$pending = array();
+			$ids            = array_keys( $pending );
+			$pending        = array();
+			$found_projects = array();
 
 			foreach ( array_chunk( $ids, 500 ) as $chunk ) {
 				$id_list = implode( ',', array_map( 'absint', $chunk ) );
@@ -644,6 +751,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 
 				foreach ( $found as $project ) {
 					$projects[ (int) $project->id ] = $project;
+					$found_projects[]               = $project;
 				}
 
 				foreach ( $chunk as $id ) {
@@ -651,7 +759,7 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 				}
 			}
 
-			foreach ( $projects as $project ) {
+			foreach ( $found_projects as $project ) {
 				$parent_id = (int) $project->parent_project_id;
 
 				if ( $parent_id > 0 && ! isset( $looked[ $parent_id ] ) ) {
@@ -706,6 +814,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			'percent_translated'     => (int) $row['percent_translated'],
 		);
 
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_locale_project_progress' );
+
 		$response = rest_ensure_response( $data );
 
 		$response->add_link(
@@ -745,6 +855,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			'fuzzy_count'   => (int) $set->fuzzy_count(),
 			'all_count'     => (int) $set->all_count(),
 		);
+
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_locale_project' );
 
 		$response = rest_ensure_response( $data );
 
@@ -813,6 +925,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 			'alphabet'                         => (string) $item->alphabet,
 			'word_count_type'                  => (string) $item->word_count_type,
 		);
+
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_locale' );
 
 		$response = rest_ensure_response( $data );
 
@@ -1067,37 +1181,8 @@ class GP_REST_Locales_Controller extends GP_REST_Controller {
 	 * @return array The schema.
 	 */
 	public function get_locale_projects_progress_schema() {
-		$project = array(
-			'type'       => 'object',
-			'context'    => array( 'view' ),
-			'readonly'   => true,
-			'properties' => array(
-				'id'                => array(
-					'description' => __( 'Unique identifier for the project.', 'glotpress' ),
-					'type'        => 'integer',
-				),
-				'name'              => array(
-					'description' => __( 'Name of the project.', 'glotpress' ),
-					'type'        => 'string',
-				),
-				'slug'              => array(
-					'description' => __( 'Slug of the project.', 'glotpress' ),
-					'type'        => 'string',
-				),
-				'path'              => array(
-					'description' => __( 'Path of the project.', 'glotpress' ),
-					'type'        => 'string',
-				),
-				'parent_project_id' => array(
-					'description' => __( 'ID of the parent project, or null for a top-level project.', 'glotpress' ),
-					'type'        => array( 'integer', 'null' ),
-				),
-				'active'            => array(
-					'description' => __( 'Whether the project is active.', 'glotpress' ),
-					'type'        => 'boolean',
-				),
-			),
-		);
+		// Both views embed the same project summary.
+		$project = $this->get_locale_projects_schema()['properties']['project'];
 
 		$count = array(
 			'context'  => array( 'view' ),

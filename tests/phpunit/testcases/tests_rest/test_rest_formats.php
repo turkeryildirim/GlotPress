@@ -238,4 +238,17 @@ class GP_Test_REST_Formats_Controller extends GP_UnitTestCase_REST {
 		$this->assertArrayHasKey( 'extension', $schema['properties'] );
 		$this->assertArrayHasKey( 'alt_extensions', $schema['properties'] );
 	}
+
+	/**
+	 * Each format reports the additional extensions it recognises on import.
+	 */
+	public function test_get_items_returns_the_alternative_extensions() {
+		$data = $this->dispatch( 'GET', '/formats', array( 'per_page' => GP_REST_Controller::MAX_PER_PAGE ) )->get_data();
+
+		$alternatives = wp_list_pluck( $data, 'alt_extensions', 'key' );
+
+		$this->assertSame( array( 'pot' ), $alternatives['po'] );
+		$this->assertSame( array( 'resx.xml' ), $alternatives['resx'] );
+		$this->assertSame( array(), $alternatives['mo'] );
+	}
 }

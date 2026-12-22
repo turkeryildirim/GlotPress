@@ -35,7 +35,7 @@ class GP_REST_Formats_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				'schema' => array( $this, 'get_public_item_schema' ),
@@ -70,9 +70,13 @@ class GP_REST_Formats_Controller extends GP_REST_Controller {
 
 		$total = count( $items );
 
-		$response = rest_ensure_response(
-			array_slice( $items, $pagination['offset'], $pagination['per_page'] )
-		);
+		$data = array();
+
+		foreach ( array_slice( $items, $pagination['offset'], $pagination['per_page'] ) as $item ) {
+			$data[] = $this->add_additional_fields_to_object( $item, $request, 'glotpress_format' );
+		}
+
+		$response = rest_ensure_response( $data );
 
 		return $this->add_pagination_headers( $response, $total, $pagination, $request );
 	}

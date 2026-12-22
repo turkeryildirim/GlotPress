@@ -365,7 +365,7 @@ assert_body 'length == 1 and .[0].translation_set_id == 1' "translation_set_id n
 
 request GET "${BASE}/projects/1/strings?locale=zzz"
 assert_status 400 "an unknown locale argument is rejected"
-assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+assert_error_code 'glotpress_invalid_locale' "error code is glotpress_invalid_locale"
 
 request GET "${BASE}/projects/1/strings?locale=de&set=missing"
 assert_status 404 "a set slug the project does not have is a 404"
@@ -541,6 +541,12 @@ assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
 request PATCH "${BASE}/settings" admin '{"timezone":"Mars/Phobos"}'
 assert_status 400 "an unknown timezone is rejected"
 assert_error_code 'rest_invalid_param' "error code is rest_invalid_param"
+
+request PATCH "${BASE}/settings" admin '{"per_page":501}'
+assert_status 400 "per_page above 500 is rejected"
+
+request PATCH "${BASE}/settings" admin '{"default_sort":{"unknown":"asc"}}'
+assert_status 400 "an unknown default_sort key is rejected"
 
 request PATCH "${BASE}/settings" '' '{"per_page":10}'
 assert_status 401 "PATCH requires authentication"

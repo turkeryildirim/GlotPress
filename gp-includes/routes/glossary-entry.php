@@ -15,11 +15,6 @@
 class GP_Route_Glossary_Entry extends GP_Route_Main {
 
 	/**
-	 * Leading characters that make a spreadsheet interpret a cell as a formula.
-	 *
-	 * @var string[]
-	 */
-	/**
 	 * Displays the glossary entries page.
 	 *
 	 * @param string $project_path         The path of the project.
@@ -157,19 +152,28 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 		if ( ! $new_glossary_entry->validate() ) {
 			$this->errors = $new_glossary_entry->errors;
 			$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-		} elseif ( $new_glossary_entry->find_duplicate() ) {
+		} else {
+			$find_params = array(
+				'glossary_id'    => $glossary->id,
+				'term'           => $new_glossary_entry->term,
+				'translation'    => $new_glossary_entry->translation,
+				'part_of_speech' => $new_glossary_entry->part_of_speech,
+			);
+
+			if ( GP::$glossary_entry->find_one( $find_params ) ) {
 				// Translators: 1: the glossary term that was attempted to be added, 2: the part of speech that was attempted to be added.
 				$this->errors[] = sprintf( __( 'Identical glossary entry already exists for "%1$s" as "%2$s"!', 'glotpress' ), esc_html( $new_glossary_entry->term ), esc_html( $new_glossary_entry->part_of_speech ) );
 				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
-		} else {
-			$created_glossary_entry = GP::$glossary_entry->create_and_select( $new_glossary_entry );
-
-			if ( ! $created_glossary_entry ) {
-				$this->errors[] = __( 'Error in creating glossary entry!', 'glotpress' );
-				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
 			} else {
-				$this->successes[] = __( 'The glossary entry was created!', 'glotpress' );
-				$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
+				$created_glossary_entry = GP::$glossary_entry->create_and_select( $new_glossary_entry );
+
+				if ( ! $created_glossary_entry ) {
+					$this->errors[] = __( 'Error in creating glossary entry!', 'glotpress' );
+					$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
+				} else {
+					$this->successes[] = __( 'The glossary entry was created!', 'glotpress' );
+					$this->redirect( gp_url_join( gp_url_project_locale( $project->path, $locale_slug, $translation_set_slug ), array( 'glossary' ) ) );
+				}
 			}
 		}
 	}
@@ -274,12 +278,9 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 		$new_glossary_entry                 = new GP_Glossary_Entry( $ge );
 		$new_glossary_entry->last_edited_by = get_current_user_id();
 		$new_glossary_entry->glossary_id    = $glossary_entry->glossary_id; // Keep the entry in its glossary; a client-supplied glossary_id must not move it elsewhere.
-		$new_glossary_entry->id             = $glossary_entry->id;
 
 		if ( ! $new_glossary_entry->validate() ) {
 			$this->errors = $new_glossary_entry->errors;
-		} elseif ( $new_glossary_entry->find_duplicate() ) {
-			$this->errors[] = __( 'Identical glossary entry already exists.', 'glotpress' );
 		} elseif ( ! $glossary_entry->update( $new_glossary_entry ) ) {
 				$this->errors = $glossary_entry->errors;
 		}
@@ -487,7 +488,7 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 
 		foreach ( $entries as $entry ) {
 			$values = array_map(
-				array( GP::$glossary_entry, 'escape_csv_value' ),
+				array( $this, 'escape_csv_value' ),
 				array( $entry->term, $entry->translation, $entry->part_of_speech, $entry->comment )
 			);
 			fputcsv( $outstream, $values, ',', '"', '' );
@@ -511,16 +512,6 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 	 * @param string $value Cell value.
 	 * @return string Value safe to write to a CSV cell.
 	 */
-	/**
-	 * Prevents a cell value from being interpreted as a formula by spreadsheet
-	 * software.
-	 *
-	 * @see GP_Glossary_Entry::escape_csv_value() The implementation, shared with the REST
-	 *                                              import and export endpoints.
-	 *
-	 * @param string $value Cell value.
-	 * @return string Value safe to write to a CSV cell.
-	 */
 	protected function escape_csv_value( $value ) {
 		return GP::$glossary_entry->escape_csv_value( $value );
 	}
@@ -528,8 +519,12 @@ class GP_Route_Glossary_Entry extends GP_Route_Main {
 	/**
 	 * Reverses escape_csv_value() when a CSV file is read back in.
 	 *
-	 * @see GP_Glossary_Entry::unescape_csv_value() The implementation, shared with the REST
-	 *                                               import and export endpoints.
+	 * Removes the leading tab that the export adds in front of a value that
+	 * starts with a formula trigger character, so a value survives an export and
+	 * a re-import unchanged. Only a tab that precedes such a character is
+	 * removed; the export never prefixes any other value.
+	 *
+	 * @see GP_Route_Glossary_Entry::escape_csv_value()
 	 *
 	 * @param string $value Cell value read from the CSV file.
 	 * @return string Value with an export-added tab prefix removed.

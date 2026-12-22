@@ -75,10 +75,6 @@ class GP_Test_REST_Errors extends GP_UnitTestCase_REST {
 				continue;
 			}
 
-			if ( preg_match( '/^glotpress_[a-z_]+_not_found$/', $code ) ) {
-				continue;
-			}
-
 			$unknown[ $code ] = implode( ', ', array_unique( $files ) );
 		}
 
@@ -117,10 +113,12 @@ class GP_Test_REST_Errors extends GP_UnitTestCase_REST {
 		$this->assertSame( 400, gp_rest_error_registry()['rest_invalid_json']['status'] );
 	}
 
-	public function test_not_found_rule_sets_404() {
+	public function test_an_unregistered_not_found_code_is_flagged_too() {
+		$this->setExpectedIncorrectUsage( 'gp_rest_error' );
+
 		$error = gp_rest_error( 'glotpress_widget_not_found', 'No widget.' );
 
-		$this->assertSame( 404, $error->get_error_data()['status'] );
+		$this->assertSame( 500, $error->get_error_data()['status'] );
 	}
 
 	public function test_unregistered_code_is_flagged_and_gets_500() {

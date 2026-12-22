@@ -48,8 +48,11 @@ Shape conventions the whole API keeps:
 | Error vocabulary | `gp-includes/rest/rest-errors.php`: `gp_rest_error_registry()` maps every code to its status; `gp_rest_error()` is the only error constructor. |
 | Human docs | `docs/rest-api/README.md` — one section per endpoint: arguments, examples, status tables, the legacy differences. |
 | Machine contract | `docs/rest-api/openapi.yaml` — generated, never hand-edited. |
-| Contract generator | `bin/openapi-generate.py` — run against a live WordPress (see Commands). |
+| Contract generator | `bin/openapi-generate.py` — run against a live WordPress. `docs/rest-api/Dockerfile` brings its own (see Commands). |
+| Contract verification | `docs/rest-api/contract/verify.py`, run by the same image: compares the schemas and arguments the controllers register, what `wp-json` serves and what `openapi.yaml` says. |
 | Endpoint tests | `tests/phpunit/testcases/tests_rest/test_rest_<resource>.php`, one file per controller, plus `test_rest_contract.php` for the wire-level and OpenAPI drift assertions. |
+| Feature tests | `tests/phpunit/testcases/tests_rest_feature/test_rest_feature_<resource>.php`: every happy and sad path as an HTTP client sees it. `test_rest_feature_coverage.php` fails when an outcome of a README status table has no `assertOutcome()` for it. |
+| Feature base class | `GP_UnitTestCase_REST_Feature` (`tests/phpunit/lib/testcase-rest-feature.php`): `request()` runs `serve_request()` with real Application Passwords, `assertOutcome()` checks the operation, status, error code and the body against `openapi.yaml`, `with_failing_queries()` produces the storage failures. |
 | Test base class | `GP_UnitTestCase_REST` (`tests/phpunit/lib/testcase-rest.php`): `dispatch()` for response objects, `serve()` for a full `WP_REST_Server::serve_request()` pass over a `Spy_REST_Server`, `assertStatus()`, `assertErrorCode()`, `assertJsonContentType()`. |
 | Live smoke environment | `bin/integration/`: `setup.sh --reset` reseeds WordPress, `smoke.sh` walks every endpoint over real HTTP. |
 
@@ -57,7 +60,8 @@ Helpers every controller inherits from the base class — reuse these before wri
 new one:
 
 - `check_authenticated()` / `check_permission()`: the authentication/authorisation
-  split. `validate_locale()`: the shared locale-argument validator.
+  split. `check_read_permission()`: the gate of the public reads, open unless the
+  `gp_rest_read_permission` filter closes it.
 - `can_view_original()`: the hidden-original rule per row. `hidden_originals_sql()`: the
   same rule as an `AND` fragment for queries; keep the two in step.
 - `get_project_or_error()`, `get_translation_set_or_error()`: load or answer the
@@ -65,6 +69,11 @@ new one:
   `forbidden_error()`, `invalid_locale_error()`, `invalid_param_error()`.
 - `get_pagination()`, `add_pagination_headers()`, `get_pagination_route()` (override when
   a route is nested), `without_param_defaults()` for PATCH argument lists.
+- `with_lock()`: runs a check and the write that depends on it one request at a time; never
+  nest two. `visible_project_ids()`: applies the `gp_projects` filter to project IDs.
+  `prime_set_counts()`: fills the model's count caches for a list of sets.
+- `add_additional_fields_to_object()`: serves the fields plugins register. Every serializer
+  whose schema goes through `add_additional_fields_schema()` calls it; reports use neither.
 - `split_references()`, `nullable_string()`, `prepare_project_summary()` for row
   serialisation.
 - Imports and exports: `import_format_keys()`; `validate_uploaded_file()` for the
@@ -75,12 +84,12 @@ new one:
 ## Commands
 
 ```bash
-# Unit suite (this host — wp-env does not work under rootless podman). Select test
-# classes with --filter and the class name: the class names differ from the file names,
-# so a file path does not select anything.
-WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib vendor/bin/phpunit
-WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib vendor/bin/phpunit --filter GP_Test_REST_Contract
-WP_TESTS_DIR=/tmp/opencode/wordpress-tests-lib vendor/bin/phpunit --group locales
+# PHPUnit. WP_TESTS_DIR is the directory bin/install-wp-tests.sh installed; a file path or
+# --filter with the class name selects tests.
+WP_TESTS_DIR=/path/to/wordpress-tests-lib vendor/bin/phpunit
+WP_TESTS_DIR=/path/to/wordpress-tests-lib vendor/bin/phpunit --group rest-feature
+WP_TESTS_DIR=/path/to/wordpress-tests-lib WP_MULTISITE=1 vendor/bin/phpunit
+WP_TESTS_DIR=/path/to/wordpress-tests-lib vendor/bin/phpunit --group locales
 
 # Lint — the gate; the REST layer itself is warning-free, keep it that way:
 composer lint
@@ -89,8 +98,10 @@ composer lint
 bin/integration/setup.sh --reset
 bin/integration/smoke.sh
 
-# Regenerate the OpenAPI contract after any route change:
-python3 bin/openapi-generate.py http://localhost:8088
+# Regenerate the OpenAPI contract after any route change, then compare it with the code and
+# wp-json. Add `verify` to the last command to compare only.
+docker build --load -t glotpress-rest-contract docs/rest-api
+docker run --rm -v "$PWD:/plugin:z" glotpress-rest-contract
 ```
 
 Test-environment quirks on this host, because they cost hours if rediscovered:
@@ -100,8 +111,8 @@ Test-environment quirks on this host, because they cost hours if rediscovered:
   `mysql`/`mysqladmin` clients force TLS and need a `--skip-ssl` shim in `PATH`.
 - `install-wp-tests.sh` writes `ABSPATH` without a trailing slash when `WP_CORE_DIR`
   lacks one — use a trailing slash or the bootstrap cannot include `wp-settings.php`.
-- Never run PHPUnit in parallel: the runs share one test database and corrupt it. Use one
-  run at a time, with a lock if several agents share the host.
+- Never run PHPUnit in parallel on one test database: the runs corrupt it. Parallel runs need
+  a `DB_NAME` each in their `wp-tests-config.php`.
 - There is no CI job for an old WordPress version: the test bootstrap of WordPress before
   5.9 refuses PHPUnit 9. The legacy argument validator is therefore tested on modern
   WordPress by forcing it through the `gp_rest_use_legacy_args` filter.
@@ -112,7 +123,8 @@ argument names, `required`, `type`, `enum`, `default`, `minimum`, `maximum`, `mi
 `maxItems` and the array `items` and object `properties` types, read from the path and query
 parameters or the request body schema, wherever the generator places each argument. It
 also checks that every error code in a README status table is registered (or a core code)
-with the status the table gives. It does not check descriptions, summaries, response
+with the status the table gives. It checks representative originals batch results and permission creation and conflict responses
+against the documented operations. It does not exhaustively check descriptions, summaries, response
 schemas or which error codes an operation lists, so those need a regeneration and a read
 of the diff.
 
@@ -132,13 +144,25 @@ hidden and missing resources both answer `404`.
 snake_case, plus reused WordPress core codes (`rest_no_route`, `rest_invalid_param`,
 `rest_missing_callback_param`, `rest_forbidden`, `rest_invalid_json`). The status of every
 code is defined in `gp_rest_error_registry()` and nowhere else — a new code is added there
-first. Missing resources answer `glotpress_<resource>_not_found`, which matches by pattern
-instead of by registry entry. Controllers build errors only through `gp_rest_error()`; a
-code that is neither registered nor a `not_found` code triggers `_doing_it_wrong()` and
+first, the `glotpress_<resource>_not_found` codes included. Controllers build errors only through `gp_rest_error()`; a
+code that is not registered triggers `_doing_it_wrong()` and
 answers `500`. `GP_Test_REST_Errors` pins both directions: every code a controller uses is
 registered, and every registered code is used. Remove a code from the registry when its
 last use goes, and document each new code in the README's status tables, which the
 contract test checks against the registry.
+
+**Text.** Stored text is returned raw and the client escapes it. The API never escapes or
+strips HTML: translators need the original, and escaped text sent back would be stored twice
+escaped.
+
+**Legacy filters.** Translation reads run `gp_for_translation_where`,
+`gp_for_translation_clauses` and `gp_for_translation_rows` in the shape
+`GP_Translation::for_translation()` gives them. The reads that list projects or span a
+project tree apply `gp_projects`, and a hidden project hides its sub-tree; sets, originals and
+translations addressed by ID stay readable, like their pages in GlotPress. Neither affects writes, which permissions govern.
+
+**Legacy code.** Call the models as they are. Where the legacy logic is private to a route, the
+REST copy is pinned by a test that runs both.
 
 **Pagination.** Collections report `X-WP-Total` and `X-WP-TotalPages` always, and the
 RFC 5988 `Link` header (`first`/`prev`/`next`/`last`) when the request is paged by `page`, which
@@ -149,7 +173,8 @@ beyond the end. `Link` URLs keep the request's filters. `per_page` defaults to 1
 **Hidden originals.** Originals with priority `-2` are invisible to callers who cannot
 write to the project: omitted from collections and counts, and `404` on item routes.
 The rule lives in `can_view_original()` and is judged per endpoint on the project the
-caller addressed.
+caller addressed. The originals batch checks each original in its own project before returning
+`out_of_scope`; hidden and missing originals both produce `not_found`.
 
 **Reads.**
 
@@ -171,8 +196,17 @@ caller addressed.
 - Glossary entries never expose the editor-only fields (`last_edited_by`,
   `user_login`, `user_display_name`).
 
+Effective glossary lookup applies locale and scope filters to the resolved glossary before pagination.
+
 **Writes.**
 
+- A check that a later write depends on — a duplicate, a parent, a missing translation — runs
+  with the write inside `with_lock()`. A write saves only the columns the request changes where
+  another request may change the others.
+- `status=current` on `POST /translations` asks `GP_Translation::can_set_status()` before
+  anything is stored; `write` on the project does not grant it.
+- A locale glossary's set (project 0) can be read and deleted, but not renamed, like in the
+  legacy screens.
 - `POST /translations` always creates a new row — history is the point. An identical
   current/waiting/fuzzy translation, or one identical to content that was rejected,
   answers `409 glotpress_duplicate_translation`. Approving supersedes the previous
@@ -191,7 +225,7 @@ caller addressed.
 - Update endpoints change only the sent keys. Argument lists reused from a create
   endpoint go through `without_param_defaults()` — WordPress would inject a create-only
   default for an unsent key and overwrite stored values.
-- `POST /projects` needs `write` on the parent (global write or admin for top level);
+- `POST /projects` needs `write` on the parent (for the top level: admin, or a write row for the type `project` without an ID);
   moving a project also needs `write` on the new parent and refuses moves under itself
   or its own sub-tree. A PATCH that sends the parent the project already has is not a
   move, so a writer of a top-level project can send `parent_project_id: null` back.
@@ -209,15 +243,17 @@ caller addressed.
   removes anything.
 - Permissions: the `action` enum is frozen to the actions the codebase actually checks
   (`read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin`);
-  `object_type` and `object_id` are sent together or not at all; a duplicate grant is a
-  `409`. Project writers may grant and revoke scoped validator `approve` permissions.
+  `object_type` and `object_id` are sent together or not at all, and a numeric `object_id`
+  must be canonical, because the database reads `5abc` as 5; a duplicate grant is a
+  `409`. Global and scoped grants are distinct. REST creation serializes duplicate checks and inserts. Project writers may grant and revoke scoped validator `approve` permissions.
   Other grants and revocations require GlotPress `admin`. Permission rows are not public,
   so `DELETE /permissions/{id}` mirrors `GET /permissions`: a caller who could not see the
   row there (`can_view_permission()`) gets the same `404 glotpress_permission_not_found`
   as for a missing row, and only a caller who can see it but may not delete it gets
   `403 glotpress_forbidden`.
-- An unknown locale in `POST /translation-sets` or `POST /glossaries` is
-  `400 glotpress_invalid_locale`, the code the locale filters answer.
+- An unknown `locale` argument is `400 glotpress_invalid_locale` on every endpoint that
+  takes one. Check it in the callback: core wraps the error of a `validate_callback` in
+  `rest_invalid_param`.
 - Discarding a warning removes the key from every plural form, and fires the legacy
   `gp_warning_discarded` action.
 
@@ -241,26 +277,28 @@ caller addressed.
 **Settings.** Only the three editor settings are exposed (`per_page`, `default_sort`,
 `timezone`). The PATCH is partial, a sent `default_sort` merges with the stored keys,
 and a timezone equal to the site's is deleted rather than stored, so the user keeps
-following the site.
+following the site. When an unprefixed timezone exists, an empty site-specific override
+keeps the network preference intact. PATCH checks the requested values after writing; a mismatch returns
+`500 glotpress_settings_storage_failed`. A multi-field write can partially succeed.
 
 ## Adding or changing an endpoint
 
 1. Implement in the resource controller; reuse the base helpers listed above. Public
-   reads use `__return_true`; `GET /settings` and `GET /permissions` and every write get a
+   reads use `check_read_permission()`; `GET /settings` and `GET /permissions` and every write get a
    real `permission_callback` that starts from `check_authenticated()` (or
    `check_authentication()` for the self-scoped settings).
 2. Register the item schema on the route with `'schema' => array( $this,
    'get_public_item_schema' )` — the OpenAPI generator reads it from there.
 3. Tests in the controller's `test_rest_<resource>.php`: the happy path at the wire
    level (status, the headers the endpoint sets, pagination where it applies) and every
-   failure path the endpoint documents.
+   failure path the endpoint documents. The same outcomes as a client sees them go in
+   `tests_rest_feature/`; the coverage test lists the missing ones.
 4. Document it in `README.md` — arguments, an example, the status table, the legacy
    differences.
 5. Update the README status tables first — the generator scrapes the error responses from
-   them — then regenerate `openapi.yaml` with `bin/openapi-generate.py` against a live
-   site that serves the current code (check an OPTIONS request for an argument you just
-   changed; a stale opcache or a different mount serves old routes). The generator lists the
-   accepted file formats of the multipart endpoints from the `format` enum of their JSON
-   twins, so a format registered by a plugin needs no edit there.
+   them — then regenerate `openapi.yaml` with the contract image (see Commands), which also
+   verifies it. A new schema title needs an entry in the generator's `SCHEMA_NAMES`. The
+   generator lists the accepted file formats of the multipart endpoints from the `format` enum
+   of their JSON twins, so a format registered by a plugin needs no edit there.
 6. Run the full suite and `composer lint`, reset and run the smoke environment, and
    commit code, tests and documentation together on `rest-api-v1`.

@@ -721,14 +721,15 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 		$other        = $this->factory->project->create();
 		$other_original = $this->factory->original->create( array( 'project_id' => $other->id, 'status' => '+active' ) );
 
-		$this->act_as_admin();
+		$hidden = $this->factory->original->create( array( 'project_id' => $other->id, 'priority' => -2 ) );
+		$this->act_as_writer_of( array( $project->id ) );
 
 		$data = $this->dispatch(
 			'POST',
 			'/originals/batch',
 			array(
 				'project_id' => $project->id,
-				'ids'        => array( $other_original->id, 999999 ),
+				'ids'        => array( $other_original->id, 999999, $hidden->id ),
 				'priority'   => 1,
 			)
 		)->get_data();
@@ -737,6 +738,11 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 		$this->assertSame( 0, (int) GP::$original->get( $other_original->id )->priority );
 
 		$this->assertSame( 'not_found', $data['results'][1]['result'] );
+		$this->assertSame(
+			array( 'input' => (string) $hidden->id, 'id' => (int) $hidden->id, 'result' => 'not_found' ),
+			$data['results'][2]
+		);
+		$this->assertSame( -2, (int) GP::$original->get( $hidden->id )->priority );
 	}
 
 	/**
@@ -899,6 +905,247 @@ class GP_Test_REST_Originals_Controller extends GP_UnitTestCase_REST {
 
 		foreach ( array( 'project_id', 'ids', 'priority' ) as $arg ) {
 			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
+		}
+	}
+
+	/**
+	 * A priority change writes the priority column alone, and the model's hook fires.
+	 */
+	public function test_priority_changes_write_only_the_priority() {
+		global $wpdb;
+
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id ) );
+		$this->act_as_admin();
+
+		$updates = array();
+		$saved   = array();
+		$watch   = static function ( $query ) use ( &$updates, $wpdb ) {
+			if ( 0 === strpos( $query, "UPDATE `{$wpdb->gp_originals}`" ) ) {
+				$updates[] = $query;
+			}
+			return $query;
+		};
+		$hook    = static function ( $item ) use ( &$saved ) {
+			$saved[] = $item->priority;
+		};
+		add_filter( 'query', $watch );
+		add_action( 'gp_original_saved', $hook );
+
+		$this->assertStatus( 200, $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => 1 ) ) );
+		$this->assertStatus(
+			200,
+			$this->dispatch(
+				'POST',
+				'/originals/batch',
+				array(
+					'project_id' => $project->id,
+					'ids'        => array( $original->id ),
+					'priority'   => -2,
+				)
+			)
+		);
+
+		remove_filter( 'query', $watch );
+		remove_action( 'gp_original_saved', $hook );
+
+		$this->assertSame(
+			array(
+				"UPDATE `{$wpdb->gp_originals}` SET `priority` = 1 WHERE `id` = {$original->id}",
+				"UPDATE `{$wpdb->gp_originals}` SET `priority` = -2 WHERE `id` = {$original->id}",
+			),
+			$updates
+		);
+		$this->assertSame( array( 1, -2 ), $saved );
+	}
+
+	/**
+	 * A field registered with register_rest_field() is served.
+	 */
+	public function test_get_item_serves_additional_fields() {
+		global $wp_rest_additional_fields;
+
+		$original = $this->factory->original->create( array( 'project_id' => $this->factory->project->create()->id ) );
+		register_rest_field( 'glotpress_original', 'extra', array( 'get_callback' => '__return_true' ) );
+
+		$data = $this->dispatch( 'GET', '/originals/' . $original->id )->get_data();
+		unset( $wp_rest_additional_fields['glotpress_original'] );
+
+		$this->assertTrue( $data['extra'] );
+	}
+
+	/**
+	 * OPTIONS documents the batch report, not the original.
+	 */
+	public function test_batch_options_document_the_report() {
+		$schema = $this->dispatch( 'OPTIONS', '/originals/batch' )->get_data()['schema'];
+
+		$this->assertSame( 'glotpress_original_batch_report', $schema['title'] );
+		$this->assertSame(
+			array( 'ok', 'not_found', 'out_of_scope', 'error' ),
+			$schema['properties']['results']['items']['properties']['result']['enum']
+		);
+	}
+
+	/**
+	 * Creates a project with `count` originals.
+	 *
+	 * @param int $count Number of originals.
+	 * @return array `[ project, ids ]`.
+	 */
+	private function paged_originals( $count ) {
+		$project = $this->factory->project->create();
+
+		$ids = array();
+		for ( $i = 0; $i < $count; $i++ ) {
+			$ids[] = $this->factory->original->create( array( 'project_id' => $project->id ) )->id;
+		}
+
+		return array( $project, $ids );
+	}
+
+	/**
+	 * offset skips originals.
+	 */
+	public function test_get_items_respects_offset() {
+		list( $project, $ids ) = $this->paged_originals( 3 );
+
+		$response = $this->dispatch( 'GET', '/originals', array( 'project_id' => $project->id, 'offset' => 1 ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array_slice( $ids, 1 ), $this->ids( $response ) );
+		$this->assertSame( 3, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/**
+	 * page moves through the originals.
+	 */
+	public function test_get_items_respects_page() {
+		list( $project, $ids ) = $this->paged_originals( 3 );
+
+		$response = $this->dispatch( 'GET', '/originals', array( 'project_id' => $project->id, 'per_page' => 2, 'page' => 2 ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $ids[2] ), $this->ids( $response ) );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/**
+	 * Data provider: priority filters and the priorities they keep.
+	 *
+	 * @return array[]
+	 */
+	public function priority_filters() {
+		return array(
+			'hidden'       => array( -2, array( -2 ) ),
+			'low'          => array( -1, array( -1 ) ),
+			'normal'       => array( 0, array( 0 ) ),
+			'high and low' => array( array( 1, -1 ), array( -1, 1 ) ),
+		);
+	}
+
+	/**
+	 * Each priority value, alone or in a list, limits the collection to it.
+	 *
+	 * @dataProvider priority_filters
+	 *
+	 * @param int|int[] $filter   The priority argument.
+	 * @param int[]     $expected Priorities of the originals returned.
+	 */
+	public function test_get_items_filters_by_each_priority( $filter, $expected ) {
+		$project = $this->factory->project->create();
+
+		$ids = array();
+		foreach ( array( -2, -1, 0, 1 ) as $priority ) {
+			$ids[ $priority ] = $this->factory->original->create( array( 'project_id' => $project->id, 'priority' => $priority ) )->id;
+		}
+
+		// Hidden originals are listed for writers only.
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'GET', '/originals', array( 'project_id' => $project->id, 'priority' => $filter ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame(
+			array_map(
+				static function ( $priority ) use ( $ids ) {
+					return $ids[ $priority ];
+				},
+				$expected
+			),
+			$this->ids( $response )
+		);
+	}
+
+	/**
+	 * Data provider: the priorities below normal.
+	 *
+	 * @return array[]
+	 */
+	public function lowered_priorities() {
+		return array(
+			'low'    => array( -1 ),
+			'hidden' => array( -2 ),
+		);
+	}
+
+	/**
+	 * A writer lowers or hides an original.
+	 *
+	 * @dataProvider lowered_priorities
+	 *
+	 * @param int $priority The priority.
+	 */
+	public function test_patch_item_stores_lowered_priorities( $priority ) {
+		$project  = $this->factory->project->create();
+		$original = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'PATCH', '/originals/' . $original->id, array( 'priority' => $priority ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $priority, $response->get_data()['priority'] );
+		$this->assertSame( $priority, (int) GP::$original->get( $original->id )->priority );
+	}
+
+	/**
+	 * Data provider: low and normal priority.
+	 *
+	 * @return array[]
+	 */
+	public function batch_priorities() {
+		return array(
+			'low'    => array( -1 ),
+			'normal' => array( 0 ),
+		);
+	}
+
+	/**
+	 * The batch stores low and normal priority.
+	 *
+	 * @dataProvider batch_priorities
+	 *
+	 * @param int $priority The priority.
+	 */
+	public function test_batch_stores_the_priority( $priority ) {
+		$project = $this->factory->project->create();
+
+		$ids = array();
+		for ( $i = 0; $i < 2; $i++ ) {
+			$ids[] = $this->factory->original->create( array( 'project_id' => $project->id, 'status' => '+active', 'priority' => 1 ) )->id;
+		}
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch( 'POST', '/originals/batch', array( 'project_id' => $project->id, 'ids' => $ids, 'priority' => $priority ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $priority, $response->get_data()['priority'] );
+		$this->assertSame( array( 'ok', 'ok' ), wp_list_pluck( $response->get_data()['results'], 'result' ) );
+
+		foreach ( $ids as $id ) {
+			$this->assertSame( $priority, (int) GP::$original->get( $id )->priority );
 		}
 	}
 }

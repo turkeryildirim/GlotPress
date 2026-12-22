@@ -73,8 +73,12 @@ SCHEMA_NAMES = {
     'glotpress_translation_set': 'TranslationSet',
     'glotpress_translation_set_import_report': 'TranslationSetImportReport',
     'glotpress_translation_set_export_file': 'TranslationSetExportFile',
+    'glotpress_translation_set_batch_report': 'TranslationSetBatchReport',
+    'glotpress_translation_set_export_entry': 'ExportEntry',
     'glotpress_original': 'Original',
+    'glotpress_original_batch_report': 'OriginalsBatchReport',
     'glotpress_translation': 'Translation',
+    'glotpress_translation_batch_report': 'TranslationBatchReport',
     'glotpress_glossary': 'Glossary',
     'glotpress_glossary_entry': 'GlossaryEntry',
     'glotpress_glossary_entry_import_report': 'GlossaryEntryImportReport',
@@ -312,8 +316,8 @@ def to_oas3(node, drop_titles=False):
         return node
     out = {}
     for key, value in node.items():
-        if key in ('$schema', 'context'):
-            continue
+        if key == '$schema' or (key == 'context' and isinstance(value, list)):
+            continue  # `context` with a list is the WordPress keyword; otherwise it is a property.
         if key == 'readonly':
             key = 'readOnly'
         if key == 'title' and drop_titles:
@@ -371,7 +375,7 @@ for title, schema in schemas.items():
     converted = to_oas3(dict(schema), drop_titles=True)
     component_schemas[name] = converted
 
-# Hand-written components the controllers do not register.
+# The one component the controllers do not register: WordPress builds the error body.
 component_schemas['Error'] = {
     'type': 'object',
     'description': 'The WordPress REST error shape. `data` always carries `status`; '
@@ -384,85 +388,21 @@ component_schemas['Error'] = {
             'type': 'object',
             'properties': {
                 'status': {'type': 'integer', 'description': 'The HTTP status the error was served with.'},
-                'params': {'type': 'object', 'description': 'Present for `rest_invalid_param`: the offending arguments, keyed by name.'},
+                'params': {
+                    'anyOf': [{'type': 'object'}, {'type': 'array', 'items': {'type': 'string'}}],
+                    'description': 'The offending arguments: keyed by name for `rest_invalid_param`, a list of names for `rest_missing_callback_param`.',
+                },
+                'details': {'type': 'object', 'description': 'Present for `rest_invalid_param` when an argument fails its schema: the WordPress error behind each entry of `params`.'},
+                'json_error_code': {'type': 'integer', 'description': 'Present for `rest_invalid_json`: the PHP JSON error code.'},
+                'json_error_message': {'type': 'string', 'description': 'Present for `rest_invalid_json`: the PHP JSON error message.'},
                 'messages': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Present for `glotpress_invalid_translation`: every blocking check message.'},
+                'project_id': {'type': 'integer', 'description': 'Present when a branch could not be copied completely: the incomplete project.'},
                 'counts': {'type': 'object', 'description': 'Present for `glotpress_project_has_children`: sub-project, original, translation set and translation counts.'},
             },
         },
     },
     'example': {'code': 'glotpress_project_not_found', 'message': 'Invalid project ID.', 'data': {'status': 404}},
 }
-
-component_schemas['ExportEntry'] = {
-    'type': 'object',
-    'description': 'One entry of a translation set export: the export route\'s own '
-                   'selection (`GP_Translation::for_export()`), so the JSON rendition and '
-                   'the file download agree on what a set contains.',
-    'properties': {
-        'context': {'type': 'string', 'nullable': True},
-        'singular': {'type': 'string'},
-        'plural': {'type': 'string', 'nullable': True},
-        'translations': {'type': 'array', 'items': {'type': 'string', 'nullable': True}, 'description': 'One form per plural form of the locale; untranslated forms are null.'},
-    },
-    'example': {'context': None, 'singular': 'Hello world', 'plural': None, 'translations': ['Hallo Welt', None]},
-}
-
-def report_schema(props):
-    return {'type': 'object', 'properties': props}
-
-component_schemas['TranslationBatchReport'] = report_schema({
-    'action': {'type': 'string', 'description': 'The action that was run.'},
-    'translation_set_id': {'type': 'integer'},
-    'results': {
-        'type': 'array',
-        'items': {
-            'type': 'object',
-            'properties': {
-                'input': {'type': 'string', 'description': 'The ID the caller sent.'},
-                'id': {'type': 'integer', 'nullable': True, 'description': 'The resolved translation ID.'},
-                'row_id': {'type': 'string', 'nullable': True},
-                'result': {'type': 'string', 'description': '`ok`, `refused`, `not_found`, `out_of_scope` or `already_done`.'},
-                'status': {'type': 'string', 'nullable': True, 'description': 'The translation\'s status after the action.'},
-            },
-        },
-    },
-})
-
-component_schemas['OriginalsBatchReport'] = report_schema({
-    'project_id': {'type': 'integer'},
-    'priority': {'type': 'integer'},
-    'results': {
-        'type': 'array',
-        'items': {
-            'type': 'object',
-            'properties': {
-                'input': {'type': 'string'},
-                'id': {'type': 'integer', 'nullable': True},
-                'result': {'type': 'string', 'description': '`ok`, `not_found`, `out_of_scope` or `refused`.'},
-                'priority': {'type': 'integer', 'nullable': True},
-            },
-        },
-    },
-})
-
-component_schemas['TranslationSetBatchReport'] = report_schema({
-    'project_id': {'type': 'integer'},
-    'dry_run': {'type': 'boolean'},
-    'results': {
-        'type': 'array',
-        'items': {
-            'type': 'object',
-            'properties': {
-                'locale': {'type': 'string'},
-                'slug': {'type': 'string', 'nullable': True},
-                'name': {'type': 'string', 'nullable': True},
-                'result': {'type': 'string', 'description': '`created`, `exists`, `invalid_locale`, `invalid_slug` or `no_name`.'},
-                'set': {'nullable': True, 'allOf': [{'$ref': '#/components/schemas/TranslationSet'}], 'description': 'The created set; `exists` rows carry `set_id` instead.'},
-                'set_id': {'type': 'integer', 'nullable': True},
-            },
-        },
-    },
-})
 
 # ---------------------------------------------------------------------------
 # Paths

@@ -353,4 +353,78 @@ class GP_Test_REST_Base extends GP_UnitTestCase_REST {
 
 		$this->assertSame( 'x', $error->get_error_code() );
 	}
+
+	public function test_public_reads_can_be_restricted_with_a_filter() {
+		$this->assertStatus( 200, $this->dispatch( 'GET', '/projects' ) );
+
+		add_filter( 'gp_rest_read_permission', '__return_false' );
+
+		$anonymous = $this->dispatch( 'GET', '/projects' );
+		$this->assertStatus( 401, $anonymous );
+		$this->assertErrorCode( 'rest_forbidden', $anonymous );
+
+		wp_set_current_user( $this->factory->user->create() );
+		$response = $this->dispatch( 'GET', '/projects' );
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+	}
+
+	public function test_every_read_route_has_a_real_permission_check() {
+		foreach ( $this->server->get_routes() as $route => $handlers ) {
+			if ( 0 !== strpos( $route, '/' . GP_REST_NAMESPACE . '/' ) ) {
+				continue;
+			}
+
+			foreach ( $handlers as $handler ) {
+				$this->assertNotSame( '__return_true', $handler['permission_callback'], $route );
+			}
+		}
+	}
+
+	public function test_registered_fields_are_served() {
+		register_rest_field(
+			'glotpress_format',
+			'gp_test_field',
+			array(
+				'get_callback' => static function ( $data, $field, $request, $object_type ) {
+					return $object_type . ':' . $data['key'];
+				},
+				'schema'       => array( 'type' => 'string' ),
+			)
+		);
+
+		$response = $this->dispatch( 'GET', '/formats' );
+		unset( $GLOBALS['wp_rest_additional_fields']['glotpress_format'] );
+
+		$this->assertSame( 'glotpress_format:' . $response->get_data()[0]['key'], $response->get_data()[0]['gp_test_field'] );
+	}
+
+	public function test_with_lock_returns_the_result_and_releases_the_lock() {
+		global $wpdb;
+
+		$run = function () {
+			return $this->controller->call( 'with_lock', 'test', static function () {
+				return 'done';
+			}, 'glotpress_project_storage_failed' );
+		};
+
+		$this->assertSame( 'done', $run() );
+
+		$lock = 'gp_rest_' . md5( DB_NAME . ':' . $wpdb->gp_projects . ':test' );
+		$this->assertSame( '1', (string) $wpdb->get_var( $wpdb->prepare( 'SELECT IS_FREE_LOCK(%s)', $lock ) ) );
+	}
+
+	public function test_with_lock_runs_the_callback_where_the_database_has_no_locks() {
+		$break = static function ( $query ) {
+			return false !== strpos( $query, 'GET_LOCK' ) ? str_replace( 'GET_LOCK', 'GP_NO_SUCH_FUNCTION', $query ) : $query;
+		};
+
+		add_filter( 'query', $break );
+		$result = $this->controller->call( 'with_lock', 'test', static function () {
+			return 'done';
+		}, 'glotpress_project_storage_failed' );
+		remove_filter( 'query', $break );
+
+		$this->assertSame( 'done', $result );
+	}
 }

@@ -348,7 +348,13 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 
 		$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $object_id );
 
-		if ( ! ctype_digit( $parts[0] ) || (int) $parts[0] < 1 || ( ! $creating && ( 3 !== count( $parts ) || '' === $parts[1] || '' === $parts[2] ) ) ) {
+		// Creation grants nothing on a project ID that validation would refuse. An existing row
+		// only needs a numeric one, so that the project's writers can remove it.
+		$valid = $creating
+			? $this->is_canonical_id( $parts[0] )
+			: ctype_digit( $parts[0] ) && (int) $parts[0] > 0 && 3 === count( $parts ) && '' !== $parts[1] && '' !== $parts[2];
+
+		if ( ! $valid ) {
 			return $this->require_admin();
 		}
 
@@ -362,6 +368,21 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 		}
 
 		return $this->check_permission( 'write', 'project', (int) $project->id );
+	}
+
+	/**
+	 * Checks whether a string is a positive integer in its canonical form.
+	 *
+	 * The database compares `5abc` and `05` as equal to 5, so such a value would grant a
+	 * right on an object it does not name.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string $id The ID.
+	 * @return bool Whether it is canonical.
+	 */
+	protected function is_canonical_id( $id ) {
+		return (string) (int) $id === $id && (int) $id > 0;
 	}
 
 	/**
@@ -498,6 +519,19 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 
 		}
 
+		if ( null !== $object_id ) {
+			$object_id = (string) $object_id;
+
+			// GP_Permission::normalize_fields() stores both as NULL, a grant on every object.
+			if ( '' === $object_id || '0' === $object_id ) {
+				return $this->invalid_param_error( __( 'The object_id must not be empty or 0.', 'glotpress' ) );
+			}
+
+			if ( in_array( $object_type, array( 'project', 'translation-set', 'translation' ), true ) && ! $this->is_canonical_id( $object_id ) ) {
+				return $this->invalid_param_error( __( 'The object_id of a project, translation set or translation must be a positive integer.', 'glotpress' ) );
+			}
+		}
+
 		// Creation checks target existence; deletion deliberately permits admin cleanup of orphans.
 		if ( 'project' === $object_type && ! GP::$project->get( (int) $object_id ) ) {
 			return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
@@ -507,17 +541,19 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			return $this->not_found_error( 'translation_set', __( 'Invalid translation set ID.', 'glotpress' ) );
 		}
 
-		if ( 'approve' === $request->get_param( 'action' ) && GP::$validator_permission->object_type === $object_type ) {
-			$parts = GP::$validator_permission->project_id_locale_slug_set_slug( (string) $object_id );
+		$action = (string) $request->get_param( 'action' );
 
-			if ( 3 !== count( $parts ) || ! ctype_digit( $parts[0] ) || (int) $parts[0] < 1 ) {
+		if ( GP::$validator_permission->object_type === $object_type ) {
+			$parts = GP::$validator_permission->project_id_locale_slug_set_slug( $object_id );
+
+			if ( 3 !== count( $parts ) || ! $this->is_canonical_id( $parts[0] ) ) {
 				return $this->invalid_param_error( __( 'Invalid validator scope.', 'glotpress' ) );
 			}
 
 			$validator = new GP_Validator_Permission(
 				array(
 					'user_id'     => $user_id,
-					'action'      => 'approve',
+					'action'      => $action,
 					'project_id'  => $parts[0],
 					'locale_slug' => $parts[1],
 					'set_slug'    => $parts[2],
@@ -529,30 +565,46 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			if ( ! GP::$project->get( (int) $parts[0] ) ) {
 				return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
 			}
+
+			$object_id = GP::$validator_permission->object_id( $parts[0], $parts[1], $parts[2] );
 		}
 
 		$args = array(
-			'user_id' => $user_id,
-			'action'  => (string) $request->get_param( 'action' ),
+			'user_id'     => $user_id,
+			'action'      => $action,
+			'object_type' => null === $object_type ? null : (string) $object_type,
+			'object_id'   => $object_id,
 		);
 
-		foreach ( array( 'object_type', 'object_id' ) as $field ) {
-			if ( null !== $request->get_param( $field ) ) {
-				$args[ $field ] = (string) $request->get_param( $field );
-			}
+		// Serialize grants for the same user and action, including scopes that compare
+		// equal under the database collation.
+		$permission = $this->with_lock(
+			'permission:' . $user_id . ':' . $action,
+			function () use ( $args ) {
+				global $wpdb;
+
+				$duplicate = GP::$permission->find_one( $args );
+				if ( $wpdb->last_error ) {
+					return gp_rest_error(
+						'glotpress_permission_storage_failed',
+						__( 'Error in creating permission!', 'glotpress' )
+					);
+				}
+				if ( $duplicate ) {
+					return gp_rest_error(
+						'glotpress_duplicate_permission',
+						__( 'The user already has this permission.', 'glotpress' )
+					);
+				}
+
+				return GP::$permission->create_and_select( $args );
+			},
+			'glotpress_permission_storage_failed'
+		);
+
+		if ( is_wp_error( $permission ) ) {
+			return $permission;
 		}
-
-		$duplicate = GP::$permission->find_one( $args );
-
-		if ( $duplicate ) {
-			return gp_rest_error(
-				'glotpress_duplicate_permission',
-				__( 'The user already has this permission.', 'glotpress' )
-			);
-
-		}
-
-		$permission = GP::$permission->create_and_select( $args );
 
 		if ( ! $permission ) {
 			return gp_rest_error(
@@ -627,6 +679,8 @@ class GP_REST_Permissions_Controller extends GP_REST_Controller {
 			'object_type' => null === $item->object_type ? null : (string) $item->object_type,
 			'object_id'   => null === $item->object_id ? null : (string) $item->object_id,
 		);
+
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_permission' );
 
 		$response = rest_ensure_response( $data );
 

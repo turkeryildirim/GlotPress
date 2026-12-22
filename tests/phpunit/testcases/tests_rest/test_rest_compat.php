@@ -271,4 +271,19 @@ class GP_Test_REST_Compat extends GP_UnitTestCase_REST {
 		$this->assertStatus( 400, $response );
 		$this->assertErrorCode( 'rest_invalid_json', $response );
 	}
+
+	public function test_legacy_validator_refuses_additional_properties() {
+		$schema = array(
+			'type'       => 'object',
+			'properties' => array( 'by' => array( 'type' => 'string' ) ),
+		);
+
+		$this->assertSame( array( 'other' => 'x' ), gp_rest_legacy_schema_value( array( 'other' => 'x' ), $schema ) );
+
+		$schema['additionalProperties'] = false;
+
+		$this->assertSame( array( 'by' => 'x' ), gp_rest_legacy_schema_value( array( 'by' => 'x' ), $schema ) );
+		$this->assertWPError( gp_rest_legacy_schema_value( array( 'other' => 'x' ), $schema ) );
+	}
+
 }

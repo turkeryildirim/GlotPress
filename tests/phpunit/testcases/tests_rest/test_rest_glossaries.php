@@ -227,6 +227,31 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * Effective results obey collection filters and pagination.
+	 */
+	public function test_get_items_effective_applies_filters_and_pagination() {
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+		$params   = array( 'translation_set_id' => $set->id, 'effective' => true );
+
+		$response = $this->dispatch( 'GET', '/glossaries', array_merge( $params, array( 'locale' => $set->locale, 'scope' => 'project' ) ) );
+		$this->assertSame( array( $glossary->id ), $this->ids( $response ) );
+
+		foreach ( array( array( 'locale' => 'fr' ), array( 'scope' => 'locale' ) ) as $filter ) {
+			$response = $this->dispatch( 'GET', '/glossaries', array_merge( $params, $filter ) );
+			$this->assertSame( array(), $response->get_data() );
+			$this->assertSame( 0, (int) $response->get_headers()['X-WP-Total'] );
+		}
+
+		foreach ( array( array( 'page' => 2 ), array( 'offset' => 1 ) ) as $page ) {
+			$response = $this->dispatch( 'GET', '/glossaries', array_merge( $params, $page ) );
+			$this->assertSame( array(), $response->get_data() );
+			$this->assertSame( 1, (int) $response->get_headers()['X-WP-Total'] );
+			$this->assertSame( 1, (int) $response->get_headers()['X-WP-TotalPages'] );
+		}
+	}
+
+	/**
 	 * effective=true returns an empty collection when nothing applies.
 	 */
 	public function test_get_items_effective_is_empty_without_a_glossary() {
@@ -834,5 +859,78 @@ class GP_Test_REST_Glossaries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertArrayHasKey( 'PATCH', $methods );
 		$this->assertArrayHasKey( 'description', $methods['PATCH']['args'] );
+	}
+
+	/**
+	 * Both creation modes lock on the set's identity and write nothing without the lock.
+	 */
+	public function test_post_item_writes_nothing_while_the_set_is_locked() {
+		$this->act_as_admin();
+		$set   = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'     => 'de',
+				'slug'       => 'default',
+			)
+		);
+		$locks = array();
+
+		$fail_lock = static function ( $query ) use ( &$locks ) {
+			if ( false === strpos( $query, 'SELECT GET_LOCK(' ) ) {
+				return $query;
+			}
+			$locks[] = $query;
+			return 'SELECT 0';
+		};
+		add_filter( 'query', $fail_lock );
+
+		$by_set    = $this->dispatch( 'POST', '/glossaries', array( 'translation_set_id' => $set->id ) );
+		$by_locale = $this->dispatch( 'POST', '/glossaries', array( 'locale' => 'de', 'scope' => 'locale' ) );
+		$new       = $this->dispatch( 'POST', '/glossaries', array( 'locale' => 'fr', 'scope' => 'locale' ) );
+
+		remove_filter( 'query', $fail_lock );
+
+		foreach ( array( $by_set, $by_locale, $new ) as $response ) {
+			$this->assertStatus( 500, $response );
+			$this->assertErrorCode( 'glotpress_glossary_storage_failed', $response );
+		}
+		$this->assertSame( $locks[0], $locks[1] );
+		$this->assertNotSame( $locks[0], $locks[2] );
+		$this->assertFalse( GP::$glossary->by_set_id( $set->id ) );
+		$this->assertFalse( GP::$translation_set->by_project_id_slug_and_locale( 0, 'default', 'fr' ) );
+	}
+
+	/**
+	 * A field registered with register_rest_field() is served.
+	 */
+	public function test_get_item_serves_additional_fields() {
+		global $wp_rest_additional_fields;
+
+		list( , $set ) = $this->project_set();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+		register_rest_field( 'glotpress_glossary', 'extra', array( 'get_callback' => '__return_true' ) );
+
+		$data = $this->dispatch( 'GET', '/glossaries/' . $glossary->id )->get_data();
+		unset( $wp_rest_additional_fields['glotpress_glossary'] );
+
+		$this->assertTrue( $data['extra'] );
+	}
+
+	/**
+	 * offset skips glossaries in the plain listing.
+	 */
+	public function test_get_items_respects_offset() {
+		$ids = array();
+		foreach ( array( 'de', 'fr', 'es' ) as $locale ) {
+			list( , $set ) = $this->project_set( $locale );
+
+			$ids[] = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) )->id;
+		}
+
+		$response = $this->dispatch( 'GET', '/glossaries', array( 'offset' => 1 ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array_slice( $ids, 1 ), $this->ids( $response ) );
+		$this->assertSame( 3, (int) $response->get_headers()['X-WP-Total'] );
 	}
 }

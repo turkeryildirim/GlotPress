@@ -61,6 +61,15 @@ abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 	protected $schema;
 
 	/**
+	 * What `visible_project_ids()` has read for one request: the `request`, the `parents`
+	 * of the projects and the filtered child lists it has `listed`.
+	 *
+	 * @since 4.2.0
+	 * @var array|null
+	 */
+	private $project_visibility;
+
+	/**
 	 * Retrieves the collection parameters shared by every collection endpoint.
 	 *
 	 * Only the arguments that apply to every collection live here. Controllers that support
@@ -90,7 +99,7 @@ abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 				'validate_callback' => 'rest_validate_request_arg',
 			),
 			'offset'   => array(
-				'description'       => __( 'Number of items to skip before returning results.', 'glotpress' ),
+				'description'       => __( 'Number of items to skip before returning results. Cannot be combined with `page`.', 'glotpress' ),
 				'type'              => 'integer',
 				'minimum'           => 0,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
@@ -393,6 +402,312 @@ abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 	}
 
 	/**
+	 * Narrows project IDs to the projects the `gp_projects` filter leaves listed.
+	 *
+	 * GlotPress listings pass the sub-projects of one parent, and that parent's ID (0 at the
+	 * top level), through the filter. A project is visible when its parent's filtered list
+	 * holds it and the same is true of every ancestor, so hiding a project hides its
+	 * sub-tree. Each list is filtered once per request. Without a callback on the filter
+	 * every ID is returned and nothing is queried.
+	 *
+	 * This governs reads only; writes are authorised by GlotPress permissions.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int[]           $project_ids The project IDs.
+	 * @param WP_REST_Request $request     The request the answer is for.
+	 * @return int[] The visible IDs, in the given order.
+	 */
+	protected function visible_project_ids( array $project_ids, WP_REST_Request $request ) {
+		global $wpdb;
+
+		$project_ids = array_map( 'intval', $project_ids );
+
+		if ( ! $project_ids || ! has_filter( 'gp_projects' ) ) {
+			return $project_ids;
+		}
+
+		if ( ! $this->project_visibility || $this->project_visibility['request'] !== $request ) {
+			$parents = array();
+			foreach ( $wpdb->get_results( "SELECT id, parent_project_id FROM {$wpdb->gp_projects}" ) as $row ) {
+				$parents[ (int) $row->id ] = max( 0, (int) $row->parent_project_id );
+			}
+
+			$this->project_visibility = array(
+				'request' => $request,
+				'parents' => $parents,
+				'listed'  => array(),
+			);
+		}
+
+		$parents = $this->project_visibility['parents'];
+		$listed  = &$this->project_visibility['listed'];
+		$visible = array();
+
+		foreach ( $project_ids as $project_id ) {
+			$current = $project_id;
+			$seen    = array();
+
+			// The seen list stops at a parent cycle that is already stored.
+			while ( isset( $parents[ $current ] ) && ! isset( $seen[ $current ] ) ) {
+				$seen[ $current ] = true;
+				$parent_id        = $parents[ $current ];
+
+				if ( ! isset( $listed[ $parent_id ] ) ) {
+					if ( $parent_id ) {
+						$parent   = new GP_Project( array( 'id' => $parent_id ) );
+						$siblings = $parent->sub_projects();
+					} else {
+						$siblings = GP::$project->top_level();
+					}
+
+					$listed[ $parent_id ] = array();
+					foreach ( (array) $siblings as $sibling ) {
+						$listed[ $parent_id ][ (int) $sibling->id ] = true;
+					}
+				}
+
+				if ( ! isset( $listed[ $parent_id ][ $current ] ) ) {
+					continue 2;
+				}
+
+				$current = $parent_id;
+			}
+
+			$visible[] = $project_id;
+		}
+
+		return $visible;
+	}
+
+	/**
+	 * Fills the count caches of several translation sets with a constant number of queries.
+	 *
+	 * `GP_Translation_Set::update_status_breakdown()` runs several queries per set, and
+	 * `GP_Original::count_by_project_id()` one per project, and both cache what they read.
+	 * This fills the same cache entries with grouped queries, so the count methods that
+	 * follow are cache hits. An entry holds the totals with the hidden and public shares;
+	 * the model picks the one the current user may see.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set[] $sets The sets.
+	 */
+	protected function prime_set_counts( $sets ) {
+		$set_ids     = array();
+		$project_ids = array();
+
+		foreach ( $sets as $set ) {
+			$counts = wp_cache_get( $set->id, 'translation_set_status_breakdown' );
+
+			if ( ! is_array( $counts ) || ! array_key_exists( '_version', $counts ) || GP_CACHE_VERSION !== $counts['_version'] ) {
+				$set_ids[ (int) $set->id ] = (int) $set->id;
+			}
+
+			$originals = wp_cache_get( $set->project_id, GP_Original::$count_cache_group );
+
+			if ( false === $originals || ! is_object( $originals ) ) {
+				$project_ids[ (int) $set->project_id ] = (int) $set->project_id;
+			}
+		}
+
+		// Chunked to keep the ID lists of a locale-wide request within bounds.
+		foreach ( array_chunk( $set_ids, 500 ) as $chunk ) {
+			$this->prime_status_breakdowns( $chunk );
+		}
+
+		foreach ( array_chunk( $project_ids, 500 ) as $chunk ) {
+			$this->prime_original_counts( $chunk );
+		}
+	}
+
+	/**
+	 * Fills the status breakdown cache of translation sets.
+	 *
+	 * The queries are those of `GP_Translation_Set::update_status_breakdown()`, grouped by set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int[] $set_ids The set IDs.
+	 */
+	private function prime_status_breakdowns( $set_ids ) {
+		global $wpdb;
+
+		$id_list = implode( ',', array_map( 'absint', $set_ids ) );
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The list holds integers only.
+		$status_rows = $wpdb->get_results(
+			"SELECT
+				t.translation_set_id,
+				t.status AS translation_status,
+				COUNT(*) AS total,
+				COUNT( CASE WHEN o.priority = '-2' THEN o.priority END ) AS `hidden`,
+				COUNT( CASE WHEN o.priority <> '-2' THEN o.priority END ) AS `public`
+			FROM {$wpdb->gp_translations} AS t
+			INNER JOIN {$wpdb->gp_originals} AS o ON t.original_id = o.id
+			WHERE
+				t.translation_set_id IN ({$id_list})
+				AND o.status = '+active'
+			GROUP BY t.translation_set_id, t.status"
+		);
+
+		$warning_rows = $wpdb->get_results(
+			"SELECT
+				t.translation_set_id,
+				COUNT(*) AS total,
+				COUNT( CASE WHEN o.priority = '-2' THEN o.priority END ) AS `hidden`,
+				COUNT( CASE WHEN o.priority <> '-2' THEN o.priority END ) AS `public`
+			FROM {$wpdb->gp_translations} AS t
+			INNER JOIN {$wpdb->gp_originals} AS o ON t.original_id = o.id
+			WHERE
+				t.translation_set_id IN ({$id_list}) AND
+				o.status = '+active' AND
+				( t.status = 'current' OR t.status = 'waiting' )
+				AND warnings IS NOT NULL
+				AND warnings != ''
+			GROUP BY t.translation_set_id"
+		);
+
+		$untranslated_rows = $wpdb->get_results(
+			"SELECT
+				ts.id AS translation_set_id,
+				COUNT(*) AS total,
+				COUNT( CASE WHEN o.priority = '-2' THEN o.priority END ) AS `hidden`,
+				COUNT( CASE WHEN o.priority <> '-2' THEN o.priority END ) AS `public`
+			FROM {$wpdb->gp_translation_sets} AS ts
+			INNER JOIN {$wpdb->gp_originals} AS o ON o.project_id = ts.project_id
+			LEFT JOIN {$wpdb->gp_translations} AS t ON o.id = t.original_id AND t.translation_set_id = ts.id AND t.status != 'rejected' AND t.status != 'old'
+			WHERE
+				ts.id IN ({$id_list}) AND
+				o.status = '+active' AND
+				t.translation_0 IS NULL
+			GROUP BY ts.id"
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		$statuses = array();
+		foreach ( (array) $status_rows as $row ) {
+			$set_id = (int) $row->translation_set_id;
+			unset( $row->translation_set_id );
+			$statuses[ $set_id ][] = $row;
+		}
+
+		$warnings         = array_column( (array) $warning_rows, null, 'translation_set_id' );
+		$untranslated     = array_column( (array) $untranslated_rows, null, 'translation_set_id' );
+		$appended_entries = static function ( $status, $row, $columns = array( 'total', 'hidden', 'public' ) ) {
+			$entry = array( 'translation_status' => $status );
+
+			foreach ( $columns as $column ) {
+				$entry[ $column ] = $row ? (int) $row->$column : 0;
+			}
+
+			return (object) $entry;
+		};
+
+		foreach ( $set_ids as $set_id ) {
+			$counts           = isset( $statuses[ $set_id ] ) ? $statuses[ $set_id ] : array();
+			$changesrequested = null;
+
+			foreach ( $counts as $count ) {
+				if ( 'changesrequested' === $count->translation_status ) {
+					$changesrequested = $count;
+				}
+			}
+
+			$counts[] = $appended_entries( 'warnings', isset( $warnings[ $set_id ] ) ? $warnings[ $set_id ] : null );
+			$counts[] = $appended_entries( 'changesrequested', $changesrequested );
+			$counts[] = $appended_entries( 'untranslated', isset( $untranslated[ $set_id ] ) ? $untranslated[ $set_id ] : null, array( 'total', 'public', 'hidden' ) );
+
+			$counts['_version'] = GP_CACHE_VERSION;
+
+			wp_cache_set( $set_id, $counts, 'translation_set_status_breakdown' );
+		}
+	}
+
+	/**
+	 * Fills the active originals count cache of projects.
+	 *
+	 * The entries are those of `GP_Original::count_by_project_id()`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int[] $project_ids The project IDs.
+	 */
+	private function prime_original_counts( $project_ids ) {
+		global $wpdb;
+
+		$id_list = implode( ',', array_map( 'absint', $project_ids ) );
+
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The list holds integers only.
+		$rows = $wpdb->get_results(
+			"SELECT
+				project_id,
+				COUNT(*) AS total,
+				COUNT( CASE WHEN priority = '-2' THEN priority END ) AS `hidden`,
+				COUNT( CASE WHEN priority <> '-2' THEN priority END ) AS `public`
+			FROM {$wpdb->gp_originals}
+			WHERE
+				project_id IN ({$id_list}) AND status = '+active'
+			GROUP BY project_id"
+		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+		$found = array_column( (array) $rows, null, 'project_id' );
+
+		foreach ( $project_ids as $project_id ) {
+			$row = isset( $found[ $project_id ] ) ? $found[ $project_id ] : null;
+
+			wp_cache_set(
+				$project_id,
+				(object) array(
+					'total'  => $row ? (int) $row->total : 0,
+					'hidden' => $row ? (int) $row->hidden : 0,
+					'public' => $row ? (int) $row->public : 0,
+				),
+				GP_Original::$count_cache_group
+			);
+		}
+	}
+
+	/**
+	 * Checks that an update reached the database.
+	 *
+	 * `GP_Thing::save()` reports success also when the database refuses the update, for
+	 * instance because a value does not fit its column. The row is read back: a field that
+	 * was changed on the object and still has its old value in the database was not stored.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Thing $before The object as it was read, before the changes.
+	 * @param GP_Thing $after  The saved object.
+	 * @return bool Whether the update is stored.
+	 */
+	protected function is_stored( $before, $after ) {
+		$stored = $after->find_one( array( 'id' => $after->id ) );
+
+		if ( ! $stored ) {
+			return false;
+		}
+
+		// Null, 0 and an empty string are the same to the models' normalization.
+		$comparable = static function ( $thing, $field ) {
+			$value = $thing->$field ?? null;
+
+			return empty( $value ) ? '' : (string) maybe_serialize( $value );
+		};
+
+		foreach ( $after->field_names as $field ) {
+			$old = $comparable( $before, $field );
+
+			if ( $old !== $comparable( $after, $field ) && $old === $comparable( $stored, $field ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Validates an uploaded file argument.
 	 *
 	 * The file must be present in the request's file parameters, uploaded without a PHP upload
@@ -499,25 +814,6 @@ abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 	}
 
 	/**
-	 * Validates a locale argument: it must exist in the GlotPress locale registry.
-	 *
-	 * Shared by every endpoint that takes a locale as an argument. Core wraps the error
-	 * into the WordPress-standard argument shape, with the detail under `data.params`.
-	 *
-	 * @since 4.2.0
-	 *
-	 * @param string $locale The locale slug.
-	 * @return true|WP_Error True when valid, an error otherwise.
-	 */
-	public function validate_locale( $locale ) {
-		if ( GP_Locales::by_slug( (string) $locale ) ) {
-			return true;
-		}
-
-		return $this->invalid_locale_error();
-	}
-
-	/**
 	 * Returns the format keys the import endpoints accept.
 	 *
 	 * Every registered format can be imported except `php`, which is export-only, matching
@@ -592,6 +888,81 @@ abstract class GP_REST_Controller extends GP_REST_Controller_Base {
 		}
 
 		return $params;
+	}
+
+	/**
+	 * Checks whether the current user may use a public read endpoint.
+	 *
+	 * Reads are public, like the GlotPress pages. A site that restricts those pages with a
+	 * plugin restricts the REST reads through the filter below, because REST requests do not
+	 * go through `GP_Route` and never fire `gp_before_request`.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return true|WP_Error True when permitted, an error otherwise.
+	 */
+	public function check_read_permission( $request ) {
+		/**
+		 * Filters whether the current user may use a public GlotPress REST read endpoint.
+		 *
+		 * @since 4.2.0
+		 *
+		 * @param bool|WP_Error   $allowed Whether the request is allowed. Return false for the
+		 *                                 standard 401 or 403 answer, or an error of your own.
+		 * @param WP_REST_Request $request The request.
+		 */
+		$allowed = apply_filters( 'gp_rest_read_permission', true, $request );
+
+		if ( is_wp_error( $allowed ) ) {
+			return $allowed;
+		}
+
+		if ( $allowed ) {
+			return true;
+		}
+
+		$auth = $this->check_authenticated();
+
+		return is_wp_error( $auth ) ? $auth : $this->forbidden_error();
+	}
+
+	/**
+	 * Runs a check-then-write callback while holding a named database lock.
+	 *
+	 * Several GlotPress tables have no unique index for the identity their screens check, so
+	 * two concurrent requests could both pass the check. The lock serializes REST requests
+	 * for the same resource; it does not cover writes made elsewhere in GlotPress. Where the
+	 * database has no `GET_LOCK()`, the callback runs without a lock, as those screens do.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param string   $name       Identifies the resource, e.g. `glossary:5`.
+	 * @param callable $callback   Checks and writes; its return value is returned.
+	 * @param string   $error_code Registered error code returned when the lock is not free in time.
+	 * @return mixed|WP_Error The callback's result, or the storage error.
+	 */
+	protected function with_lock( $name, callable $callback, $error_code ) {
+		global $wpdb;
+
+		// Lock names are server-wide and at most 64 characters. The table name isolates sites.
+		$lock = 'gp_rest_' . md5( DB_NAME . ':' . $wpdb->gp_projects . ':' . $name );
+
+		$suppress = $wpdb->suppress_errors();
+		$acquired = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, %d)', $lock, 5 ) );
+		$wpdb->suppress_errors( $suppress );
+
+		if ( '0' === (string) $acquired ) {
+			return gp_rest_error( $error_code, __( 'Another request is changing the same resource. Please try again.', 'glotpress' ) );
+		}
+
+		try {
+			return call_user_func( $callback );
+		} finally {
+			if ( '1' === (string) $acquired ) {
+				$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+			}
+		}
 	}
 
 	/**

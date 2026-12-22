@@ -1091,9 +1091,10 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
-	 * Blank lines are skipped and rows with extra columns are invalid.
+	 * Blank lines are skipped and rows with extra columns are read like the legacy screen does:
+	 * the two leading and two trailing cells are dropped.
 	 */
-	public function test_import_items_skips_blank_lines_and_reports_extra_columns() {
+	public function test_import_items_skips_blank_lines_and_maps_extra_columns() {
 		list( , $set, $glossary ) = $this->project_glossary();
 		$this->act_as_validator( $set );
 
@@ -1108,14 +1109,15 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 						array( 'house', 'Haus', 'noun', '' ),
 						null,
 						array( 'wide', 'breit', 'noun', '', 'fifth column' ),
+						array( 'a', 'b', 'tree', 'Baum', 'noun', 'A comment', 'c', 'd' ),
 					)
 				),
 			)
 		)->get_data();
 
-		$this->assertSame( 1, $data['imported'] );
+		$this->assertSame( 2, $data['imported'] );
 		$this->assertSame( 1, $data['invalid'] );
-		$this->assertSame( array( array( 'term' => 'wide', 'row' => 4 ) ), $data['errors'] );
+		$this->assertSame( array( array( 'term' => 'noun', 'row' => 4 ) ), $data['errors'] );
 	}
 
 	/**
@@ -1397,7 +1399,6 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 			'GET',
 			'/glossary-entries',
 			array(
-				'glossary_id'        => $glossary->id,
 				'translation_set_id' => $set->id,
 				'extended'           => true,
 			)
@@ -1579,5 +1580,338 @@ class GP_Test_REST_Glossary_Entries_Controller extends GP_UnitTestCase_REST {
 
 		$this->assertStatus( 400, $response );
 		$this->assertErrorCode( 'rest_invalid_param', $response );
+	}
+
+	/**
+	 * A valid row which cannot be saved is reported with the invalid ones.
+	 */
+	public function test_import_items_reports_a_failed_insert() {
+		global $wpdb;
+
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$fail_insert = static function ( $query ) {
+			return false !== strpos( $query, "'Haus'" ) && 0 === strpos( $query, 'INSERT' ) ? 'SELECT * FROM gp_no_such_table' : $query;
+		};
+		add_filter( 'query', $fail_insert );
+		$suppress = $wpdb->suppress_errors();
+
+		$data = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => $this->csv_content(
+					$set->locale,
+					array(
+						array( 'house', 'Haus', 'noun', '' ),
+						array( 'bogus', 'x', 'nonsense', '' ),
+					)
+				),
+			)
+		)->get_data();
+
+		$wpdb->suppress_errors( $suppress );
+		remove_filter( 'query', $fail_insert );
+
+		$this->assertSame( 0, $data['imported'] );
+		$this->assertSame( 2, $data['invalid'] );
+		$this->assertSame(
+			array(
+				array( 'term' => 'house', 'row' => 2 ),
+				array( 'term' => 'bogus', 'row' => 3 ),
+			),
+			$data['errors']
+		);
+	}
+
+	/**
+	 * Creating and updating an entry write nothing while another request holds the lock.
+	 */
+	public function test_writes_are_refused_while_the_glossary_is_locked() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$entry                    = $this->make_entry( $glossary, array( 'term' => 'house' ) );
+		$this->act_as_validator( $set );
+
+		$fail_lock = static function ( $query ) {
+			return false !== strpos( $query, 'SELECT GET_LOCK(' ) ? 'SELECT 0' : $query;
+		};
+		add_filter( 'query', $fail_lock );
+
+		$created = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id' => $glossary->id,
+				'term'        => 'tree',
+			)
+		);
+		$updated = $this->dispatch( 'PATCH', '/glossary-entries/' . $entry->id, array( 'term' => 'home' ) );
+
+		remove_filter( 'query', $fail_lock );
+
+		$this->assertStatus( 500, $created );
+		$this->assertErrorCode( 'glotpress_glossary_entry_storage_failed', $created );
+		$this->assertStatus( 500, $updated );
+		$this->assertErrorCode( 'glotpress_glossary_entry_storage_failed', $updated );
+		$this->assertCount( 1, GP::$glossary_entry->by_glossary_id( $glossary->id ) );
+		$this->assertSame( 'house', GP::$glossary_entry->get( $entry->id )->term );
+	}
+
+	/**
+	 * The extended listing, paged in SQL, matches the model's merge sorted with
+	 * strcasecmp(), page by page.
+	 */
+	public function test_get_items_extended_pages_like_the_model_merge() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$locale_set               = $this->factory->translation_set->create(
+			array(
+				'project_id' => 0,
+				'locale'     => $set->locale,
+				'slug'       => $set->slug,
+			)
+		);
+		$locale_glossary          = GP::$glossary->create_and_select( array( 'translation_set_id' => $locale_set->id ) );
+
+		// Terms on which a database collation and strcasecmp() disagree, or which only differ in case.
+		foreach ( array( 'ab', 'a_b', 'a{b', 'a[b', 'a-b', 'Apple', 'äpfel', 'Äpfel', 'zebra', 'same' ) as $term ) {
+			$this->make_entry( $glossary, array( 'term' => $term ) );
+		}
+		foreach ( array( 'apple', 'same', 'a b', 'Zoo', 'aZ', 'a1' ) as $term ) {
+			$this->make_entry( $locale_glossary, array( 'term' => $term ) );
+		}
+		$this->make_entry( $locale_glossary, array( 'term' => 'same', 'part_of_speech' => 'verb' ) );
+
+		$expected = GP_Glossary::merge_entries(
+			GP::$glossary_entry->by_glossary_id( $glossary->id ),
+			GP::$glossary_entry->by_glossary_id( $locale_glossary->id )
+		);
+		usort(
+			$expected,
+			function ( $a, $b ) {
+				$order = strcasecmp( $a->term, $b->term );
+				if ( 0 === $order ) {
+					$order = strcasecmp( $a->part_of_speech, $b->part_of_speech );
+				}
+				return 0 === $order ? $a->id - $b->id : $order;
+			}
+		);
+		$expected = array_map( 'intval', wp_list_pluck( $expected, 'id' ) );
+
+		$params = array(
+			'translation_set_id' => $set->id,
+			'extended'           => true,
+			'per_page'           => 3,
+		);
+		$ids    = array();
+
+		global $wpdb;
+
+		$selects = array();
+		$watch   = static function ( $query ) use ( &$selects, $wpdb ) {
+			if ( 0 === strpos( $query, "SELECT * FROM {$wpdb->gp_glossary_entries}" ) ) {
+				$selects[] = $query;
+			}
+			return $query;
+		};
+		add_filter( 'query', $watch );
+
+		for ( $page = 1; $page <= 6; $page++ ) {
+			$response = $this->dispatch( 'GET', '/glossary-entries', $params + array( 'page' => $page ) );
+			$this->assertSame( count( $expected ), (int) $response->get_headers()['X-WP-Total'] );
+			$ids = array_merge( $ids, $this->ids( $response ) );
+		}
+
+		remove_filter( 'query', $watch );
+
+		$this->assertSame( $expected, $ids );
+
+		// The database pages the rows.
+		$this->assertCount( 6, $selects );
+		foreach ( $selects as $query ) {
+			$this->assertStringContainsString( ' LIMIT 3 OFFSET ', $query );
+		}
+
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'term' => 'SAME' ) + $params );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( array( 'noun', 'verb' ), wp_list_pluck( $response->get_data(), 'part_of_speech' ) );
+		$this->assertSame( (int) $glossary->id, $response->get_data()[0]['glossary_id'] );
+	}
+
+	/**
+	 * A field registered with register_rest_field() is served.
+	 */
+	public function test_get_item_serves_additional_fields() {
+		global $wp_rest_additional_fields;
+
+		list( , , $glossary ) = $this->project_glossary();
+		$entry                = $this->make_entry( $glossary );
+		register_rest_field( 'glotpress_glossary_entry', 'extra', array( 'get_callback' => '__return_true' ) );
+
+		$data = $this->dispatch( 'GET', '/glossary-entries/' . $entry->id )->get_data();
+		unset( $wp_rest_additional_fields['glotpress_glossary_entry'] );
+
+		$this->assertTrue( $data['extra'] );
+	}
+
+	/**
+	 * Sad path: a value that does not fit its column is a storage failure, not a success.
+	 */
+	public function test_patch_reports_a_term_the_column_cannot_hold() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+		$set      = $this->factory->translation_set->create_with_project_and_locale();
+		$glossary = GP::$glossary->create_and_select( array( 'translation_set_id' => $set->id ) );
+		$entry    = GP::$glossary_entry->create_and_select(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'term',
+				'part_of_speech' => 'noun',
+				'translation'    => 'Begriff',
+				'last_edited_by' => get_current_user_id(),
+			)
+		);
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/' . $entry->id, array( 'term' => str_repeat( 'a', 300 ) ) );
+
+		$this->assertStatus( 500, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_storage_failed', $response );
+		$this->assertSame( 'term', GP::$glossary_entry->get( $entry->id )->term );
+	}
+
+	/**
+	 * Sad path: an import waits for the glossary's lock, and stores nothing without it.
+	 */
+	public function test_an_import_is_refused_while_the_glossary_is_locked() {
+		list( , $set, $glossary ) = $this->project_glossary();
+		$this->act_as_validator( $set );
+
+		$fail_lock = static function ( $query ) {
+			return false !== strpos( $query, 'SELECT GET_LOCK(' ) ? 'SELECT 0' : $query;
+		};
+		add_filter( 'query', $fail_lock );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries/import',
+			array(
+				'glossary_id' => $glossary->id,
+				'content'     => "en,{$set->locale},pos,description\ntree,Baum,noun,\n",
+			)
+		);
+
+		remove_filter( 'query', $fail_lock );
+
+		$this->assertStatus( 500, $response );
+		$this->assertErrorCode( 'glotpress_glossary_entry_storage_failed', $response );
+		$this->assertFalse( GP::$glossary_entry->find_one( array( 'glossary_id' => $glossary->id ) ) );
+	}
+
+	/**
+	 * offset skips entries.
+	 */
+	public function test_get_items_respects_offset() {
+		list( , , $glossary ) = $this->project_glossary();
+
+		foreach ( array( 'alpha', 'beta', 'gamma' ) as $term ) {
+			$this->make_entry( $glossary, array( 'term' => $term ) );
+		}
+
+		$all      = $this->ids( $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => $glossary->id ) ) );
+		$response = $this->dispatch( 'GET', '/glossary-entries', array( 'glossary_id' => $glossary->id, 'offset' => 1 ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 3, $all );
+		$this->assertSame( array_slice( $all, 1 ), $this->ids( $response ) );
+		$this->assertSame( 3, (int) $response->get_headers()['X-WP-Total'] );
+	}
+
+	/**
+	 * Data provider: every part of speech.
+	 *
+	 * @return array[]
+	 */
+	public function parts_of_speech() {
+		$data = array();
+		foreach ( array( 'noun', 'verb', 'adjective', 'adverb', 'interjection', 'conjunction', 'preposition', 'pronoun', 'expression', 'abbreviation' ) as $part ) {
+			$data[ $part ] = array( $part );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Every part of speech is stored and returned as sent.
+	 *
+	 * @dataProvider parts_of_speech
+	 *
+	 * @param string $part The part of speech.
+	 */
+	public function test_post_item_stores_each_part_of_speech( $part ) {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/glossary-entries',
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'world',
+				'translation'    => 'Welt',
+				'part_of_speech' => $part,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( $part, $response->get_data()['part_of_speech'] );
+		$this->assertSame( $part, GP::$glossary_entry->get( $response->get_data()['id'] )->part_of_speech );
+	}
+
+	/**
+	 * Data provider: a field a PATCH can change and its new value.
+	 *
+	 * @return array[]
+	 */
+	public function patched_entry_fields() {
+		return array(
+			'term'           => array( 'term', 'planet' ),
+			'translation'    => array( 'translation', 'Erde' ),
+			'comment'        => array( 'comment', 'A celestial body.' ),
+			'part_of_speech' => array( 'part_of_speech', 'adjective' ),
+		);
+	}
+
+	/**
+	 * A PATCH changes the sent field and keeps the others.
+	 *
+	 * @dataProvider patched_entry_fields
+	 *
+	 * @param string $field The field.
+	 * @param string $value The new value.
+	 */
+	public function test_patch_item_changes_each_field( $field, $value ) {
+		list( , $set, $glossary ) = $this->project_glossary();
+
+		$original = array(
+			'term'           => 'world',
+			'translation'    => 'Welt',
+			'part_of_speech' => 'noun',
+			'comment'        => 'The earth.',
+		);
+		$entry    = $this->make_entry( $glossary, $original );
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch( 'PATCH', '/glossary-entries/' . $entry->id, array( $field => $value ) );
+
+		$this->assertStatus( 200, $response );
+
+		$stored = GP::$glossary_entry->get( $entry->id );
+
+		foreach ( array_merge( $original, array( $field => $value ) ) as $name => $expected ) {
+			$this->assertSame( $expected, $response->get_data()[ $name ], $name );
+			$this->assertSame( $expected, $stored->$name, $name );
+		}
 	}
 }

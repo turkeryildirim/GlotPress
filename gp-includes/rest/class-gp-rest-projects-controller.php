@@ -38,7 +38,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				array(
@@ -58,7 +58,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the project.', 'glotpress' ),
@@ -202,12 +202,25 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		global $wpdb;
 
-		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_projects} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
-
 		// The WHERE clause is already prepared and may hold a literal percent sign (LIKE), so
 		// the LIMIT and OFFSET are appended as integers instead of preparing the query again.
-		$limit    = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
-		$projects = GP::$project->many( "SELECT * FROM {$wpdb->gp_projects} WHERE 1=1 {$where} ORDER BY path ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		$limit = ' LIMIT ' . absint( $pagination['per_page'] ) . ' OFFSET ' . absint( $pagination['offset'] );
+
+		if ( has_filter( 'gp_projects' ) ) {
+			// Visibility is decided in PHP, so it is resolved before paging to keep the total right.
+			$ids      = $this->visible_project_ids( $wpdb->get_col( "SELECT id FROM {$wpdb->gp_projects} WHERE 1=1 {$where} ORDER BY path ASC, id ASC" ), $request ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+			$total    = count( $ids );
+			$page_ids = array_slice( $ids, $pagination['offset'], $pagination['per_page'] );
+			$projects = array();
+
+			if ( $page_ids ) {
+				$id_list  = implode( ',', array_map( 'absint', $page_ids ) );
+				$projects = GP::$project->many( "SELECT * FROM {$wpdb->gp_projects} WHERE id IN ({$id_list}) ORDER BY path ASC, id ASC" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+			}
+		} else {
+			$total    = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->gp_projects} WHERE 1=1 {$where}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+			$projects = GP::$project->many( "SELECT * FROM {$wpdb->gp_projects} WHERE 1=1 {$where} ORDER BY path ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		}
 
 		$data = array();
 		foreach ( $projects as $project ) {
@@ -234,6 +247,10 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		if ( is_wp_error( $project ) ) {
 			return $project;
+		}
+
+		if ( ! $this->visible_project_ids( array( $project->id ), $request ) ) {
+			return $this->not_found_error( 'project', __( 'Invalid project ID.', 'glotpress' ) );
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $project, $request ) );
@@ -501,6 +518,34 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			return $project;
 		}
 
+		// One lock covers the whole project tree: two concurrent moves could otherwise each
+		// pass the ancestry check and together create a parent cycle, and a save writes the
+		// stored parent back even when the request changes another field.
+		return $this->with_lock(
+			'project-tree',
+			function () use ( $request ) {
+				return $this->apply_update( $request );
+			},
+			'glotpress_project_storage_failed'
+		);
+	}
+
+	/**
+	 * Checks and saves a project update, with the project read under the tree lock.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param WP_REST_Request $request The request.
+	 * @return WP_REST_Response|WP_Error The response, or an error.
+	 */
+	protected function apply_update( $request ) {
+		$project = $this->get_project_or_error( (int) $request->get_param( 'id' ) );
+
+		if ( is_wp_error( $project ) ) {
+			return $project;
+		}
+
+		$before        = clone $project;
 		$params        = $request->get_params();
 		$has_parent    = array_key_exists( 'parent_project_id', $params );
 		$parent        = $has_parent ? $params['parent_project_id'] : null;
@@ -559,7 +604,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 		// Save with no arguments runs GP_Project::after_save(), which recomputes the path.
 		$saved = $project->save();
 
-		if ( null === $saved || false === $saved ) {
+		if ( ! $saved || ! $this->is_stored( $before, $project ) ) {
 			return gp_rest_error(
 				'glotpress_project_storage_failed',
 				__( 'Error in saving project!', 'glotpress' )
@@ -817,6 +862,13 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		}
 
+		// Counted before the copy exists, which may be placed inside the source's sub-tree.
+		$source_ids = array( (int) $project->id );
+		foreach ( $project->inclusive_sub_projects() as $sub_project ) {
+			$source_ids[] = (int) $sub_project->id;
+		}
+		$source_counts = $this->content_counts( $source_ids );
+
 		$created = GP::$project->create_and_select( $new_project );
 
 		if ( ! $created ) {
@@ -827,13 +879,99 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 
 		}
 
-		$created->duplicate_project_contents_from( $project );
+		if ( ! $this->copy_project_contents( $created, $project, $source_counts ) ) {
+			return gp_rest_error(
+				'glotpress_project_storage_failed',
+				__( 'The project was created, but its contents could not be copied completely.', 'glotpress' ),
+				array( 'project_id' => (int) $created->id )
+			);
+		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $created, $request ) );
 		$response->set_status( 201 );
 		$response->header( 'Location', rest_url( trailingslashit( $this->namespace ) . $this->rest_base . '/' . $created->id ) );
 
 		return $response;
+	}
+
+	/**
+	 * Copies the contents of a project into a branch and checks that they arrived.
+	 *
+	 * The model's copy returns nothing. A failure shows as an error it collected on the new
+	 * project, as an error thrown when a sub-project could not be created, or as fewer rows
+	 * in the copy than in the source.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Project $created       The new project.
+	 * @param GP_Project $source        The source project.
+	 * @param array      $source_counts The source's counts, from `content_counts()`.
+	 * @return bool Whether no failure was detected.
+	 */
+	protected function copy_project_contents( $created, $source, $source_counts ) {
+		global $wpdb;
+
+		try {
+			$created->duplicate_project_contents_from( $source );
+		} catch ( Throwable $e ) {
+			return false;
+		}
+
+		if ( $created->errors ) {
+			return false;
+		}
+
+		$copy_ids = array( (int) $created->id );
+		$parents  = $copy_ids;
+
+		while ( $parents ) {
+			$id_list = implode( ',', array_map( 'absint', $parents ) );
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The list holds integers only.
+			$children = array_map( 'intval', $wpdb->get_col( "SELECT id FROM {$wpdb->gp_projects} WHERE parent_project_id IN ({$id_list})" ) );
+			$parents  = array_diff( $children, $copy_ids );
+			$copy_ids = array_merge( $copy_ids, $parents );
+		}
+
+		foreach ( $this->content_counts( $copy_ids ) as $name => $count ) {
+			if ( $count < $source_counts[ $name ] ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Counts what a branch copies from a list of projects.
+	 *
+	 * Only what the copy carries over is counted: translations of the project's own
+	 * originals, and one glossary, with its entries, for each set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param int[] $project_ids The project IDs.
+	 * @return array The counts, by name.
+	 */
+	protected function content_counts( $project_ids ) {
+		global $wpdb;
+
+		$id_list  = implode( ',', array_map( 'absint', $project_ids ) );
+		$glossary = "SELECT MIN(g.id) AS id FROM {$wpdb->gp_glossaries} AS g INNER JOIN {$wpdb->gp_translation_sets} AS ts ON ts.id = g.translation_set_id WHERE ts.project_id IN ({$id_list}) GROUP BY g.translation_set_id";
+		$queries  = array(
+			'projects'         => "SELECT COUNT(*) FROM {$wpdb->gp_projects} WHERE id IN ({$id_list})",
+			'originals'        => "SELECT COUNT(*) FROM {$wpdb->gp_originals} WHERE project_id IN ({$id_list})",
+			'translation_sets' => "SELECT COUNT(*) FROM {$wpdb->gp_translation_sets} WHERE project_id IN ({$id_list})",
+			'translations'     => "SELECT COUNT(*) FROM {$wpdb->gp_translations} AS t INNER JOIN {$wpdb->gp_translation_sets} AS ts ON ts.id = t.translation_set_id INNER JOIN {$wpdb->gp_originals} AS o ON o.id = t.original_id AND o.project_id = ts.project_id WHERE ts.project_id IN ({$id_list})",
+			'glossaries'       => "SELECT COUNT(*) FROM ( {$glossary} ) AS first_glossaries",
+			'glossary_entries' => "SELECT COUNT(*) FROM {$wpdb->gp_glossary_entries} AS e INNER JOIN ( {$glossary} ) AS first_glossaries ON first_glossaries.id = e.glossary_id",
+		);
+
+		$counts = array();
+		foreach ( $queries as $name => $query ) {
+			$counts[ $name ] = (int) $wpdb->get_var( $query ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Built from table names and integers only.
+		}
+
+		return $counts;
 	}
 
 	/**
@@ -888,6 +1026,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 			'format' => array(
 				'description'       => __( 'Format of the originals file. Defaults to the uploaded file\'s extension.', 'glotpress' ),
 				'type'              => 'string',
+				'enum'              => $this->import_format_keys(),
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
 			),
@@ -1045,42 +1184,40 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 * @return array The schema.
 	 */
 	public function get_import_originals_report_schema() {
-		return $this->add_additional_fields_schema(
-			array(
-				'$schema'    => 'http://json-schema.org/draft-04/schema#',
-				'title'      => 'glotpress_project_originals_import_report',
-				'type'       => 'object',
-				'properties' => array(
-					'project_id' => array(
-						'description' => __( 'The project the originals were imported into.', 'glotpress' ),
-						'type'        => 'integer',
-					),
-					'format'     => array(
-						'description' => __( 'The format the file was read as.', 'glotpress' ),
-						'type'        => 'string',
-					),
-					'added'      => array(
-						'description' => __( 'The number of new strings added.', 'glotpress' ),
-						'type'        => 'integer',
-					),
-					'updated'    => array(
-						'description' => __( 'The number of existing strings updated.', 'glotpress' ),
-						'type'        => 'integer',
-					),
-					'fuzzied'    => array(
-						'description' => __( 'The number of strings fuzzied.', 'glotpress' ),
-						'type'        => 'integer',
-					),
-					'obsoleted'  => array(
-						'description' => __( 'The number of strings obsoleted.', 'glotpress' ),
-						'type'        => 'integer',
-					),
-					'errors'     => array(
-						'description' => __( 'The number of new strings that were not imported due to an error.', 'glotpress' ),
-						'type'        => 'integer',
-					),
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_project_originals_import_report',
+			'type'       => 'object',
+			'properties' => array(
+				'project_id' => array(
+					'description' => __( 'The project the originals were imported into.', 'glotpress' ),
+					'type'        => 'integer',
 				),
-			)
+				'format'     => array(
+					'description' => __( 'The format the file was read as.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'added'      => array(
+					'description' => __( 'The number of new strings added.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'updated'    => array(
+					'description' => __( 'The number of existing strings updated.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'fuzzied'    => array(
+					'description' => __( 'The number of strings fuzzied.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'obsoleted'  => array(
+					'description' => __( 'The number of strings obsoleted.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'errors'     => array(
+					'description' => __( 'The number of new strings that were not imported due to an error.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+			),
 		);
 	}
 
@@ -1148,6 +1285,7 @@ class GP_REST_Projects_Controller extends GP_REST_Controller {
 	 */
 	public function prepare_item_for_response( $item, $request ) {
 		$data = $this->prepare_project_summary( $item );
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_project' );
 
 		$response = rest_ensure_response( $data );
 

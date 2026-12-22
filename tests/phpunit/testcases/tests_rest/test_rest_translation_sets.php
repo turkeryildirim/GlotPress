@@ -2035,4 +2035,886 @@ class GP_Test_REST_Translation_Sets_Controller extends GP_UnitTestCase_REST {
 		$this->assertNotNull( $by_id[ $first->id ] );
 		$this->assertNull( $by_id[ $second->id ] );
 	}
+
+	/**
+	 * A batch takes at most one page worth of entries.
+	 */
+	public function test_batch_caps_the_number_of_entries() {
+		$project = $this->factory->project->create();
+		$this->act_as_admin();
+
+		$count = GP_REST_Controller::MAX_PER_PAGE + 1;
+
+		foreach ( array(
+			'locales' => array_fill( 0, $count, 'de' ),
+			'sets'    => array_fill( 0, $count, array( 'locale' => 'de' ) ),
+		) as $argument => $value ) {
+			$response = $this->dispatch(
+				'POST',
+				'/translation-sets/batch',
+				array(
+					'project_id' => $project->id,
+					$argument    => $value,
+				)
+			);
+
+			$this->assertStatus( 400, $response, $argument );
+			$this->assertErrorCode( 'rest_invalid_param', $response, $argument );
+		}
+
+		$this->assertSame( array(), GP::$translation_set->by_project_id( $project->id ) );
+	}
+
+	/**
+	 * The batch report matches its registered schema, and the result enum lists what is emitted.
+	 */
+	public function test_batch_report_matches_the_schema() {
+		$project = $this->factory->project->create();
+		$this->act_as_admin();
+
+		$schema = $this->dispatch( 'OPTIONS', '/translation-sets/batch' )->get_data()['schema'];
+		$this->assertSame( 'glotpress_translation_set_batch_report', $schema['title'] );
+
+		$item = $schema['properties']['results']['items']['properties'];
+		$set  = $this->dispatch( 'OPTIONS', '/translation-sets' )->get_data()['schema'];
+		$this->assertSame( array_keys( $set['properties'] ), array_keys( $item['set']['properties'] ) );
+
+		$request = array(
+			'project_id' => $project->id,
+			'sets'       => array(
+				array( 'locale' => 'de' ),
+				array( 'locale' => 'de' ),
+				array( 'locale' => 'zzz' ),
+				array(
+					'locale' => 'fr',
+					'slug'   => '!!!',
+				),
+			),
+		);
+
+		$codes = array();
+		foreach ( array( true, false, false ) as $dry_run ) {
+			$response = $this->dispatch( 'POST', '/translation-sets/batch', $request + array( 'dry_run' => $dry_run ) );
+			$data     = json_decode( wp_json_encode( $response->get_data() ), true );
+
+			$this->assertStatus( 200, $response );
+			$this->assertTrue( rest_validate_value_from_schema( $data, $schema ) );
+
+			foreach ( $data['results'] as $result ) {
+				$codes[ $result['result'] ] = true;
+				$this->assertSame( array(), array_diff( array_keys( $result ), array_keys( $item ) ) );
+			}
+		}
+
+		$this->assertEqualSets( $item['result']['enum'], array_keys( $codes ) );
+	}
+
+	/**
+	 * The export entries match their registered schema.
+	 */
+	public function test_export_entries_match_the_schema() {
+		list( $project, $set, ) = $this->import_fixture();
+
+		$this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'context'    => 'menu',
+				'singular'   => 'One file',
+				'plural'     => 'Many files',
+				'status'     => '+active',
+			)
+		);
+
+		$schema = $this->dispatch( 'OPTIONS', '/translation-sets/' . $set->id . '/export' )->get_data()['schema'];
+		$this->assertSame( 'glotpress_translation_set_export_entry', $schema['title'] );
+
+		$entries = json_decode( wp_json_encode( $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export' )->get_data() ), true );
+		$this->assertCount( 2, $entries );
+
+		foreach ( $entries as $entry ) {
+			$this->assertTrue( rest_validate_value_from_schema( $entry, $schema ) );
+			$this->assertSame( array_keys( $schema['properties'] ), array_keys( $entry ) );
+		}
+	}
+
+	/**
+	 * Runs a competing write when a statement is about to run, then lets the statement run.
+	 *
+	 * @param string   $needle Part of the statement.
+	 * @param callable $write  The competing write.
+	 * @return callable The `query` filter, to remove afterwards.
+	 */
+	private function before_query( $needle, $write ) {
+		$done   = false;
+		$filter = static function ( $query ) use ( $needle, $write, &$done ) {
+			if ( ! $done && false !== strpos( $query, $needle ) ) {
+				$done = true;
+				$write();
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $filter );
+
+		return $filter;
+	}
+
+	/**
+	 * A set that appears before the lock is held, or between the check and the insert, is a
+	 * duplicate and not a storage failure.
+	 */
+	public function test_post_item_answers_conflict_for_a_concurrently_created_set() {
+		global $wpdb;
+
+		$this->act_as_admin();
+
+		foreach ( array( 'GET_LOCK', "INSERT INTO `{$wpdb->gp_translation_sets}`" ) as $needle ) {
+			$project = $this->factory->project->create();
+			$filter  = $this->before_query(
+				$needle,
+				static function () use ( $project ) {
+					GP::$translation_set->create(
+						array(
+							'project_id' => $project->id,
+							'locale'     => 'de',
+							'slug'       => 'default',
+							'name'       => 'First',
+						)
+					);
+				}
+			);
+
+			$response = $this->dispatch(
+				'POST',
+				'/translation-sets',
+				array(
+					'project_id' => $project->id,
+					'locale'     => 'de',
+				)
+			);
+			remove_filter( 'query', $filter );
+
+			$this->assertStatus( 409, $response, $needle );
+			$this->assertErrorCode( 'glotpress_duplicate_translation_set', $response, $needle );
+		}
+	}
+
+	/**
+	 * A batch reports a concurrently created set as existing.
+	 */
+	public function test_batch_reports_a_concurrently_created_set_as_existing() {
+		global $wpdb;
+
+		$this->act_as_admin();
+
+		foreach ( array( 'GET_LOCK', "INSERT INTO `{$wpdb->gp_translation_sets}`" ) as $needle ) {
+			$project = $this->factory->project->create();
+			$filter  = $this->before_query(
+				$needle,
+				static function () use ( $project ) {
+					GP::$translation_set->create(
+						array(
+							'project_id' => $project->id,
+							'locale'     => 'de',
+							'slug'       => 'default',
+							'name'       => 'First',
+						)
+					);
+				}
+			);
+
+			$response = $this->dispatch(
+				'POST',
+				'/translation-sets/batch',
+				array(
+					'project_id' => $project->id,
+					'locales'    => array( 'de' ),
+				)
+			);
+			remove_filter( 'query', $filter );
+
+			$result = $response->get_data()['results'][0];
+
+			$this->assertSame( 'exists', $result['result'], $needle );
+			$this->assertSame( (int) GP::$translation_set->by_project_id_slug_and_locale( $project->id, 'default', 'de' )->id, $result['set_id'], $needle );
+		}
+	}
+
+	/**
+	 * A slug taken while a set is being renamed is a duplicate and not a storage failure.
+	 */
+	public function test_patch_item_answers_conflict_for_a_concurrently_taken_slug() {
+		global $wpdb;
+
+		$this->act_as_admin();
+
+		foreach ( array( 'GET_LOCK', "UPDATE `{$wpdb->gp_translation_sets}`" ) as $needle ) {
+			list( $project, $set, ) = $this->import_fixture();
+
+			$filter = $this->before_query(
+				$needle,
+				static function () use ( $project ) {
+					GP::$translation_set->create(
+						array(
+							'project_id' => $project->id,
+							'locale'     => 'de',
+							'slug'       => 'taken',
+							'name'       => 'First',
+						)
+					);
+				}
+			);
+
+			$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'slug' => 'taken' ) );
+			remove_filter( 'query', $filter );
+
+			$this->assertStatus( 409, $response, $needle );
+			$this->assertErrorCode( 'glotpress_duplicate_translation_set', $response, $needle );
+		}
+	}
+
+	/**
+	 * An unknown explicit format of an upload is rejected, not replaced by the extension.
+	 */
+	public function test_import_items_from_file_rejects_an_unknown_explicit_format() {
+		list( , $set, ) = $this->import_fixture();
+		$this->act_as_validator( $set );
+
+		foreach ( array( 'nope', 'php' ) as $format ) {
+			$response = $this->import_file_request( $set->id, $this->po( array( array( 'msgid' => 'Hello world' ) ) ), array( 'format' => $format ) );
+
+			$this->assertStatus( 400, $response, $format );
+			$this->assertErrorCode( 'rest_invalid_param', $response, $format );
+		}
+	}
+
+	/**
+	 * Fields registered for translation sets are served.
+	 */
+	public function test_registered_fields_are_served() {
+		list( , $set, ) = $this->import_fixture();
+
+		register_rest_field(
+			'glotpress_translation_set',
+			'gp_test_field',
+			array(
+				'get_callback' => static function ( $data ) {
+					return 'set-' . $data['id'];
+				},
+				'schema'       => array( 'type' => 'string' ),
+			)
+		);
+
+		$item       = $this->dispatch( 'GET', '/translation-sets/' . $set->id )->get_data();
+		$collection = $this->dispatch( 'GET', '/translation-sets' )->get_data();
+		unset( $GLOBALS['wp_rest_additional_fields']['glotpress_translation_set'] );
+
+		$this->assertSame( 'set-' . $set->id, $item['gp_test_field'] );
+		$this->assertSame( 'set-' . $set->id, $collection[0]['gp_test_field'] );
+	}
+
+	/**
+	 * Creates sets whose counts differ in every way the breakdown distinguishes.
+	 *
+	 * @return GP_Translation_Set[] The sets.
+	 */
+	private function count_fixtures() {
+		$mixed = $this->hidden_original_fixture();
+
+		foreach ( array(
+			array( 'waiting', 0, null ),
+			array( 'waiting', -2, array( array( 'placeholder' => 'Missing' ) ) ),
+			array( 'current', 0, array( array( 'placeholder' => 'Missing' ) ) ),
+			array( 'changesrequested', 0, null ),
+			array( 'changesrequested', -2, null ),
+			array( 'rejected', 0, null ),
+			array( 'old', -2, null ),
+			array( 'fuzzy', 0, null ),
+		) as $i => list( $status, $priority, $warnings ) ) {
+			$original = $this->factory->original->create(
+				array(
+					'project_id' => $mixed->project_id,
+					'singular'   => 'String ' . $i,
+					'priority'   => $priority,
+					'status'     => '+active',
+				)
+			);
+			$this->factory->translation->create(
+				array(
+					'original_id'        => $original->id,
+					'translation_set_id' => $mixed->id,
+					'translation_0'      => 'Text',
+					'status'             => $status,
+					'warnings'           => $warnings,
+				)
+			);
+		}
+
+		foreach ( array( 0, -2 ) as $priority ) {
+			$this->factory->original->create(
+				array(
+					'project_id' => $mixed->project_id,
+					'singular'   => 'Untouched ' . $priority,
+					'priority'   => $priority,
+					'status'     => '+active',
+				)
+			);
+		}
+
+		$this->factory->original->create(
+			array(
+				'project_id' => $mixed->project_id,
+				'singular'   => 'Obsolete',
+				'status'     => '-obsolete',
+			)
+		);
+
+		// A second set of the same project without translations, and one without originals.
+		$untranslated = $this->factory->translation_set->create(
+			array(
+				'project_id' => $mixed->project_id,
+				'locale'     => 'fr',
+			)
+		);
+		$empty        = $this->factory->translation_set->create_with_project_and_locale();
+
+		return array( $mixed, $untranslated, $empty );
+	}
+
+	/**
+	 * Reads the cache entries and count getters of sets.
+	 *
+	 * @param int[] $set_ids The set IDs.
+	 * @return array The state by set ID.
+	 */
+	private function count_state( $set_ids ) {
+		$state = array();
+
+		foreach ( $set_ids as $set_id ) {
+			$set = GP::$translation_set->get( $set_id );
+
+			$getters = array();
+			foreach ( array( 'current', 'untranslated', 'waiting', 'changesrequested', 'fuzzy', 'warnings', 'all' ) as $name ) {
+				$method           = $name . '_count';
+				$getters[ $name ] = 'changesrequested' === $name ? ( $set->update_status_breakdown() ?? $set->changesrequested_count ) : $set->$method();
+			}
+
+			$entry   = wp_cache_get( $set->id, 'translation_set_status_breakdown' );
+			$version = $entry['_version'];
+			unset( $entry['_version'] );
+			$entry = array_map( 'serialize', $entry );
+			sort( $entry );
+
+			$state[ $set_id ] = array(
+				'getters'   => $getters,
+				'percent'   => $set->percent_translated(),
+				'version'   => $version,
+				'breakdown' => $entry,
+				'originals' => serialize( wp_cache_get( $set->project_id, GP_Original::$count_cache_group ) ),
+			);
+		}
+
+		return $state;
+	}
+
+	/**
+	 * Primed counts are what the model computes itself, for readers and writers.
+	 */
+	public function test_primed_counts_equal_the_model_counts() {
+		require_once GP_TESTS_DIR . '/lib/rest-stub-controller.php';
+
+		$stub    = new GP_REST_Stub_Controller();
+		$sets    = $this->count_fixtures();
+		$set_ids = wp_list_pluck( $sets, 'id' );
+		$writer  = $this->act_as_writer_of( wp_list_pluck( $sets, 'project_id' ) );
+
+		foreach ( array( 0, $writer ) as $user_id ) {
+			wp_set_current_user( $user_id );
+
+			wp_cache_flush();
+			$expected = $this->count_state( $set_ids );
+
+			wp_cache_flush();
+			$fresh = array_map( array( GP::$translation_set, 'get' ), $set_ids );
+			$stub->call( 'prime_set_counts', $fresh );
+
+			foreach ( $fresh as $set ) {
+				$this->assertIsArray( wp_cache_get( $set->id, 'translation_set_status_breakdown' ) );
+				$this->assertIsObject( wp_cache_get( $set->project_id, GP_Original::$count_cache_group ) );
+			}
+
+			$this->assertSame( $expected, $this->count_state( $set_ids ), 'user ' . $user_id );
+		}
+	}
+
+	/**
+	 * The number of queries of the set listings does not grow with the number of sets.
+	 *
+	 * The model's permission check, which every count getter runs, loads the set's project
+	 * by ID to look for inherited rights; those lookups are not counts and are left out.
+	 */
+	public function test_listing_queries_do_not_grow_with_the_number_of_sets() {
+		global $wpdb;
+
+		$count = function ( $route ) use ( $wpdb ) {
+			$queries = 0;
+			$filter  = static function ( $query ) use ( &$queries, $wpdb ) {
+				if ( ! preg_match( "/^SELECT \\* FROM {$wpdb->gp_projects} WHERE id = \\d+/", $query ) ) {
+					++$queries;
+				}
+
+				return $query;
+			};
+
+			wp_cache_flush();
+			add_filter( 'query', $filter );
+			$response = $this->dispatch( 'GET', $route, array( 'per_page' => 100 ) );
+			remove_filter( 'query', $filter );
+
+			$this->assertStatus( 200, $response );
+
+			return $queries;
+		};
+
+		$add = function () {
+			$project = $this->factory->project->create( array( 'active' => 1 ) );
+			$set     = $this->factory->translation_set->create(
+				array(
+					'project_id' => $project->id,
+					'locale'     => 'de',
+				)
+			);
+			$original = $this->factory->original->create(
+				array(
+					'project_id' => $project->id,
+					'status'     => '+active',
+				)
+			);
+			$this->factory->translation->create(
+				array(
+					'original_id'        => $original->id,
+					'translation_set_id' => $set->id,
+					'translation_0'      => 'Text',
+					'status'             => 'current',
+				)
+			);
+		};
+
+		$routes = array( '/translation-sets', '/locales/de/projects', '/locales/de/projects/progress' );
+
+		$add();
+		$add();
+		$before = array_map( $count, $routes );
+
+		for ( $i = 0; $i < 4; $i++ ) {
+			$add();
+		}
+
+		$this->assertSame( $before, array_map( $count, $routes ) );
+	}
+
+	/**
+	 * page moves through the collection.
+	 */
+	public function test_get_items_respects_page() {
+		$project = $this->factory->project->create();
+		foreach ( array( 'de', 'fr', 'es' ) as $locale ) {
+			$this->factory->translation_set->create( array( 'project_id' => $project->id, 'locale' => $locale ) );
+		}
+
+		$all    = $this->ids( $this->dispatch( 'GET', '/translation-sets' ) );
+		$first  = $this->dispatch( 'GET', '/translation-sets', array( 'per_page' => 2, 'page' => 1 ) );
+		$second = $this->dispatch( 'GET', '/translation-sets', array( 'per_page' => 2, 'page' => 2 ) );
+
+		$this->assertCount( 3, $all );
+		$this->assertSame( array_slice( $all, 0, 2 ), $this->ids( $first ) );
+		$this->assertSame( array_slice( $all, 2 ), $this->ids( $second ) );
+		$this->assertSame( 2, (int) $second->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/**
+	 * PATCH changes the slug.
+	 */
+	public function test_patch_item_changes_the_slug() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$this->act_as_writer_of( array( $set->project_id ) );
+
+		$response = $this->dispatch( 'PATCH', '/translation-sets/' . $set->id, array( 'slug' => 'informal' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( 'informal', $response->get_data()['slug'] );
+
+		$stored = GP::$translation_set->get( $set->id );
+
+		$this->assertSame( 'informal', $stored->slug );
+		$this->assertSame( $set->name, $stored->name );
+	}
+
+	/**
+	 * The delete right on the project is enough to delete a set.
+	 */
+	public function test_delete_item_allows_a_holder_of_the_delete_right() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+
+		$user_id = $this->factory->user->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $user_id,
+				'action'      => 'delete',
+				'object_type' => 'project',
+				'object_id'   => $set->project_id,
+			)
+		);
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch( 'DELETE', '/translation-sets/' . $set->id );
+
+		$this->assertStatus( 204, $response );
+		$this->assertFalse( GP::$translation_set->get( $set->id ) );
+	}
+
+	/**
+	 * The fuzzy export holds only the fuzzy strings.
+	 */
+	public function test_export_items_filters_fuzzy_strings() {
+		list( , $set, $original ) = $this->import_fixture();
+
+		$fuzzy = $this->factory->original->create(
+			array(
+				'project_id' => $set->project_id,
+				'singular'   => 'Goodbye world',
+				'status'     => '+active',
+			)
+		);
+		foreach ( array( 'current' => $original, 'fuzzy' => $fuzzy ) as $status => $row ) {
+			$this->factory->translation->create(
+				array(
+					'original_id'        => $row->id,
+					'translation_set_id' => $set->id,
+					'translation_0'      => 'Text ' . $status,
+					'status'             => $status,
+				)
+			);
+		}
+
+		$response = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export', array( 'status' => 'fuzzy' ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertCount( 1, $response->get_data() );
+		$this->assertSame( 'Goodbye world', $response->get_data()[0]['singular'] );
+		$this->assertSame( 'Text fuzzy', $response->get_data()[0]['translations'][0] );
+	}
+
+	/**
+	 * Data provider: every export format with the file name it downloads as.
+	 *
+	 * @return array[]
+	 */
+	public function export_file_formats() {
+		return array(
+			'po'         => array( 'po', '-de.po' ),
+			'mo'         => array( 'mo', '-de.mo' ),
+			'android'    => array( 'android', '-de.xml' ),
+			'strings'    => array( 'strings', '-de.strings' ),
+			'properties' => array( 'properties', '_de.properties' ),
+			'json'       => array( 'json', '-de.json' ),
+			'jed1x'      => array( 'jed1x', '-de.jed.json' ),
+			'ngx'        => array( 'ngx', '-de.ngx.json' ),
+			'php'        => array( 'php', '-de.l10n.php' ),
+			'resx'       => array( 'resx', '-de.resx' ),
+		);
+	}
+
+	/**
+	 * The download URL and file name follow the requested format.
+	 *
+	 * @dataProvider export_file_formats
+	 *
+	 * @param string $format Format key.
+	 * @param string $suffix End of the file name.
+	 */
+	public function test_export_file_item_supports_each_format( $format, $suffix ) {
+		list( $project, $set, ) = $this->import_fixture();
+
+		$response = $this->dispatch( 'GET', '/translation-sets/' . $set->id . '/export-file', array( 'format' => $format ) );
+
+		$this->assertStatus( 200, $response );
+
+		$data = $response->get_data();
+
+		$this->assertSame( $format, $data['format'] );
+		$this->assertSame( $project->path . $suffix, $data['filename'] );
+		$this->assertMatchesRegularExpression( '#/projects/' . $project->path . '/de/default/export-translations/?\\?format=' . $format . '$#', $data['url'] );
+	}
+
+	/**
+	 * Creates a project with a de set and two originals told apart by their context.
+	 *
+	 * @return array `[ project, set, original to translate ]`.
+	 */
+	private function format_fixture() {
+		$project = $this->factory->project->create();
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id, 'locale' => 'de' ) );
+
+		$this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'context'    => 'farewell',
+				'singular'   => 'Goodbye world',
+				'status'     => '+active',
+			)
+		);
+		$original = $this->factory->original->create(
+			array(
+				'project_id' => $project->id,
+				'context'    => 'greeting',
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		return array( $project, $set, $original );
+	}
+
+	/**
+	 * Writes the translation of the greeting in a format, using the format's own exporter.
+	 *
+	 * @param string             $format  Format key.
+	 * @param GP_Project         $project The project.
+	 * @param GP_Translation_Set $set     The set.
+	 * @return string The file contents.
+	 */
+	private function translations_file( $format, $project, $set ) {
+		$entry = new Translation_Entry(
+			array(
+				'context'      => 'greeting',
+				'singular'     => 'Hello world',
+				'translations' => array( 'Hallo Welt' ),
+			)
+		);
+
+		return GP::$formats[ $format ]->print_exported_file( $project, GP_Locales::by_slug( 'de' ), $set, array( $entry ) );
+	}
+
+	/**
+	 * Dispatches a translations file upload under a chosen file name.
+	 *
+	 * @param int    $set_id   The set ID.
+	 * @param string $filename Name of the uploaded file.
+	 * @param string $content  File contents.
+	 * @param array  $params   Extra request parameters.
+	 * @return WP_REST_Response The response.
+	 */
+	private function upload_translations( $set_id, $filename, $content, $params = array() ) {
+		$file = tempnam( get_temp_dir(), 'gp-test-import' );
+		file_put_contents( $file, $content );
+
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/translation-sets/' . $set_id . '/import-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => $filename,
+					'type'     => 'application/octet-stream',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => strlen( $content ),
+				),
+			)
+		);
+
+		foreach ( $params as $key => $value ) {
+			$request->set_param( $key, $value );
+		}
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		return $response;
+	}
+
+	/**
+	 * Asserts one translation was imported, onto the matching original.
+	 *
+	 * @param string             $format   Format key.
+	 * @param string             $status   Expected status.
+	 * @param GP_Translation_Set $set      The set.
+	 * @param GP_Original        $original The original the file translates.
+	 * @param WP_REST_Response   $response The response.
+	 */
+	private function assert_translation_imported( $format, $status, $set, $original, $response ) {
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $format, $response->get_data()['format'] );
+		$this->assertSame( $status, $response->get_data()['status'] );
+		$this->assertSame( 1, $response->get_data()['imported'] );
+
+		$translations = GP::$translation->find_many( array( 'translation_set_id' => $set->id ) );
+
+		$this->assertCount( 1, $translations );
+		$this->assertSame( (int) $original->id, (int) $translations[0]->original_id );
+		$this->assertSame( 'Hallo Welt', $translations[0]->translation_0 );
+		$this->assertSame( $status, $translations[0]->status );
+	}
+
+	/**
+	 * Data provider: the formats whose files are text, so the JSON body can carry them.
+	 *
+	 * @return array[]
+	 */
+	public function text_import_formats() {
+		return array(
+			'po'         => array( 'po' ),
+			'android'    => array( 'android' ),
+			'strings'    => array( 'strings' ),
+			'properties' => array( 'properties' ),
+			'json'       => array( 'json' ),
+			'jed1x'      => array( 'jed1x' ),
+			'ngx'        => array( 'ngx' ),
+			'resx'       => array( 'resx' ),
+		);
+	}
+
+	/**
+	 * Translations are imported from the text of each format.
+	 *
+	 * @dataProvider text_import_formats
+	 *
+	 * @param string $format Format key.
+	 */
+	public function test_import_items_reads_each_format( $format ) {
+		list( $project, $set, $original ) = $this->format_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => $format,
+				'content' => $this->translations_file( $format, $project, $set ),
+			)
+		);
+
+		$this->assert_translation_imported( $format, 'waiting', $set, $original, $response );
+	}
+
+	/**
+	 * status=waiting sent explicitly stores waiting translations, even for an approver.
+	 */
+	public function test_import_items_stores_an_explicit_waiting_status() {
+		list( $project, $set, $original ) = $this->format_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->dispatch(
+			'POST',
+			'/translation-sets/' . $set->id . '/import',
+			array(
+				'format'  => 'po',
+				'content' => $this->translations_file( 'po', $project, $set ),
+				'status'  => 'waiting',
+			)
+		);
+
+		$this->assert_translation_imported( 'po', 'waiting', $set, $original, $response );
+	}
+
+	/**
+	 * Data provider: the statuses a file import accepts.
+	 *
+	 * @return array[]
+	 */
+	public function import_statuses() {
+		return array(
+			'current' => array( 'current' ),
+			'waiting' => array( 'waiting' ),
+		);
+	}
+
+	/**
+	 * An approver's file import stores the status sent.
+	 *
+	 * @dataProvider import_statuses
+	 *
+	 * @param string $status The status.
+	 */
+	public function test_import_items_from_file_stores_the_explicit_status( $status ) {
+		list( $project, $set, $original ) = $this->format_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->upload_translations(
+			$set->id,
+			'import.po',
+			$this->translations_file( 'po', $project, $set ),
+			array( 'status' => $status )
+		);
+
+		$this->assert_translation_imported( 'po', $status, $set, $original, $response );
+	}
+
+	/**
+	 * Data provider: every importable format, a file name that identifies it and a file name
+	 * that points at another format.
+	 *
+	 * @return array[]
+	 */
+	public function import_file_formats() {
+		return array(
+			'po'         => array( 'po', 'import.po', 'import.strings' ),
+			'mo'         => array( 'mo', 'import.mo', 'import.po' ),
+			'android'    => array( 'android', 'strings.xml', 'import.po' ),
+			'strings'    => array( 'strings', 'Localizable.strings', 'import.po' ),
+			'properties' => array( 'properties', 'messages.properties', 'import.po' ),
+			'json'       => array( 'json', 'messages.json', 'import.po' ),
+			'jed1x'      => array( 'jed1x', 'messages.jed.json', 'import.po' ),
+			'ngx'        => array( 'ngx', 'messages.ngx.json', 'import.po' ),
+			'resx'       => array( 'resx', 'messages.resx', 'import.po' ),
+			'resx.xml'   => array( 'resx', 'messages.resx.xml', 'import.po' ),
+		);
+	}
+
+	/**
+	 * An uploaded translations file's format is inferred from its name.
+	 *
+	 * @dataProvider import_file_formats
+	 *
+	 * @param string $format   Format key.
+	 * @param string $filename File name that identifies the format.
+	 */
+	public function test_import_items_from_file_infers_the_format( $format, $filename ) {
+		list( $project, $set, $original ) = $this->format_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->upload_translations( $set->id, $filename, $this->translations_file( $format, $project, $set ) );
+
+		$this->assert_translation_imported( $format, 'waiting', $set, $original, $response );
+	}
+
+	/**
+	 * An explicit format wins over the uploaded file's name.
+	 *
+	 * @dataProvider import_file_formats
+	 *
+	 * @param string $format     Format key.
+	 * @param string $filename   File name that identifies the format.
+	 * @param string $misleading File name that points at another format.
+	 */
+	public function test_import_items_from_file_honours_the_format_argument( $format, $filename, $misleading ) {
+		list( $project, $set, $original ) = $this->format_fixture();
+
+		$this->act_as_validator( $set );
+
+		$response = $this->upload_translations(
+			$set->id,
+			$misleading,
+			$this->translations_file( $format, $project, $set ),
+			array( 'format' => $format )
+		);
+
+		$this->assert_translation_imported( $format, 'waiting', $set, $original, $response );
+	}
 }

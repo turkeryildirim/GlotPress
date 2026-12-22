@@ -35,7 +35,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_collection_params(),
 				),
 				array(
@@ -58,7 +58,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					'permission_callback' => array( $this, 'check_batch_permission' ),
 					'args'                => $this->get_batch_params(),
 				),
-				'schema' => array( $this, 'get_public_item_schema' ),
+				'schema' => array( $this, 'get_batch_report_schema' ),
 			)
 		);
 
@@ -69,7 +69,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'get_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => array(
 						'id' => array(
 							'description' => __( 'Unique identifier for the translation set.', 'glotpress' ),
@@ -135,10 +135,10 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'export_items' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_export_params(),
 				),
-				'schema' => array( $this, 'get_public_item_schema' ),
+				'schema' => array( $this, 'get_export_entry_schema' ),
 			)
 		);
 
@@ -149,7 +149,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				array(
 					'methods'             => WP_REST_Server::READABLE,
 					'callback'            => array( $this, 'export_file_item' ),
-					'permission_callback' => '__return_true',
+					'permission_callback' => array( $this, 'check_read_permission' ),
 					'args'                => $this->get_export_file_params(),
 				),
 				'schema' => array( $this, 'get_export_file_schema' ),
@@ -223,6 +223,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		$sets  = GP::$translation_set->many( "SELECT * FROM {$wpdb->gp_translation_sets} WHERE 1=1 {$where} ORDER BY project_id ASC, name ASC, id ASC" . $limit ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
 
 		$this->prime_last_modified( $sets );
+		$this->prime_set_counts( $sets );
 
 		$data = array();
 		foreach ( $sets as $set ) {
@@ -488,21 +489,38 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return gp_rest_error( 'rest_invalid_param', __( 'Invalid translation set.', 'glotpress' ) );
 		}
 
-		if ( GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale ) ) {
-			return gp_rest_error(
-				'glotpress_duplicate_translation_set',
-				__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
-			);
-		}
+		$set = $this->with_lock(
+			'translation-sets:' . $set->project_id,
+			function () use ( $set ) {
+				global $wpdb;
 
-		$set = GP::$translation_set->create_and_select( $set );
+				if ( GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale ) ) {
+					return $this->duplicate_set_error();
+				}
 
-		if ( ! $set ) {
-			return gp_rest_error(
-				'glotpress_translation_set_storage_failed',
-				__( 'Error in creating translation set!', 'glotpress' )
-			);
+				// A set created outside the lock trips the unique key; that is reported below.
+				$suppress = $wpdb->suppress_errors();
+				$created  = GP::$translation_set->create_and_select( $set );
+				$wpdb->suppress_errors( $suppress );
 
+				if ( $created ) {
+					return $created;
+				}
+
+				if ( GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale ) ) {
+					return $this->duplicate_set_error();
+				}
+
+				return gp_rest_error(
+					'glotpress_translation_set_storage_failed',
+					__( 'Error in creating translation set!', 'glotpress' )
+				);
+			},
+			'glotpress_translation_set_storage_failed'
+		);
+
+		if ( is_wp_error( $set ) ) {
+			return $set;
 		}
 
 		$response = rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
@@ -540,6 +558,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					'type' => 'string',
 				),
 				'minItems'          => 1,
+				'maxItems'          => self::MAX_PER_PAGE,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
 			),
@@ -565,6 +584,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					),
 				),
 				'minItems'          => 1,
+				'maxItems'          => self::MAX_PER_PAGE,
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
 			),
@@ -740,18 +760,26 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				continue;
 			}
 
-			$set = GP::$translation_set->create( $candidate );
+			$outcome = $this->create_batch_set( $candidate );
 
-			if ( ! $set ) {
+			if ( is_wp_error( $outcome ) || ! $outcome['set'] ) {
 				$result['result'] = 'error';
 				$results[]        = $result;
 				continue;
 			}
 
-			$seen[ $pair ]    = (int) $set->id;
-			$result['result'] = $create_ok;
-			$result['set']    = $this->prepare_item_for_response( $set, $request )->get_data();
-			$results[]        = $result;
+			$set           = $outcome['set'];
+			$seen[ $pair ] = (int) $set->id;
+
+			if ( $outcome['exists'] ) {
+				$result['result'] = 'exists';
+				$result['set_id'] = (int) $set->id;
+			} else {
+				$result['result'] = $create_ok;
+				$result['set']    = $this->prepare_item_for_response( $set, $request )->get_data();
+			}
+
+			$results[] = $result;
 		}
 
 		return rest_ensure_response(
@@ -760,6 +788,63 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				'dry_run'    => $dry_run,
 				'results'    => $results,
 			)
+		);
+	}
+
+	/**
+	 * Creates one set of a batch, unless it exists by the time the lock is held.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $candidate The validated set.
+	 * @return array|WP_Error The `set` (false when it could not be stored) and whether it
+	 *                        already `exists`, or an error when the lock is not free.
+	 */
+	protected function create_batch_set( $candidate ) {
+		return $this->with_lock(
+			'translation-sets:' . $candidate->project_id,
+			static function () use ( $candidate ) {
+				global $wpdb;
+
+				$find     = static function () use ( $candidate ) {
+					return GP::$translation_set->by_project_id_slug_and_locale( $candidate->project_id, $candidate->slug, $candidate->locale );
+				};
+				$existing = $find();
+
+				if ( $existing ) {
+					return array(
+						'set'    => $existing,
+						'exists' => true,
+					);
+				}
+
+				// A set created outside the lock trips the unique key; it is looked up below.
+				$suppress = $wpdb->suppress_errors();
+				$created  = GP::$translation_set->create( $candidate );
+				$wpdb->suppress_errors( $suppress );
+
+				$existing = $created ? false : $find();
+
+				return array(
+					'set'    => $existing ? $existing : $created,
+					'exists' => (bool) $existing,
+				);
+			},
+			'glotpress_translation_set_storage_failed'
+		);
+	}
+
+	/**
+	 * Creates the error for a project, locale and slug that already have a set.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return WP_Error The error.
+	 */
+	protected function duplicate_set_error() {
+		return gp_rest_error(
+			'glotpress_duplicate_translation_set',
+			__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
 		);
 	}
 
@@ -778,6 +863,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return $set;
 		}
 
+		$before        = clone $set;
 		$original_slug = $set->slug;
 		$fields        = array( 'locale' => $set->locale );
 		foreach ( array( 'name', 'slug' ) as $field ) {
@@ -792,19 +878,22 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			return gp_rest_error( 'rest_invalid_param', __( 'Invalid translation set.', 'glotpress' ) );
 		}
 
+		// Only a new slug can collide, so only that needs the lock.
 		if ( $original_slug !== $set->slug ) {
-			$duplicate = GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale );
-
-			if ( $duplicate && (int) $duplicate->id !== (int) $set->id ) {
-				return gp_rest_error(
-					'glotpress_duplicate_translation_set',
-					__( 'A translation set with this slug already exists for this project and locale.', 'glotpress' )
-				);
-
-			}
+			$saved = $this->with_lock(
+				'translation-sets:' . $set->project_id,
+				function () use ( $set ) {
+					return $this->save_new_slug( $set );
+				},
+				'glotpress_translation_set_storage_failed'
+			);
+		} else {
+			$saved = $set->save() && $this->is_stored( $before, $set );
 		}
 
-		$saved = $set->save();
+		if ( is_wp_error( $saved ) ) {
+			return $saved;
+		}
 
 		if ( null === $saved || false === $saved ) {
 			return gp_rest_error(
@@ -815,6 +904,40 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 		}
 
 		return rest_ensure_response( $this->prepare_item_for_response( $set, $request ) );
+	}
+
+	/**
+	 * Saves a set whose slug changes, unless another set holds the new slug.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param GP_Translation_Set $set The set with its new fields.
+	 * @return mixed|WP_Error The result of the save, or the duplicate error.
+	 */
+	protected function save_new_slug( $set ) {
+		global $wpdb;
+
+		$duplicate = GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale );
+
+		if ( $duplicate && (int) $duplicate->id !== (int) $set->id ) {
+			return $this->duplicate_set_error();
+		}
+
+		// A slug taken outside the lock trips the unique key.
+		$suppress = $wpdb->suppress_errors();
+		$saved    = $set->save();
+		$wpdb->suppress_errors( $suppress );
+
+		// The model reports success for an update the database refused, so read the row back.
+		$stored = GP::$translation_set->get( $set->id );
+
+		if ( $stored && $stored->slug === $set->slug ) {
+			return $saved;
+		}
+
+		$duplicate = GP::$translation_set->by_project_id_slug_and_locale( $set->project_id, $set->slug, $set->locale );
+
+		return $duplicate && (int) $duplicate->id !== (int) $set->id ? $this->duplicate_set_error() : false;
 	}
 
 	/**
@@ -903,6 +1026,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			'format' => array(
 				'description'       => __( 'Format of the translations file. Defaults to the uploaded file\'s extension.', 'glotpress' ),
 				'type'              => 'string',
+				'enum'              => $this->import_format_keys(),
 				'sanitize_callback' => 'rest_sanitize_request_arg',
 				'validate_callback' => 'rest_validate_request_arg',
 			),
@@ -1174,7 +1298,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 
 		$data = array();
 		foreach ( $entries as $entry ) {
-			$data[] = array(
+			$item = array(
 				'context'      => null === $entry->context ? null : (string) $entry->context,
 				'singular'     => (string) $entry->singular,
 				'plural'       => null === $entry->plural ? null : (string) $entry->plural,
@@ -1185,6 +1309,8 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 					(array) $entry->translations
 				),
 			);
+
+			$data[] = $this->add_additional_fields_to_object( $item, $request, 'glotpress_translation_set_export_entry' );
 		}
 
 		return rest_ensure_response( $data );
@@ -1257,27 +1383,125 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return array The schema.
 	 */
 	public function get_import_report_schema() {
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_translation_set_import_report',
+			'type'       => 'object',
+			'properties' => array(
+				'translation_set_id' => array(
+					'description' => __( 'The set the translations were imported into.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'format'             => array(
+					'description' => __( 'The format the file was read as.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'status'             => array(
+					'description' => __( 'The status the translations were stored with.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'imported'           => array(
+					'description' => __( 'The number of translations added.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the schema of the batch creation report.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_batch_report_schema() {
+		$set_schema = $this->get_public_item_schema();
+
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_translation_set_batch_report',
+			'type'       => 'object',
+			'properties' => array(
+				'project_id' => array(
+					'description' => __( 'The project the sets were requested for.', 'glotpress' ),
+					'type'        => 'integer',
+				),
+				'dry_run'    => array(
+					'description' => __( 'Whether this is a preview.', 'glotpress' ),
+					'type'        => 'boolean',
+				),
+				'results'    => array(
+					'description' => __( 'One result per requested set, in the request\'s order.', 'glotpress' ),
+					'type'        => 'array',
+					'items'       => array(
+						'type'       => 'object',
+						'properties' => array(
+							'locale' => array(
+								'description' => __( 'The requested locale.', 'glotpress' ),
+								'type'        => 'string',
+							),
+							'slug'   => array(
+								'description' => __( 'The slug of the set.', 'glotpress' ),
+								'type'        => 'string',
+							),
+							'name'   => array(
+								'description' => __( 'The name of the set. Absent for an unknown locale.', 'glotpress' ),
+								'type'        => 'string',
+							),
+							'result' => array(
+								'description' => __( 'What happened to the set.', 'glotpress' ),
+								'type'        => 'string',
+								'enum'        => array( 'created', 'would_create', 'exists', 'invalid_locale', 'error' ),
+							),
+							'set'    => array(
+								'description' => __( 'The created set.', 'glotpress' ),
+								'type'        => 'object',
+								'properties'  => $set_schema['properties'],
+							),
+							'set_id' => array(
+								'description' => __( 'The ID of the set that already exists.', 'glotpress' ),
+								'type'        => 'integer',
+							),
+						),
+					),
+				),
+			),
+		);
+	}
+
+	/**
+	 * Retrieves the schema of one export entry.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @return array The schema.
+	 */
+	public function get_export_entry_schema() {
 		return $this->add_additional_fields_schema(
 			array(
 				'$schema'    => 'http://json-schema.org/draft-04/schema#',
-				'title'      => 'glotpress_translation_set_import_report',
+				'title'      => 'glotpress_translation_set_export_entry',
 				'type'       => 'object',
 				'properties' => array(
-					'translation_set_id' => array(
-						'description' => __( 'The set the translations were imported into.', 'glotpress' ),
-						'type'        => 'integer',
+					'context'      => array(
+						'description' => __( 'Context of the original, or null.', 'glotpress' ),
+						'type'        => array( 'string', 'null' ),
 					),
-					'format'             => array(
-						'description' => __( 'The format the file was read as.', 'glotpress' ),
+					'singular'     => array(
+						'description' => __( 'The singular string.', 'glotpress' ),
 						'type'        => 'string',
 					),
-					'status'             => array(
-						'description' => __( 'The status the translations were stored with.', 'glotpress' ),
-						'type'        => 'string',
+					'plural'       => array(
+						'description' => __( 'The plural string, or null.', 'glotpress' ),
+						'type'        => array( 'string', 'null' ),
 					),
-					'imported'           => array(
-						'description' => __( 'The number of translations added.', 'glotpress' ),
-						'type'        => 'integer',
+					'translations' => array(
+						'description' => __( 'The translation of each plural form, null where there is none.', 'glotpress' ),
+						'type'        => 'array',
+						'items'       => array(
+							'type' => array( 'string', 'null' ),
+						),
 					),
 				),
 			)
@@ -1292,27 +1516,25 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 	 * @return array The schema.
 	 */
 	public function get_export_file_schema() {
-		return $this->add_additional_fields_schema(
-			array(
-				'$schema'    => 'http://json-schema.org/draft-04/schema#',
-				'title'      => 'glotpress_translation_set_export_file',
-				'type'       => 'object',
-				'properties' => array(
-					'url'      => array(
-						'description' => __( 'The URL of the file download route.', 'glotpress' ),
-						'type'        => 'string',
-						'format'      => 'uri',
-					),
-					'format'   => array(
-						'description' => __( 'The file format of the download.', 'glotpress' ),
-						'type'        => 'string',
-					),
-					'filename' => array(
-						'description' => __( 'The file name of the download.', 'glotpress' ),
-						'type'        => 'string',
-					),
+		return array(
+			'$schema'    => 'http://json-schema.org/draft-04/schema#',
+			'title'      => 'glotpress_translation_set_export_file',
+			'type'       => 'object',
+			'properties' => array(
+				'url'      => array(
+					'description' => __( 'The URL of the file download route.', 'glotpress' ),
+					'type'        => 'string',
+					'format'      => 'uri',
 				),
-			)
+				'format'   => array(
+					'description' => __( 'The file format of the download.', 'glotpress' ),
+					'type'        => 'string',
+				),
+				'filename' => array(
+					'description' => __( 'The file name of the download.', 'glotpress' ),
+					'type'        => 'string',
+				),
+			),
 		);
 	}
 
@@ -1384,6 +1606,8 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 			// The legacy payload returns false here; null is clearer for "no translations yet".
 			'last_modified'          => $current_count ? $item->last_modified() : null,
 		);
+
+		$data = $this->add_additional_fields_to_object( $data, $request, 'glotpress_translation_set' );
 
 		$response = rest_ensure_response( $data );
 
@@ -1473,7 +1697,7 @@ class GP_REST_Translation_Sets_Controller extends GP_REST_Controller {
 				'all_count'              => array_merge( $readonly_int, array( 'description' => __( 'Number of originals in the project.', 'glotpress' ) ) ),
 				'percent_translated'     => array_merge( $readonly_int, array( 'description' => __( 'Percentage of originals that are translated.', 'glotpress' ) ) ),
 				'last_modified'          => array(
-					'description' => __( 'Date the most recent translation was modified, or null when there are none.', 'glotpress' ),
+					'description' => __( 'Date the most recent current translation was modified, or null when there are none.', 'glotpress' ),
 					'type'        => array( 'string', 'null' ),
 					'context'     => array( 'view' ),
 					'readonly'    => true,

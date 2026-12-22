@@ -26,6 +26,8 @@ Anonymous requests are allowed on the public reads. Every write endpoint require
 logged-in user with the matching GlotPress permission, and two reads are authenticated too:
 `GET /settings` (the caller's own settings) and `GET /permissions` (permission rows are not
 public).
+A site can close the public reads with the `gp_rest_read_permission` filter; a refused read
+answers `401 rest_forbidden` to anonymous callers and `403 glotpress_forbidden` to others.
 The WordPress core `/wp/v2/users/me` endpoint is available on WordPress 4.7 and later.
 
 ### 401 vs 403
@@ -50,7 +52,8 @@ Object types: `project`, `translation-set`, `translation`, `glossary`, and the v
 scope `project|locale|set-slug`.
 
 A row with `action = admin` grants every action on every object. A row with `object_id = null`
-grants the action on every object of that type.
+grants the action on every object of that type. A row with neither type nor ID only has an
+effect for `admin`: GlotPress looks up every other action by object type.
 
 Each endpoint below states the permission it requires.
 
@@ -73,7 +76,7 @@ Responses carry three headers:
 | --- | --- |
 | `X-WP-Total` | Total number of matching items |
 | `X-WP-TotalPages` | Total number of pages at the current `per_page` |
-| `Link` | RFC 5988 links to `first`, `prev`, `next`, `last` where they exist. Sent when the collection is paged by `page` (the default); a request that uses `offset` gets no `Link` header |
+| `Link` | RFC 5988 links to `first`, `prev`, `next`, `last` where they exist. Sent when the collection is paged by `page` (the default); a request that uses `offset` gets none of them. WordPress adds its own `Link` to the API root to every response |
 
 `prev` is omitted on page 1, and on a page past the end it points at the last page rather
 than at an empty page. The `Link` URLs keep the request's filters.
@@ -96,6 +99,14 @@ glossaries and glossary entries link to themselves (`self`) and to their collect
 settings carry only `self`; the rows of the per-locale project views carry `up` and
 `project` links instead; formats carry no links. A translation row without an ID — an
 untranslated string from `GET /projects/{id}/strings` — has no `self` link.
+
+**Text is returned raw.** Originals, translations, contexts, comments, glossary terms and
+descriptions can contain HTML, and the API returns them exactly as they are stored. Escape or
+sanitize them for the place you render them in.
+
+Fields a plugin registers with `register_rest_field()` for an object type — the schema title,
+like `glotpress_project` or `glotpress_translation` — are part of that object's schema and of
+its responses.
 
 ## Errors
 
@@ -125,6 +136,10 @@ These can come from any endpoint and are not repeated in every table:
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
 | `404` | `rest_no_route` | The path does not match any route |
 | `500` | `glotpress_{resource}_storage_failed` | A write that passed every check could not be stored; the tables name the codes per endpoint |
+
+Creations and moves that check for an existing row run one at a time per resource. A request
+that cannot get its turn within a few seconds answers the endpoint's `500` storage failure and
+changes nothing; it is safe to retry.
 
 ## Endpoint index
 
@@ -158,7 +173,7 @@ curl https://example.com/wp-json/glotpress/v1/formats
     "key": "po",
     "name": "Portable Object Message Catalog (.po/.pot)",
     "extension": "po",
-    "alt_extensions": []
+    "alt_extensions": ["pot"]
   },
   {
     "key": "mo",
@@ -390,6 +405,10 @@ curl 'https://example.com/wp-json/glotpress/v1/projects?parent_project_id=0'
 | `source_url_template` | string | Template used to build source URLs |
 | `active` | boolean | Whether the project is active |
 
+> **Hidden projects.** A project the `gp_projects` filter removes from the GlotPress project
+> lists, and everything below it, is left out here as well: from the rows, the totals and the
+> roll-ups.
+
 **Status codes**
 
 | Status | Code | When |
@@ -435,7 +454,7 @@ A child project also carries an `up` link pointing at its parent.
 | Status | Code | When |
 | --- | --- | --- |
 | `200` | — | Success |
-| `404` | `glotpress_project_not_found` | No project has that ID |
+| `404` | `glotpress_project_not_found` | No project has that ID, or the `gp_projects` filter hides it |
 | `404` | `rest_no_route` | The path does not match the route pattern |
 
 **Differences from the legacy `/api/` surface:** new — the legacy surface had no single
@@ -507,7 +526,7 @@ curl 'https://example.com/wp-json/glotpress/v1/translation-sets?project_id=1'
 | `warnings_count` | integer | Translations with warnings |
 | `all_count` | integer | Originals in the project |
 | `percent_translated` | integer | Percentage of originals that are current, rounded down |
-| `last_modified` | string\|null | Date of the most recent translation, `null` when there are none |
+| `last_modified` | string\|null | Date of the most recent `current` translation, `null` when there are none |
 
 > **Counts and hidden strings.** The counts respect the caller's visibility. For a user with
 > `write` on the project they include strings hidden from translation; for everyone else
@@ -663,7 +682,7 @@ write to the project.
 | `offset` | integer | — | Items to skip |
 | `status` | string | — | `current`, `waiting`, `rejected`, `fuzzy`, `old` or `changesrequested` |
 | `original_id` | integer | — | Only the translations of this original |
-| `user_id` | integer | — | Only translations last modified by this user |
+| `user_id` | integer | — | Only translations created by this user |
 | `term` | string | — | Substring to search for, scoped by `term_scope` |
 | `term_scope` | string | `any` | `any`, `originals`, `translations`, `context`, `references` or `both` |
 | `priority` | integer[] | — | Any of `-2` hidden, `-1` low, `0` normal, `1` high (of the original) |
@@ -677,6 +696,11 @@ The collection is ordered by translation ID. Obsolete originals are not listed.
 
 > **Hidden strings.** Translations whose original has priority `-2` are withheld from callers
 > who cannot write to the project, and are excluded from `X-WP-Total`.
+
+> **Query filters.** The `gp_for_translation_where`, `gp_for_translation_clauses` and
+> `gp_for_translation_rows` filters of the editor apply here too, so a translation a site hides
+> there is not listed. Ordering and pagination stay this endpoint's. `X-WP-Total` follows the
+> first two; rows dropped by `gp_for_translation_rows` make a page shorter than `per_page`.
 
 **Example**
 
@@ -764,7 +788,7 @@ Returns a single translation with its original's data. Translations of hidden or
 | Status | Code | When |
 | --- | --- | --- |
 | `200` | — | Success |
-| `404` | `glotpress_translation_not_found` | No translation has that ID, or its original is hidden |
+| `404` | `glotpress_translation_not_found` | No translation has that ID, its original is hidden, or a `gp_for_translation_*` filter excludes it |
 | `404` | `rest_no_route` | The path does not match the route pattern |
 
 The response carries `self`, `collection`, `up` (the translation set) and `original` links.
@@ -823,9 +847,17 @@ an `untranslated` row carries the `original_id` and `translation_set_id` a
 `untranslated` is what the editor's Untranslated filter shows: originals with no translation
 that is not `rejected` or `old` — the same definition `GET /translation-sets/{id}`'s
 `untranslated_count` reports, so the collection and the counts cannot disagree. For an
-untranslated row the translation fields (`id`, `status`, `user_id`, `translations`,
-`row_id`, `date_added`) are `null`, and the row carries no `self` link — it has no ID to
+untranslated row the translation fields (`id`, `status`, `user_id`, `row_id`, `date_added`)
+and every entry of `translations` are `null`, and the row carries no `self` link — it has no ID to
 address.
+
+> **Hidden projects.** The strings of a sub-project the `gp_projects` filter removes from the
+> GlotPress project lists are left out, and a removed project itself is a `404`.
+
+> **Query filters.** The `gp_for_translation_where`, `gp_for_translation_clauses` and
+> `gp_for_translation_rows` filters of the editor apply here too, so a translation a site hides
+> there is not listed. Ordering and pagination stay this endpoint's. `X-WP-Total` follows the
+> first two; rows dropped by `gp_for_translation_rows` make a page shorter than `per_page`.
 
 **Status codes**
 
@@ -833,8 +865,9 @@ address.
 | --- | --- | --- |
 | `200` | — | Success |
 | `400` | `glotpress_invalid_pagination` | `page` and `offset` sent together |
-| `400` | `rest_invalid_param` | An argument is invalid, the `locale` is unknown, or `translation_set_id` names a set outside the addressed project, locale and set slug |
-| `404` | `glotpress_project_not_found` | No project has that ID |
+| `400` | `glotpress_invalid_locale` | The `locale` does not exist |
+| `400` | `rest_invalid_param` | An argument is invalid, or `translation_set_id` names a set outside the addressed project, locale and set slug |
+| `404` | `glotpress_project_not_found` | No project has that ID, or the `gp_projects` filter hides it |
 | `404` | `glotpress_translation_set_not_found` | No set of that locale and slug exists in the project tree, or no set has the given `translation_set_id` |
 
 **Differences from the legacy `/api/` surface:** the legacy filter toolbar only exists per
@@ -867,7 +900,8 @@ The collection is ordered by ID.
 
 > **`effective=true`** returns at most one glossary: the set's own, or the closest parent
 > project's. It is still returned as a one-element list, so the response shape does not change
-> with the filter.
+> with the filter. The locale and scope filters apply to the resolved glossary. Pagination applies
+> after filtering, so a matching glossary gives a total of one and an empty second page.
 
 **Example**
 
@@ -1086,6 +1120,10 @@ Hidden originals (priority `-2`) are not counted for callers who cannot write to
 matching the editor's counters. Rows carry `up` (the locale), `project` and `translation-set`
 links.
 
+> **Hidden projects.** A project the `gp_projects` filter removes from the GlotPress project
+> lists, and everything below it, is left out here as well: from the rows, the totals and the
+> roll-ups.
+
 **Status codes**
 
 | Status | Code | When |
@@ -1165,6 +1203,10 @@ curl 'https://example.com/wp-json/glotpress/v1/locales/de/projects/progress?proj
 pagination is stable. Sets of inactive projects, and sets under inactive ancestors, are not
 rolled up — the same projects the locale HTML page drops.
 
+> **Hidden projects.** A project the `gp_projects` filter removes from the GlotPress project
+> lists, and everything below it, is left out here as well: from the rows, the totals and the
+> roll-ups.
+
 **Status codes**
 
 | Status | Code | When |
@@ -1181,21 +1223,11 @@ page computes the same rollups for its project cards, and translate.wordpress.or
 `?filter=percent-completed` view orders them by percent; the REST version makes both the
 rollups and the ordering a documented contract.
 
-### `GET /settings`, `PATCH /settings`
+### `GET /settings`
 
-Reads and updates the calling user's personal translation editor settings.
+Reads the calling user's translation editor settings.
 
-**Permission:** the request must be authenticated. The settings belong to the user, so no
-GlotPress permission is involved.
-
-**PATCH arguments** — all optional; only the sent keys change:
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `per_page` | integer | — | Items per page in the translation editor, at least `1` |
-| `default_sort.by` | string | — | Field to sort by: `original_date_added`, `translation_date_added`, `translation_date_modified`, `original`, `translation`, `priority`, `references`, `length` or `random` |
-| `default_sort.how` | string | — | `asc` or `desc` |
-| `timezone` | string | — | A WordPress timezone like `Europe/Berlin`, or an offset like `UTC+5.5`. Empty, or the site timezone, follows the site |
+**Permission:** requires authentication.
 
 **Example**
 
@@ -1215,13 +1247,6 @@ curl 'https://example.com/wp-json/glotpress/v1/settings' \
 }
 ```
 
-```bash
-curl -X PATCH 'https://example.com/wp-json/glotpress/v1/settings' \
-  -H 'Content-Type: application/json' \
-  -u application-password \
-  -d '{"per_page":30,"default_sort":{"by":"translation","how":"asc"},"timezone":"Europe/Berlin"}'
-```
-
 **Fields**
 
 | Field | Type | Description |
@@ -1231,15 +1256,47 @@ curl -X PATCH 'https://example.com/wp-json/glotpress/v1/settings' \
 | `default_sort.how` | string | Sort direction |
 | `timezone` | string | The user's timezone, or the site's when the user follows the site |
 
-Only `GET` and `PATCH` are supported.
+**Status codes**
+
+| Status | Code | When |
+| --- | --- | --- |
+| `200` | — | Success |
+| `401` | `rest_not_logged_in` | Not authenticated |
+
+### `PATCH /settings`
+
+Updates the calling user's translation editor settings and returns the saved settings.
+
+**Permission:** requires authentication.
+
+**PATCH arguments** — all optional; only the sent keys change:
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `per_page` | integer | — | Items per page in the translation editor, `1` to `500` |
+| `default_sort.by` | string | — | Field to sort by: `original_date_added`, `translation_date_added`, `translation_date_modified`, `original`, `translation`, `priority`, `references`, `length` or `random` |
+| `default_sort.how` | string | — | `asc` or `desc` |
+| `timezone` | string | — | A WordPress timezone like `Europe/Berlin`, or an offset like `UTC+5.5`. Empty, or the site timezone, follows the site |
+
+**Example**
+
+```bash
+curl -X PATCH 'https://example.com/wp-json/glotpress/v1/settings' \
+  -H 'Content-Type: application/json' \
+  -u application-password \
+  -d '{"per_page":30,"default_sort":{"by":"translation","how":"asc"},"timezone":"Europe/Berlin"}'
+```
 
 **Status codes**
 
 | Status | Code | When |
 | --- | --- | --- |
 | `200` | — | Success |
-| `400` | `rest_invalid_param` | A value is out of range or not one of the choices |
+| `400` | `rest_invalid_param` | A value is out of range or not one of the choices, or `default_sort` has an unknown key |
 | `401` | `rest_not_logged_in` | Not authenticated |
+| `500` | `glotpress_settings_storage_failed` | A requested value could not be saved |
+
+On a storage error, some fields may already have been saved. Read the current settings before retrying.
 
 The response links to itself.
 
@@ -1255,7 +1312,10 @@ submission never updates an existing row: every submission creates a new transla
 the history stays visible, and approving supersedes the previous current row as `old`.
 
 **Permission:** `edit` on the translation set — every logged-in user may suggest. Submitting
-with `status=current` additionally requires `approve` on the set or `write` on the project.
+with `status=current` additionally requires the right to approve in the editor: `approve` on
+the set, which validator permissions and administrators have, as adjusted by the
+`gp_pre_can_set_translation_status` and `gp_can_set_translation_status` filters. `write` on the
+project is not enough. A refused request stores nothing.
 
 **Arguments**
 
@@ -1326,7 +1386,9 @@ has the same shape as `GET /translations/{id}`.
 **Differences from the legacy `/api/` surface:** the legacy flow was the editor's form post,
 which also silently *approves* an identical existing waiting suggestion when its author
 re-saves it. The REST endpoint refuses identical rows with `409` instead; approving a
-suggestion is `PATCH /translations/{id}` with `status=current`.
+suggestion is `PATCH /translations/{id}` with `status=current`. The editor stores a submission
+its author may not approve as `waiting`; REST refuses `status=current` with `403` instead of
+storing something the caller did not ask for.
 
 ### `PATCH /translations/{id}`
 
@@ -1397,7 +1459,8 @@ bulk of the editor's approve/reject toolbar.
 
 `copy-original` addresses untranslated originals through the row ID form `original_id-`,
 with an empty translation part. `set-priority` is not a batch action here: priorities belong
-to originals, not translations.
+to originals, not translations. Both parts of a row ID have to belong together: an
+`original_id-translation_id` whose translation is not one of that original is `not_found`.
 
 **Example**
 
@@ -1530,7 +1593,7 @@ permissions grant.
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `glossary_id` | integer | — | **required**. Glossary to add the entry to |
-| `term` | string | — | **required**. The term, printable characters |
+| `term` | string | — | **required**. The term, printable ASCII characters — the rule GlotPress has for every glossary term |
 | `translation` | string | `""` | Translation of the term |
 | `part_of_speech` | string | `noun` | One of `noun`, `verb`, `adjective`, `adverb`, `interjection`, `conjunction`, `preposition`, `pronoun`, `expression`, `abbreviation` |
 | `comment` | string | `""` | Comment about the term |
@@ -1573,7 +1636,7 @@ Changes a glossary entry. Only the sent keys change; the entry stays in its glos
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `term` | string | — | The term, printable characters |
+| `term` | string | — | The term, printable ASCII characters — the rule GlotPress has for every glossary term |
 | `translation` | string | — | Translation of the term |
 | `part_of_speech` | string | — | One of the parts of speech above |
 | `comment` | string | — | Comment about the term |
@@ -1657,7 +1720,8 @@ both.
 The parser is the one the legacy import screen runs, so a CSV file behaves identically
 wherever it enters GlotPress: the header row's second column must name the glossary's
 locale, a value the export prefixed with a tab against formulas is read back without the
-tab, and rows identical in term, translation and part of speech are skipped as existing.
+tab, and rows identical in term, translation and part of speech are skipped as existing. Send
+at most four columns: from a longer row the parser drops the first two and the last two cells.
 
 **Example**
 
@@ -1665,7 +1729,7 @@ tab, and rows identical in term, translation and part of speech are skipped as e
 curl -X POST 'https://example.com/wp-json/glotpress/v1/glossary-entries/import' \
   -H 'Content-Type: application/json' \
   -u application-password \
-  -d '{"glossary_id":1,"content":"en,de,pos,description\nHaus,house,noun,\n"}'
+  -d '{"glossary_id":1,"content":"en,de,pos,description\nhouse,Haus,noun,\n"}'
 ```
 
 ```json
@@ -1679,7 +1743,7 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/glossary-entries/import' 
 ```
 
 The report describes the outcome instead of returning the rows: `imported` counts the
-entries added, `invalid` the rows skipped for failing the model's rules, `existing` the
+entries added, `invalid` the rows that failed the model's rules or could not be stored, `existing` the
 rows skipped as duplicates, and `errors` identifies every invalid row by its `term` (null
 when blank) and its `row` number in the file. The legacy screen listed only the first ten
 invalid entries because the message reached the next page through a cookie; the REST report
@@ -1696,7 +1760,7 @@ lists them all.
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right |
 | `404` | `glotpress_glossary_not_found` | No glossary has that ID |
 | `422` | `glotpress_import_failed` | The file could not be read, or the header row names another locale |
-| `500` | `glotpress_glossary_entry_storage_failed` | The import endpoint could not write the request's CSV text to a temporary file |
+| `500` | `glotpress_glossary_entry_storage_failed` | The import endpoint could not write the request's CSV text to a temporary file, or another request kept the glossary locked |
 
 **Differences from the legacy `/api/` surface:** the legacy import was the HTML form on the
 project glossary page, reporting through a cookie message capped at ten invalid entries. The
@@ -1781,7 +1845,8 @@ through `export-file` without duplicating the file-serving code.
 Creates a project.
 
 **Permission:** the `write` right on the parent project. Creating a **top-level** project
-needs a global `write` or an `admin` right, because it has no parent to check against.
+needs the `admin` right, or a `write` row for the type `project` without an object ID, because
+it has no parent to check against. `POST /permissions` cannot create that `write` row.
 
 **Arguments**
 
@@ -1943,7 +2008,7 @@ The response is `201` with a `Location` header pointing at the new project.
 | `403` | `glotpress_forbidden` | Authenticated without the required right on the source or on the target parent |
 | `404` | `glotpress_project_not_found` | The project, or the requested parent, does not exist |
 | `422` | `glotpress_invalid_project` | The new project fails model validation |
-| `500` | `glotpress_project_storage_failed` | The new project could not be created |
+| `500` | `glotpress_project_storage_failed` | The new project could not be created, or its contents could not be copied completely; in that case `data.project_id` names the incomplete project, which stays in place |
 
 **Differences from the legacy `/api/` surface:** the legacy branch was the form on the
 project page, prefilled with the source's description and source URL template. The REST
@@ -2002,7 +2067,7 @@ fixed.
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | string | — | Name of the set |
+| `name` | string | — | Name of the set. An empty name becomes the locale's English name |
 | `slug` | string | — | Slug of the set |
 
 **Example**
@@ -2081,7 +2146,7 @@ can create locale glossaries too; a caller without it gets
 | `translation_set_id` | integer | — | Set to create the glossary for. Required unless `locale` is used |
 | `locale` | string | — | Locale to create the locale glossary of. Requires `scope=locale` |
 | `scope` | string | — | `locale` — the only scope a creation can name |
-| `description` | string | `""` | Description |
+| `description` | string | `""` | Description. Stored and returned as raw text |
 
 **Example**
 
@@ -2104,7 +2169,7 @@ as `GET /glossaries/{id}`.
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the glossary |
 | `400` | `glotpress_invalid_locale` | The `locale` does not exist, the same code the `locale` filters answer |
-| `400` | `rest_invalid_param` | Neither or both of the modes were sent, or `scope` came without `locale` |
+| `400` | `rest_invalid_param` | Neither or both of the modes were sent, or `locale` and `scope=locale` did not come together |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the `approve` right on the set |
 | `403` | `glotpress_cannot_create_locale_glossary` | Authenticated without the validator right for the locale |
@@ -2167,7 +2232,7 @@ answers a duplicate with `409` instead.
 ### `PATCH /originals/{id}`
 
 Changes an original's priority. The text and status belong to imports, so the priority is
-the only writable field.
+the only writable field, and the only column a request writes.
 
 **Permission:** the `write` right on the original's project. Hidden originals are a `404`
 for callers without that right, as on the read endpoints.
@@ -2240,8 +2305,8 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/originals/batch' \
 | Result | When |
 | --- | --- |
 | `ok` | The priority was applied |
-| `out_of_scope` | The original belongs to another project |
-| `not_found` | The ID names nothing |
+| `out_of_scope` | The visible original belongs to another project |
+| `not_found` | The original is missing or hidden from the caller |
 | `error` | The update failed |
 
 **Status codes**
@@ -2277,6 +2342,8 @@ without creating anything.
 | `dry_run` | boolean | `false` | Preview without creating |
 
 `locales` and `sets` are mutually exclusive.
+
+`locales` and `sets` take at most `100` items each.
 
 **Example**
 
@@ -2405,8 +2472,8 @@ GlotPress `admin` right.
 | --- | --- | --- | --- |
 | `user_id` | integer | — | **required**. User the permission is granted to |
 | `action` | string | — | **required**. One of `read`, `write`, `approve`, `delete`, `edit`, `import-waiting`, `admin` |
-| `object_type` | string | — | The object type. Omit, together with `object_id`, for a permission that applies to everything |
-| `object_id` | string | — | The object ID. Omit, together with `object_type`, for a permission that applies to everything |
+| `object_type` | string | — | The object type. Omit, together with `object_id`, for `admin`; other actions have no effect without an object |
+| `object_id` | string | — | The object ID. Omit, together with `object_type`, for `admin` |
 
 **Example**
 
@@ -2417,8 +2484,14 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/permissions' \
   -d '{"user_id":2,"action":"approve","object_type":"project|locale|set-slug","object_id":"1|de|default"}'
 ```
 
+IDs are matched literally: the `object_id` of a `project`, `translation-set` or `translation`, and the
+project part of a `project|locale|set-slug` scope, must be a positive integer without leading zeros or
+other characters. That scope always has its three parts. Other object types take any non-empty
+string except `0`.
+
 The response is `201` with a `Location` header pointing at the permission. An identical
-existing row is refused with `409`.
+existing row is refused with `409`. A global grant and a scoped grant for the same user
+and action can coexist. Concurrent REST requests for an identical grant create at most one row.
 
 **Status codes**
 
@@ -2426,7 +2499,7 @@ existing row is refused with `409`.
 | --- | --- | --- |
 | `201` | — | Success, `Location` points at the permission |
 | `400` | `rest_missing_callback_param` | A required argument was not sent |
-| `400` | `rest_invalid_param` | Invalid action, incomplete object reference, or malformed validator scope |
+| `400` | `rest_invalid_param` | Invalid action, incomplete object reference, an `object_id` that is not a plain ID where one is needed, or a malformed validator scope |
 | `401` | `rest_forbidden` | Not authenticated |
 | `403` | `glotpress_forbidden` | Authenticated without the right for this grant |
 | `404` | `glotpress_user_not_found` | The grantee does not exist |
@@ -2479,7 +2552,7 @@ both.
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `format` | string | — | **required**. One of the import formats: `po`, `mo`, `android`, `strings`, `properties`, `json`, `jed1x`, `ngx`, `resx` |
-| `content` | string | — | **required**. The translations file as text |
+| `content` | string | — | **required**. The translations file as text. `mo` files are binary; upload them to the file endpoint |
 | `status` | string | `waiting` | `waiting`, or `current` when the caller may approve |
 
 **Import-file arguments**
@@ -2512,7 +2585,8 @@ curl -X POST 'https://example.com/wp-json/glotpress/v1/translation-sets/1/import
 ```
 
 The report counts the translations added. Strings without a matching original are not
-counted and not imported, exactly as in the legacy flow.
+counted and not imported, exactly as in the legacy flow, and neither is a translation the
+database refuses.
 
 **Status codes**
 
@@ -2609,7 +2683,7 @@ body; the file endpoint takes the file as a multipart upload.
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
 | `format` | string | — | **required**. One of the import formats: `po`, `mo`, `android`, `strings`, `properties`, `json`, `jed1x`, `ngx`, `resx` |
-| `content` | string | — | **required**. The originals file as text |
+| `content` | string | — | **required**. The originals file as text. `mo` files are binary; upload them to the file endpoint |
 
 **Import-file arguments**
 

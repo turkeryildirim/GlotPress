@@ -104,4 +104,34 @@ abstract class GP_REST_Controller_Base {
 
 		return $schema;
 	}
+
+	/**
+	 * Adds the values of the fields registered with `register_rest_field()` to a response.
+	 *
+	 * The counterpart of `add_additional_fields_schema()`: a field a plugin registers for a
+	 * GlotPress object type is served, not only advertised in the schema. The fields are
+	 * read-only here; `update_callback` is not called.
+	 *
+	 * @since 4.2.0
+	 *
+	 * @param array           $data        Response data.
+	 * @param WP_REST_Request $request     The request.
+	 * @param string          $object_type The schema title, e.g. `glotpress_project`.
+	 * @return array Response data.
+	 */
+	protected function add_additional_fields_to_object( $data, $request, $object_type ) {
+		global $wp_rest_additional_fields;
+
+		if ( empty( $wp_rest_additional_fields[ $object_type ] ) ) {
+			return $data;
+		}
+
+		foreach ( $wp_rest_additional_fields[ $object_type ] as $field_name => $field_options ) {
+			if ( ! empty( $field_options['get_callback'] ) ) {
+				$data[ $field_name ] = call_user_func( $field_options['get_callback'], $data, $field_name, $request, $object_type );
+			}
+		}
+
+		return $data;
+	}
 }

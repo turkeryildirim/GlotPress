@@ -1655,4 +1655,666 @@ class GP_Test_REST_Projects_Controller extends GP_UnitTestCase_REST {
 			$this->assertArrayHasKey( $arg, $data['endpoints'][0]['args'] );
 		}
 	}
+
+	/**
+	 * Creates `Hidden` with a child, plus two visible projects, and hides `Hidden`.
+	 *
+	 * @param array $calls Collects the filter's calls.
+	 * @return array `[ hidden, child, first, second, filter ]`.
+	 */
+	private function hidden_projects( &$calls = array() ) {
+		$hidden = $this->factory->project->create( array( 'name' => 'Hidden', 'slug' => 'aaa' ) );
+		$child  = $this->factory->project->create( array( 'name' => 'Child', 'slug' => 'child', 'parent_project_id' => $hidden->id ) );
+		$first  = $this->factory->project->create( array( 'name' => 'First', 'slug' => 'bbb' ) );
+		$second = $this->factory->project->create( array( 'name' => 'Second', 'slug' => 'ccc' ) );
+
+		$filter = static function ( $projects, $parent_id ) use ( $hidden, &$calls ) {
+			$calls[] = array( $parent_id, $projects );
+
+			return array_filter(
+				$projects,
+				static function ( $project ) use ( $hidden ) {
+					return (int) $project->id !== (int) $hidden->id;
+				}
+			);
+		};
+		add_filter( 'gp_projects', $filter, 10, 2 );
+
+		return array( $hidden, $child, $first, $second, $filter );
+	}
+
+	/**
+	 * Projects hidden by `gp_projects`, and their sub-trees, are not listed or counted.
+	 */
+	public function test_get_items_honours_the_gp_projects_filter() {
+		$calls = array();
+		list( , , $first, $second, ) = $this->hidden_projects( $calls );
+
+		$response = $this->dispatch( 'GET', '/projects', array( 'per_page' => 1 ) );
+		$next     = $this->dispatch( 'GET', '/projects', array( 'per_page' => 1, 'page' => 2 ) );
+
+		$this->assertSame( array( $first->id ), $this->ids( $response ) );
+		$this->assertSame( array( $second->id ), $this->ids( $next ) );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-Total'] );
+		$this->assertSame( 2, (int) $response->get_headers()['X-WP-TotalPages'] );
+
+		foreach ( $calls as list( $parent_id, $projects ) ) {
+			$this->assertIsInt( $parent_id );
+			foreach ( $projects as $project ) {
+				$this->assertInstanceOf( 'GP_Project', $project );
+				$this->assertSame( $parent_id, (int) $project->parent_project_id );
+			}
+		}
+	}
+
+	/**
+	 * A hidden project, or one under a hidden ancestor, is not found.
+	 */
+	public function test_get_item_honours_the_gp_projects_filter() {
+		list( $hidden, $child, $first, ) = $this->hidden_projects();
+
+		foreach ( array( $hidden, $child ) as $project ) {
+			$response = $this->dispatch( 'GET', '/projects/' . $project->id );
+
+			$this->assertStatus( 404, $response );
+			$this->assertErrorCode( 'glotpress_project_not_found', $response );
+		}
+
+		$this->assertStatus( 200, $this->dispatch( 'GET', '/projects/' . $first->id ) );
+	}
+
+	/**
+	 * The filter governs listings; writes are authorised by permissions alone.
+	 */
+	public function test_the_gp_projects_filter_does_not_apply_to_writes() {
+		list( $hidden, ) = $this->hidden_projects();
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'PATCH', '/projects/' . $hidden->id, array( 'description' => 'Edited' ) );
+
+		$this->assertStatus( 200, $response );
+	}
+
+	/**
+	 * Performs a competing write when the update asks for its lock.
+	 *
+	 * @param callable $write The competing write.
+	 * @return callable The `query` filter, to remove afterwards.
+	 */
+	private function before_lock( $write ) {
+		$done   = false;
+		$filter = static function ( $query ) use ( $write, &$done ) {
+			if ( ! $done && false !== strpos( $query, 'GET_LOCK' ) ) {
+				$done = true;
+				$write();
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $filter );
+
+		return $filter;
+	}
+
+	/**
+	 * A move is judged against the tree as it is once the lock is held.
+	 */
+	public function test_patch_item_rejects_a_cycle_created_by_a_concurrent_move() {
+		$a = $this->factory->project->create( array( 'name' => 'A' ) );
+		$b = $this->factory->project->create( array( 'name' => 'B' ) );
+		$this->act_as_admin();
+
+		$filter   = $this->before_lock(
+			static function () use ( $a, $b ) {
+				$other                    = GP::$project->get( $b->id );
+				$other->parent_project_id = $a->id;
+				$other->save();
+			}
+		);
+		$response = $this->dispatch( 'PATCH', '/projects/' . $a->id, array( 'parent_project_id' => $b->id ) );
+		remove_filter( 'query', $filter );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertEmpty( GP::$project->get( $a->id )->parent_project_id );
+	}
+
+	/**
+	 * A PATCH of another field does not write a stale parent over a concurrent move.
+	 */
+	public function test_patch_item_keeps_a_concurrent_move() {
+		$a = $this->factory->project->create( array( 'name' => 'A' ) );
+		$b = $this->factory->project->create( array( 'name' => 'B' ) );
+		$this->act_as_admin();
+
+		$filter   = $this->before_lock(
+			static function () use ( $a, $b ) {
+				$other                    = GP::$project->get( $a->id );
+				$other->parent_project_id = $b->id;
+				$other->save();
+			}
+		);
+		$response = $this->dispatch( 'PATCH', '/projects/' . $a->id, array( 'description' => 'New' ) );
+		remove_filter( 'query', $filter );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( (int) $b->id, (int) GP::$project->get( $a->id )->parent_project_id );
+	}
+
+	/**
+	 * Branches a project while one kind of insert fails.
+	 *
+	 * @param string $table Table whose inserts fail after the first `$allowed`.
+	 * @param int    $allowed Inserts that still succeed.
+	 * @return WP_REST_Response The response.
+	 */
+	private function branch_with_failing_inserts( $table, $allowed ) {
+		global $wpdb;
+
+		$source = $this->factory->project->create( array( 'name' => 'Source ' . $table ) );
+		$this->factory->original->create( array( 'project_id' => $source->id, 'status' => '+active' ) );
+		$this->factory->translation_set->create( array( 'project_id' => $source->id, 'locale' => 'de' ) );
+		$this->factory->project->create( array( 'name' => 'Sub', 'parent_project_id' => $source->id ) );
+		$this->act_as_admin();
+
+		$seen   = 0;
+		$filter = static function ( $query ) use ( $table, $allowed, &$seen ) {
+			if ( preg_match( '/^\s*INSERT INTO `?' . $table . '\b/', $query ) && ++$seen > $allowed ) {
+				return 'SELECT gp_no_such_column';
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $filter );
+		$suppress = $wpdb->suppress_errors();
+		$response = $this->dispatch( 'POST', '/projects/' . $source->id . '/branch', array( 'name' => 'Branch ' . $table ) );
+		$wpdb->suppress_errors( $suppress );
+		remove_filter( 'query', $filter );
+
+		return $response;
+	}
+
+	/**
+	 * A branch whose contents did not all arrive is not reported as created.
+	 */
+	public function test_branch_item_reports_an_incomplete_copy() {
+		global $wpdb;
+
+		foreach ( array(
+			array( $wpdb->gp_originals, 0 ),
+			array( $wpdb->gp_translation_sets, 0 ),
+			// The branch itself is created; its sub-project is not.
+			array( $wpdb->gp_projects, 1 ),
+		) as list( $table, $allowed ) ) {
+			$response = $this->branch_with_failing_inserts( $table, $allowed );
+
+			$this->assertStatus( 500, $response, $table );
+			$this->assertErrorCode( 'glotpress_project_storage_failed', $response, $table );
+			$this->assertNotFalse( GP::$project->get( $response->get_data()['data']['project_id'] ), $table );
+		}
+	}
+
+	/**
+	 * A branch placed inside the source's own sub-tree, with a glossary, is still complete.
+	 */
+	public function test_branch_item_inside_the_source_tree_is_created() {
+		$source = $this->factory->project->create( array( 'name' => 'Source' ) );
+		$sub    = $this->factory->project->create( array( 'name' => 'Sub', 'parent_project_id' => $source->id ) );
+		$set    = $this->factory->translation_set->create( array( 'project_id' => $source->id, 'locale' => 'de' ) );
+
+		$glossary = GP::$glossary->create( array( 'translation_set_id' => $set->id ) );
+		GP::$glossary_entry->create(
+			array(
+				'glossary_id'    => $glossary->id,
+				'term'           => 'term',
+				'part_of_speech' => 'noun',
+				'translation'    => 'Begriff',
+				'last_edited_by' => 1,
+			)
+		);
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'              => 'Branch',
+				'parent_project_id' => $sub->id,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
+	 * An unknown explicit format of an upload is rejected, not replaced by the extension.
+	 */
+	public function test_import_originals_from_file_rejects_an_unknown_explicit_format() {
+		$project = $this->factory->project->create();
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects/' . $project->id . '/import-originals-file', array( 'format' => 'nope' ) );
+
+		$this->assertStatus( 400, $response );
+		$this->assertErrorCode( 'rest_invalid_param', $response );
+		$this->assertArrayHasKey( 'format', $response->get_data()['data']['params'] );
+	}
+
+	/**
+	 * Fields registered for projects are served.
+	 */
+	public function test_registered_fields_are_served() {
+		$project = $this->factory->project->create();
+
+		register_rest_field(
+			'glotpress_project',
+			'gp_test_field',
+			array(
+				'get_callback' => static function ( $data ) {
+					return 'project-' . $data['id'];
+				},
+				'schema'       => array( 'type' => 'string' ),
+			)
+		);
+
+		$item       = $this->dispatch( 'GET', '/projects/' . $project->id )->get_data();
+		$collection = $this->dispatch( 'GET', '/projects' )->get_data();
+		unset( $GLOBALS['wp_rest_additional_fields']['glotpress_project'] );
+
+		$this->assertSame( 'project-' . $project->id, $item['gp_test_field'] );
+		$this->assertSame( 'project-' . $project->id, $collection[0]['gp_test_field'] );
+	}
+
+	/**
+	 * An explicit slug is used instead of the sanitized name.
+	 */
+	public function test_post_item_uses_an_explicit_slug() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'My Plugin', 'slug' => 'chosen-slug' ) );
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( 'chosen-slug', $response->get_data()['slug'] );
+		$this->assertSame( 'chosen-slug', $response->get_data()['path'] );
+		$this->assertSame( 'chosen-slug', GP::$project->get( $response->get_data()['id'] )->slug );
+	}
+
+	/**
+	 * The source URL template is stored and returned.
+	 */
+	public function test_post_item_stores_the_source_url_template() {
+		$this->act_as_admin();
+
+		$template = 'https://example.com/%file%#L%line%';
+		$data     = $this->dispatch( 'POST', '/projects', array( 'name' => 'Linked', 'source_url_template' => $template ) )->get_data();
+
+		$this->assertSame( $template, $data['source_url_template'] );
+		$this->assertSame( $template, GP::$project->get( $data['id'] )->source_url_template );
+	}
+
+	/**
+	 * active=false creates an inactive project.
+	 */
+	public function test_post_item_creates_an_inactive_project() {
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'Sleeping', 'active' => false ) );
+
+		$this->assertStatus( 201, $response );
+		$this->assertFalse( $response->get_data()['active'] );
+		$this->assertEmpty( (int) GP::$project->get( $response->get_data()['id'] )->active );
+	}
+
+	/**
+	 * Sad path: only `admin` applies without an object; a write grant has to name its type.
+	 */
+	public function test_post_item_refuses_a_write_grant_without_an_object_type() {
+		$user_id = $this->factory->user->create();
+		GP::$permission->create( array( 'user_id' => $user_id, 'action' => 'write' ) );
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'Top level' ) );
+
+		$this->assertStatus( 403, $response );
+		$this->assertErrorCode( 'glotpress_forbidden', $response );
+		$this->assertFalse( GP::$project->by_path( 'top-level' ) );
+	}
+
+	/**
+	 * A write right on the project type, naming no project, creates a top-level project.
+	 */
+	public function test_post_item_allows_a_writer_of_every_project_at_the_top_level() {
+		$user_id = $this->factory->user->create();
+		GP::$permission->create( array( 'user_id' => $user_id, 'action' => 'write', 'object_type' => 'project' ) );
+		wp_set_current_user( $user_id );
+
+		$response = $this->dispatch( 'POST', '/projects', array( 'name' => 'Top level' ) );
+
+		$this->assertStatus( 201, $response );
+		$this->assertNull( $response->get_data()['parent_project_id'] );
+		$this->assertInstanceOf( 'GP_Project', GP::$project->by_path( 'top-level' ) );
+	}
+
+	/**
+	 * PATCH changes the source URL template.
+	 */
+	public function test_patch_item_changes_the_source_url_template() {
+		$project = $this->factory->project->create( array( 'source_url_template' => 'https://example.com/old/%file%' ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$template = 'https://example.com/new/%file%';
+		$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'source_url_template' => $template ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $template, $response->get_data()['source_url_template'] );
+		$this->assertSame( $template, GP::$project->get( $project->id )->source_url_template );
+	}
+
+	/**
+	 * PATCH switches the active flag off and on again.
+	 */
+	public function test_patch_item_toggles_the_active_flag() {
+		$project = $this->factory->project->create( array( 'active' => 1 ) );
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		foreach ( array( false, true ) as $active ) {
+			$response = $this->dispatch( 'PATCH', '/projects/' . $project->id, array( 'active' => $active ) );
+
+			$this->assertStatus( 200, $response );
+			$this->assertSame( $active, $response->get_data()['active'] );
+			$this->assertSame( $active, (bool) (int) GP::$project->get( $project->id )->active );
+		}
+	}
+
+	/**
+	 * The delete right alone lets a user delete a project, with force when it has contents.
+	 */
+	public function test_delete_item_allows_a_holder_of_the_delete_right() {
+		$empty = $this->factory->project->create();
+		$full  = $this->factory->project->create();
+		$set   = $this->factory->translation_set->create( array( 'project_id' => $full->id ) );
+
+		$user_id = $this->factory->user->create();
+		foreach ( array( $empty->id, $full->id ) as $project_id ) {
+			GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'delete',
+					'object_type' => 'project',
+					'object_id'   => $project_id,
+				)
+			);
+		}
+		wp_set_current_user( $user_id );
+
+		$this->assertStatus( 204, $this->dispatch( 'DELETE', '/projects/' . $empty->id ) );
+		$this->assertStatus( 204, $this->dispatch( 'DELETE', '/projects/' . $full->id, array( 'force' => true ) ) );
+
+		$this->assertFalse( GP::$project->get( $empty->id ) );
+		$this->assertFalse( GP::$project->get( $full->id ) );
+		$this->assertFalse( GP::$translation_set->get( $set->id ) );
+	}
+
+	/**
+	 * An explicit slug, description and source URL template override the source's values.
+	 */
+	public function test_branch_item_overrides_the_source_values() {
+		$source = $this->factory->project->create(
+			array(
+				'name'                => 'Source',
+				'slug'                => 'source',
+				'description'         => 'Inherited.',
+				'source_url_template' => 'https://example.com/source/%file%',
+			)
+		);
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'                => 'Branch',
+				'slug'                => 'release-branch',
+				'description'         => 'Overridden.',
+				'source_url_template' => 'https://example.com/branch/%file%',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+
+		$data   = $response->get_data();
+		$stored = GP::$project->get( $data['id'] );
+
+		$this->assertSame( 'release-branch', $data['slug'] );
+		$this->assertSame( 'release-branch', $data['path'] );
+		$this->assertSame( 'Overridden.', $data['description'] );
+		$this->assertSame( 'https://example.com/branch/%file%', $data['source_url_template'] );
+		$this->assertSame( 'Overridden.', $stored->description );
+		$this->assertSame( 'https://example.com/branch/%file%', $stored->source_url_template );
+	}
+
+	/**
+	 * A user who can write to both the source and the new parent may branch.
+	 */
+	public function test_branch_item_allows_a_writer_of_the_source_and_the_parent() {
+		$source = $this->factory->project->create( array( 'name' => 'Source', 'slug' => 'source' ) );
+		$parent = $this->factory->project->create( array( 'name' => 'Parent', 'slug' => 'parent' ) );
+		$this->factory->original->create(
+			array(
+				'project_id' => $source->id,
+				'singular'   => 'Hello world',
+				'status'     => '+active',
+			)
+		);
+
+		$this->act_as_writer_of( array( $source->id, $parent->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $source->id . '/branch',
+			array(
+				'name'              => 'Branch',
+				'parent_project_id' => $parent->id,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( (int) $parent->id, $response->get_data()['parent_project_id'] );
+		$this->assertSame( 'parent/branch', $response->get_data()['path'] );
+		$this->assertCount( 1, GP::$original->by_project_id( $response->get_data()['id'] ) );
+	}
+
+	/**
+	 * Writes two originals in a format, using the format's own exporter.
+	 *
+	 * @param string     $format  Format key.
+	 * @param GP_Project $project The project.
+	 * @return string The file contents.
+	 */
+	private function originals_file( $format, $project ) {
+		$set     = $this->factory->translation_set->create( array( 'project_id' => $project->id, 'locale' => 'de' ) );
+		$entries = array();
+
+		foreach ( array( 'greeting' => 'Hello world', 'farewell' => 'Goodbye world' ) as $context => $singular ) {
+			$entries[] = new Translation_Entry(
+				array(
+					'context'      => $context,
+					'singular'     => $singular,
+					'translations' => array( $singular ),
+				)
+			);
+		}
+
+		return GP::$formats[ $format ]->print_exported_file( $project, GP_Locales::by_slug( 'de' ), $set, $entries );
+	}
+
+	/**
+	 * Dispatches an originals file upload.
+	 *
+	 * @param int    $project_id Project ID.
+	 * @param string $filename   Name of the uploaded file.
+	 * @param string $content    File contents.
+	 * @param array  $params     Extra request parameters.
+	 * @return WP_REST_Response The response.
+	 */
+	private function upload_originals( $project_id, $filename, $content, $params = array() ) {
+		$file = tempnam( get_temp_dir(), 'gp-test-originals' );
+		file_put_contents( $file, $content );
+
+		$request = new WP_REST_Request( 'POST', '/' . GP_REST_NAMESPACE . '/projects/' . $project_id . '/import-originals-file' );
+		$request->set_file_params(
+			array(
+				'file' => array(
+					'name'     => $filename,
+					'type'     => 'application/octet-stream',
+					'tmp_name' => $file,
+					'error'    => UPLOAD_ERR_OK,
+					'size'     => strlen( $content ),
+				),
+			)
+		);
+
+		foreach ( $params as $key => $value ) {
+			$request->set_param( $key, $value );
+		}
+
+		$response = rest_do_request( $request );
+
+		unlink( $file );
+
+		return $response;
+	}
+
+	/**
+	 * Asserts the response reports, and the project holds, the two imported originals.
+	 *
+	 * @param string           $format   Format key.
+	 * @param GP_Project       $project  The project.
+	 * @param WP_REST_Response $response The response.
+	 */
+	private function assert_originals_imported( $format, $project, $response ) {
+		$this->assertStatus( 200, $response );
+		$this->assertSame( $format, $response->get_data()['format'] );
+		$this->assertSame( 2, $response->get_data()['added'] );
+		$this->assertSame( 0, $response->get_data()['errors'] );
+
+		$stored = array();
+		foreach ( GP::$original->by_project_id( $project->id ) as $original ) {
+			$stored[ $original->context ] = $original->singular;
+		}
+		ksort( $stored );
+
+		$this->assertSame(
+			array(
+				'farewell' => 'Goodbye world',
+				'greeting' => 'Hello world',
+			),
+			$stored
+		);
+	}
+
+	/**
+	 * Data provider: the formats whose files are text, so the JSON body can carry them.
+	 *
+	 * @return array[]
+	 */
+	public function text_import_formats() {
+		return array(
+			'po'         => array( 'po' ),
+			'android'    => array( 'android' ),
+			'strings'    => array( 'strings' ),
+			'properties' => array( 'properties' ),
+			'json'       => array( 'json' ),
+			'jed1x'      => array( 'jed1x' ),
+			'ngx'        => array( 'ngx' ),
+			'resx'       => array( 'resx' ),
+		);
+	}
+
+	/**
+	 * Originals are imported from the text of each format.
+	 *
+	 * @dataProvider text_import_formats
+	 *
+	 * @param string $format Format key.
+	 */
+	public function test_import_originals_reads_each_format( $format ) {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->dispatch(
+			'POST',
+			'/projects/' . $project->id . '/import-originals',
+			array(
+				'format'  => $format,
+				'content' => $this->originals_file( $format, $project ),
+			)
+		);
+
+		$this->assert_originals_imported( $format, $project, $response );
+	}
+
+	/**
+	 * Data provider: every importable format, a file name that identifies it and a file name
+	 * that points at another format.
+	 *
+	 * @return array[]
+	 */
+	public function import_file_formats() {
+		return array(
+			'po'         => array( 'po', 'originals.po', 'originals.strings' ),
+			'mo'         => array( 'mo', 'originals.mo', 'originals.po' ),
+			'android'    => array( 'android', 'strings.xml', 'originals.po' ),
+			'strings'    => array( 'strings', 'Localizable.strings', 'originals.po' ),
+			'properties' => array( 'properties', 'messages.properties', 'originals.po' ),
+			'json'       => array( 'json', 'originals.json', 'originals.po' ),
+			'jed1x'      => array( 'jed1x', 'originals.jed.json', 'originals.po' ),
+			'ngx'        => array( 'ngx', 'originals.ngx.json', 'originals.po' ),
+			'resx'       => array( 'resx', 'originals.resx', 'originals.po' ),
+			'resx.xml'   => array( 'resx', 'originals.resx.xml', 'originals.po' ),
+		);
+	}
+
+	/**
+	 * An uploaded originals file's format is inferred from its name.
+	 *
+	 * @dataProvider import_file_formats
+	 *
+	 * @param string $format   Format key.
+	 * @param string $filename File name that identifies the format.
+	 */
+	public function test_import_originals_from_file_infers_the_format( $format, $filename ) {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->upload_originals( $project->id, $filename, $this->originals_file( $format, $project ) );
+
+		$this->assert_originals_imported( $format, $project, $response );
+	}
+
+	/**
+	 * An explicit format wins over the uploaded file's name.
+	 *
+	 * @dataProvider import_file_formats
+	 *
+	 * @param string $format     Format key.
+	 * @param string $filename   File name that identifies the format.
+	 * @param string $misleading File name that points at another format.
+	 */
+	public function test_import_originals_from_file_honours_the_format_argument( $format, $filename, $misleading ) {
+		$project = $this->factory->project->create();
+
+		$this->act_as_writer_of( array( $project->id ) );
+
+		$response = $this->upload_originals( $project->id, $misleading, $this->originals_file( $format, $project ), array( 'format' => $format ) );
+
+		$this->assert_originals_imported( $format, $project, $response );
+	}
 }

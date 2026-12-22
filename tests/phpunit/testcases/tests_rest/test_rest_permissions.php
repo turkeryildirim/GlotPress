@@ -632,6 +632,64 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 	}
 
 	/**
+	 * A scoped grant does not prevent creating a global grant for the same action.
+	 */
+	public function test_post_global_permission_with_existing_scoped_permission() {
+		$grantee = $this->factory->user->create();
+		$project = $this->factory->project->create();
+		GP::$permission->create(
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'write',
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+		$this->act_as_admin();
+		$params = array(
+			'user_id' => $grantee,
+			'action'  => 'write',
+		);
+
+		$response = $this->dispatch( 'POST', '/permissions', $params );
+		$this->assertStatus( 201, $response );
+		$this->assertNull( $response->get_data()['object_type'] );
+		$this->assertNull( $response->get_data()['object_id'] );
+
+		$response = $this->dispatch( 'POST', '/permissions', $params );
+		$this->assertStatus( 409, $response );
+		$this->assertErrorCode( 'glotpress_duplicate_permission', $response );
+	}
+
+	/**
+	 * A failed grant lock must not be followed by an insert.
+	 */
+	public function test_post_permission_reports_lock_failure() {
+		$grantee = $this->factory->user->create();
+		$this->act_as_admin();
+		$fail_lock = static function ( $query ) {
+			return false !== strpos( $query, 'SELECT GET_LOCK(' ) ? 'SELECT 0' : $query;
+		};
+		add_filter( 'query', $fail_lock );
+		try {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id' => $grantee,
+					'action'  => 'write',
+				)
+			);
+		} finally {
+			remove_filter( 'query', $fail_lock );
+		}
+
+		$this->assertStatus( 500, $response );
+		$this->assertErrorCode( 'glotpress_permission_storage_failed', $response );
+		$this->assertFalse( GP::$permission->find_one( array( 'user_id' => $grantee, 'action' => 'write' ) ) );
+	}
+
+	/**
 	 * Sad path: an unknown grantee is a 404.
 	 */
 	public function test_post_item_unknown_user_returns_not_found() {
@@ -1023,5 +1081,312 @@ class GP_Test_REST_Permissions_Controller extends GP_UnitTestCase_REST {
 		foreach ( array( 'user_id', 'action', 'object_type', 'object_id' ) as $arg ) {
 			$this->assertArrayHasKey( $arg, $methods['POST']['args'] );
 		}
+	}
+
+	/**
+	 * Project and translation set IDs, and the project part of a validator scope, must be
+	 * canonical positive integers; no object ID may be one that is stored as NULL.
+	 */
+	public function test_post_item_rejects_non_canonical_object_ids() {
+		$set = $this->factory->translation_set->create_with_project_and_locale();
+		$id  = $set->project->id;
+		$this->act_as_admin();
+		$user_id = $this->factory->user->create();
+
+		$targets = array(
+			array( 'read', 'project', $id . 'abc' ),
+			array( 'read', 'project', '0' . $id ),
+			array( 'read', 'project', ' ' . $id ),
+			array( 'read', 'project', '0' ),
+			array( 'read', 'translation-set', $set->id . 'abc' ),
+			array( 'read', 'translation-set', '0' . $set->id ),
+			array( 'read', 'something', '0' ),
+			array( 'read', 'something', '' ),
+			array( 'approve', 'project|locale|set-slug', '0' . $id . '|de|default' ),
+			array( 'read', 'project|locale|set-slug', $id . 'abc|de|default' ),
+			array( 'approve', 'project|locale|set-slug', $id . '|de|default|more' ),
+		);
+
+		foreach ( $targets as $target ) {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id'     => $user_id,
+					'action'      => $target[0],
+					'object_type' => $target[1],
+					'object_id'   => $target[2],
+				)
+			);
+
+			$this->assertStatus( 400, $response );
+			$this->assertErrorCode( 'rest_invalid_param', $response );
+		}
+
+		$this->assertSame( array(), GP::$permission->find_many( array( 'user_id' => $user_id ) ) );
+	}
+
+	/**
+	 * Other object types take any string, and a set slug is not numeric.
+	 */
+	public function test_post_item_keeps_string_object_ids_and_scopes() {
+		$project = $this->factory->project->create();
+		$this->act_as_admin();
+		$user_id = $this->factory->user->create();
+
+		$targets = array(
+			array( 'read', 'something', '05abc/path' ),
+			array( 'approve', 'project|locale|set-slug', $project->id . '|de|formal-2_x' ),
+		);
+
+		foreach ( $targets as $target ) {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id'     => $user_id,
+					'action'      => $target[0],
+					'object_type' => $target[1],
+					'object_id'   => $target[2],
+				)
+			);
+
+			$this->assertStatus( 201, $response );
+			$this->assertSame( $target[2], $response->get_data()['object_id'] );
+		}
+	}
+
+	/**
+	 * A project writer is granted nothing on a non-canonical scope.
+	 */
+	public function test_project_writer_cannot_grant_a_non_canonical_scope() {
+		$project = $this->factory->project->create();
+		$grantee = $this->factory->user->create();
+		$this->act_as_writer_of( array( $project->id ) );
+
+		foreach ( array( '0' . $project->id, $project->id . 'abc' ) as $project_id ) {
+			$response = $this->dispatch(
+				'POST',
+				'/permissions',
+				array(
+					'user_id'     => $grantee,
+					'action'      => 'approve',
+					'object_type' => 'project|locale|set-slug',
+					'object_id'   => $project_id . '|de|default',
+				)
+			);
+
+			$this->assertStatus( 403, $response );
+			$this->assertErrorCode( 'glotpress_forbidden', $response );
+		}
+	}
+
+	/**
+	 * Stored malformed rows can still be listed and removed.
+	 */
+	public function test_malformed_rows_can_be_listed_and_deleted() {
+		$this->act_as_admin();
+		$user_id = $this->factory->user->create();
+
+		foreach ( array( '05', '5abc' ) as $object_id ) {
+			$row = GP::$permission->create(
+				array(
+					'user_id'     => $user_id,
+					'action'      => 'read',
+					'object_type' => 'project',
+					'object_id'   => $object_id,
+				)
+			);
+
+			$listed = $this->dispatch( 'GET', '/permissions', array( 'user_id' => $user_id ) )->get_data();
+			$this->assertSame( array( $object_id ), wp_list_pluck( $listed, 'object_id' ) );
+			$this->assertStatus( 204, $this->dispatch( 'DELETE', '/permissions/' . $row->id ) );
+		}
+	}
+
+	/**
+	 * A field registered with register_rest_field() is served.
+	 */
+	public function test_get_items_serves_additional_fields() {
+		global $wp_rest_additional_fields;
+
+		$this->act_as_admin();
+		register_rest_field( 'glotpress_permission', 'extra', array( 'get_callback' => '__return_true' ) );
+
+		$data = $this->dispatch( 'GET', '/permissions' )->get_data();
+		unset( $wp_rest_additional_fields['glotpress_permission'] );
+
+		$this->assertNotEmpty( $data );
+		$this->assertTrue( $data[0]['extra'] );
+	}
+
+	/**
+	 * Where the database has no GET_LOCK(), a grant is made without a lock.
+	 */
+	public function test_post_permission_works_without_get_lock() {
+		$this->act_as_admin();
+		$params  = array(
+			'user_id' => $this->factory->user->create(),
+			'action'  => 'write',
+		);
+		$no_lock = static function ( $query ) {
+			return false !== strpos( $query, 'GET_LOCK' ) ? str_replace( 'GET_LOCK', 'GP_NO_SUCH_FUNCTION', $query ) : $query;
+		};
+		add_filter( 'query', $no_lock );
+		$response = $this->dispatch( 'POST', '/permissions', $params );
+		remove_filter( 'query', $no_lock );
+
+		$this->assertStatus( 201, $response );
+	}
+
+	/**
+	 * Sad path: a translation is named by its plain ID, as the database reads `5abc` as 5.
+	 */
+	public function test_a_translation_grant_needs_a_canonical_id() {
+		wp_set_current_user( $this->factory->user->create_admin() );
+		$grant = array(
+			'user_id'     => $this->factory->user->create(),
+			'action'      => 'approve',
+			'object_type' => 'translation',
+		);
+
+		foreach ( array( '5abc', '05' ) as $object_id ) {
+			$response = $this->dispatch( 'POST', '/permissions', $grant + array( 'object_id' => $object_id ) );
+			$this->assertStatus( 400, $response );
+			$this->assertErrorCode( 'rest_invalid_param', $response );
+		}
+
+		$this->assertStatus( 201, $this->dispatch( 'POST', '/permissions', $grant + array( 'object_id' => '5' ) ) );
+	}
+
+	/**
+	 * Data provider: every action.
+	 *
+	 * @return array[]
+	 */
+	public function filtered_actions() {
+		$data = array();
+		foreach ( array( 'read', 'write', 'approve', 'delete', 'edit', 'import-waiting', 'admin' ) as $action ) {
+			$data[ $action ] = array( $action );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * The action filter keeps only the rows with that action.
+	 *
+	 * @dataProvider filtered_actions
+	 *
+	 * @param string $action The action.
+	 */
+	public function test_get_items_filters_by_each_action( $action ) {
+		$grantee = $this->factory->user->create();
+
+		$ids = array();
+		foreach ( array( 'read', 'write', 'approve', 'delete', 'edit', 'import-waiting', 'admin' ) as $each ) {
+			$ids[ $each ] = (int) GP::$permission->create(
+				array(
+					'user_id'     => $grantee,
+					'action'      => $each,
+					'object_type' => 'project',
+					'object_id'   => '5',
+				)
+			)->id;
+		}
+
+		$this->act_as_admin();
+
+		$response = $this->dispatch( 'GET', '/permissions', array( 'action' => $action, 'user_id' => $grantee ) );
+
+		$this->assertStatus( 200, $response );
+		$this->assertSame( array( $ids[ $action ] ), wp_list_pluck( $response->get_data(), 'id' ) );
+		$this->assertSame( $action, $response->get_data()[0]['action'] );
+	}
+
+	/**
+	 * offset and page move through the permissions.
+	 */
+	public function test_get_items_respects_offset_and_page() {
+		$grantee = $this->factory->user->create();
+
+		$ids = array();
+		foreach ( array( '1', '2', '3' ) as $object_id ) {
+			$ids[] = (int) GP::$permission->create(
+				array(
+					'user_id'     => $grantee,
+					'action'      => 'write',
+					'object_type' => 'project',
+					'object_id'   => $object_id,
+				)
+			)->id;
+		}
+
+		$this->act_as_admin();
+
+		$offset = $this->dispatch( 'GET', '/permissions', array( 'user_id' => $grantee, 'offset' => 1 ) );
+		$page   = $this->dispatch( 'GET', '/permissions', array( 'user_id' => $grantee, 'per_page' => 2, 'page' => 2 ) );
+
+		$this->assertStatus( 200, $offset );
+		$this->assertSame( array_slice( $ids, 1 ), wp_list_pluck( $offset->get_data(), 'id' ) );
+		$this->assertStatus( 200, $page );
+		$this->assertSame( array( $ids[2] ), wp_list_pluck( $page->get_data(), 'id' ) );
+		$this->assertSame( 2, (int) $page->get_headers()['X-WP-TotalPages'] );
+	}
+
+	/**
+	 * An administrator grants each action.
+	 *
+	 * @dataProvider filtered_actions
+	 *
+	 * @param string $action The action.
+	 */
+	public function test_post_item_grants_each_action( $action ) {
+		$project = $this->factory->project->create();
+		$grantee = $this->factory->user->create();
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => $action,
+				'object_type' => 'project',
+				'object_id'   => (string) $project->id,
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( $action, $response->get_data()['action'] );
+		$this->assertSame( $action, GP::$permission->get( $response->get_data()['id'] )->action );
+	}
+
+	/**
+	 * An object type the API does not know is stored as sent.
+	 */
+	public function test_post_item_stores_another_object_type() {
+		$grantee = $this->factory->user->create();
+		$this->act_as_admin();
+
+		$response = $this->dispatch(
+			'POST',
+			'/permissions',
+			array(
+				'user_id'     => $grantee,
+				'action'      => 'edit',
+				'object_type' => 'glossary',
+				'object_id'   => 'abc',
+			)
+		);
+
+		$this->assertStatus( 201, $response );
+		$this->assertSame( 'glossary', $response->get_data()['object_type'] );
+		$this->assertSame( 'abc', $response->get_data()['object_id'] );
+
+		$stored = GP::$permission->get( $response->get_data()['id'] );
+
+		$this->assertSame( 'glossary', $stored->object_type );
+		$this->assertSame( 'abc', $stored->object_id );
 	}
 }

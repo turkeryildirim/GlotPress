@@ -198,6 +198,9 @@ function gp_rest_legacy_schema_type( $value, $type, $schema ) {
 		case 'object':
 			if ( '' === $value || is_array( $value ) || $value instanceof stdClass ) {
 				$value = '' === $value ? array() : (array) $value;
+				if ( false === ( $schema['additionalProperties'] ?? true ) && array_diff_key( $value, $schema['properties'] ?? array() ) ) {
+					break;
+				}
 				foreach ( $schema['properties'] ?? array() as $key => $property ) {
 					if ( ! array_key_exists( $key, $value ) ) {
 						if ( ! empty( $property['required'] ) ) {
